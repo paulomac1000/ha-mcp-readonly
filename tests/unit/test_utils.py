@@ -850,6 +850,41 @@ class TestCleartextTransportGuard:
         )
         assert resolve_addresses("ready.example.com", 8123, 1.0)
 
+    def test_resolver_lookup_releases_the_semaphore_it_acquired(self, monkeypatch):
+        import threading
+        from concurrent.futures import ThreadPoolExecutor
+
+        import tools.utils as utils_module
+
+        acquired_slots = threading.BoundedSemaphore(1)
+        replacement_slots = threading.BoundedSemaphore(0)
+        lookup_started = threading.Event()
+        finish_lookup = threading.Event()
+
+        def gated_lookup(host, port, *args, **kwargs):
+            lookup_started.set()
+            finish_lookup.wait(timeout=2)
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.5", 8123))]
+
+        monkeypatch.setattr(utils_module, "_resolver_slots", acquired_slots)
+        monkeypatch.setattr("tools.utils.socket.getaddrinfo", gated_lookup)
+
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            pending = executor.submit(utils_module.resolve_addresses, "slow.example.com", 8123, 2)
+            try:
+                assert lookup_started.wait(timeout=1)
+                monkeypatch.setattr(utils_module, "_resolver_slots", replacement_slots)
+            finally:
+                finish_lookup.set()
+
+            assert pending.result(timeout=2) == [
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.5", 8123))
+            ]
+
+        assert acquired_slots.acquire(blocking=False)
+        acquired_slots.release()
+        assert not replacement_slots.acquire(blocking=False)
+
     def test_private_ip_literal_allowed(self):
         result, _ = self._allowed("http://192.168.1.50:8123/api/states")
 

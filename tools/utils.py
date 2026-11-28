@@ -163,6 +163,7 @@ def resolve_addresses(host: str, port: int | None, timeout: float) -> list[_Addr
     """
     answers: list[list[_AddressInfo]] = []
     failures: list[OSError | UnicodeError] = []
+    resolver_slots = _resolver_slots
 
     def lookup() -> None:
         try:
@@ -176,9 +177,9 @@ def resolve_addresses(host: str, port: int | None, timeout: float) -> list[_Addr
             failures.append(exc)
         finally:
             # The slot returns only once the lookup has really ended.
-            _resolver_slots.release()
+            resolver_slots.release()
 
-    if not _resolver_slots.acquire(blocking=False):
+    if not resolver_slots.acquire(blocking=False):
         raise HostnameResolutionTimeout(
             "too many hostname lookups are still waiting for the system resolver"
         )
@@ -186,7 +187,7 @@ def resolve_addresses(host: str, port: int | None, timeout: float) -> list[_Addr
     try:
         worker.start()
     except BaseException:
-        _resolver_slots.release()
+        resolver_slots.release()
         raise
     worker.join(timeout)
     if worker.is_alive():
