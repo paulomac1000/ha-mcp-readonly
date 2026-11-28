@@ -27,14 +27,15 @@ import logging
 import os
 import re
 from collections import defaultdict
+from collections.abc import Iterable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 import yaml
 
-from tools.automations import _deep_substitute_inputs, _extract_entities_recursive
-from tools.config_entry_lifecycle import fetch_entry_states
+from tools.automations import _extract_entities_recursive
+from tools.config_entry_lifecycle import fetch_entry_state_report
 from tools.orphan_evidence import (
     DYNAMIC_REFERENCE_UNRESOLVED,
     INSUFFICIENT_COVERAGE,
@@ -852,6 +853,86 @@ def _read_root_audit_yaml(
     return records, "SCANNED" if complete else "PARTIAL"
 
 
+class _InputCycle(Exception):
+    """Raised when substituting blueprint inputs meets a reference cycle."""
+
+
+def _find_blueprint_instances(value: Any) -> list[dict[str, Any]]:
+    """Collect the blueprint instances defined anywhere in a scanned source.
+
+    Each container is visited once per object identity, so a shared alias node is
+    scanned once and a reference cycle stops where it started. Distinct
+    instances that point at the same blueprint are all kept.
+
+    Args:
+        value: Parsed configuration value.
+
+    Returns:
+        Every mapping that holds a ``use_blueprint`` mapping.
+    """
+    found: list[dict[str, Any]] = []
+    visited: set[int] = set()
+
+    def walk(node: Any) -> None:
+        if not isinstance(node, (dict, list)):
+            return
+        identity = id(node)
+        if identity in visited:
+            return
+        visited.add(identity)
+        if isinstance(node, dict):
+            if isinstance(node.get("use_blueprint"), dict):
+                found.append(node)
+            children: Iterable[Any] = node.values()
+        else:
+            children = node
+        for child in children:
+            walk(child)
+
+    walk(value)
+    return found
+
+
+def _substitute_blueprint_inputs(value: Any, inputs: dict[str, Any]) -> tuple[Any, bool]:
+    """Substitute ``!input`` placeholders while keeping shared nodes shared.
+
+    Args:
+        value: Parsed blueprint body, without its metadata.
+        inputs: Inputs the instance effectively uses.
+
+    Returns:
+        The substituted body and whether it could be walked to the end. A
+        reference cycle leaves the body unsubstituted and reports ``False``.
+    """
+    memo: dict[int, Any] = {}
+    active: set[int] = set()
+
+    def walk(node: Any) -> Any:
+        if isinstance(node, str) and node.startswith("!input ") and len(node) > 7:
+            return inputs.get(node[7:].strip(), node)
+        if not isinstance(node, (dict, list)):
+            return node
+        identity = id(node)
+        if identity in memo:
+            return memo[identity]
+        if identity in active:
+            raise _InputCycle
+        active.add(identity)
+        try:
+            if isinstance(node, dict):
+                memo[identity] = {key: walk(item) for key, item in node.items()}
+            else:
+                memo[identity] = [walk(item) for item in node]
+        finally:
+            active.discard(identity)
+        return memo[identity]
+
+    try:
+        return walk(value), True
+    except _InputCycle:
+        return value, False
+
+
 def _blueprint_inputs_with_defaults(declared: Any, supplied: dict[str, Any]) -> dict[str, Any]:
     """Resolve the inputs a blueprint instance effectively uses.
 
@@ -885,22 +966,55 @@ def _blueprint_inputs_with_defaults(declared: Any, supplied: dict[str, Any]) -> 
 def _has_unresolved_input(value: Any) -> bool:
     """Return whether a resolved blueprint still contains ``!input`` placeholders.
 
+    Each container is visited once per object identity, so a reference cycle
+    stops where it started.
+
     Args:
         value: A blueprint record after its inputs were substituted.
 
     Returns:
         True when at least one placeholder was not substituted.
     """
-    if isinstance(value, str):
-        return value.startswith("!input ")
-    if isinstance(value, dict):
-        return any(
-            (isinstance(key, str) and key.startswith("!input ")) or _has_unresolved_input(item)
-            for key, item in value.items()
-        )
-    if isinstance(value, list):
-        return any(_has_unresolved_input(item) for item in value)
-    return False
+    visited: set[int] = set()
+
+    def walk(node: Any) -> bool:
+        if isinstance(node, str):
+            return node.startswith("!input ")
+        if not isinstance(node, (dict, list)):
+            return False
+        identity = id(node)
+        if identity in visited:
+            return False
+        visited.add(identity)
+        if isinstance(node, dict):
+            return any(
+                (isinstance(key, str) and key.startswith("!input ")) or walk(item)
+                for key, item in node.items()
+            )
+        return any(walk(item) for item in node)
+
+    return walk(value)
+
+
+def _used_blueprint_paths(instances: Iterable[dict[str, Any]], domain: str) -> set[str]:
+    """Name the blueprint files that the instances of one domain use.
+
+    Args:
+        instances: Records that hold a ``use_blueprint`` mapping.
+        domain: The blueprint domain, such as ``automation``.
+
+    Returns:
+        The used files as paths relative to the ``blueprints`` directory.
+    """
+    used: set[str] = set()
+    for instance in instances:
+        use_blueprint = instance.get("use_blueprint")
+        if not isinstance(use_blueprint, dict):
+            continue
+        relative = use_blueprint.get("path")
+        if isinstance(relative, str) and relative:
+            used.add(Path(domain, relative).as_posix())
+    return used
 
 
 def _collect_blueprint_references(
@@ -908,11 +1022,25 @@ def _collect_blueprint_references(
     instances: list[dict[str, Any]],
     domain: str,
 ) -> tuple[list[dict[str, Any]], str]:
-    """Resolve blueprint instance inputs into concrete reference records."""
+    """Resolve blueprint instance inputs into concrete reference records.
+
+    Home Assistant loads a blueprint only from ``blueprints/<domain>/<path>``,
+    with the instance path relative to that domain directory.
+
+    Args:
+        config_path: Home Assistant configuration directory.
+        instances: Records that hold a ``use_blueprint`` mapping.
+        domain: The blueprint domain, such as ``automation``.
+
+    Returns:
+        The resolved records and the coverage status of the resolution.
+    """
     if not instances:
         return [], "NOT_PRESENT"
-    root = Path(config_path).resolve()
-    blueprint_root = (root / "blueprints").resolve()
+    blueprint_root = (Path(config_path).resolve() / "blueprints").resolve()
+    domain_root = (blueprint_root / domain).resolve()
+    if blueprint_root not in domain_root.parents:
+        return [], "FAILED"
     records: list[dict[str, Any]] = []
     complete = True
     for instance in instances:
@@ -923,20 +1051,12 @@ def _collect_blueprint_references(
         if not isinstance(relative, str) or not relative:
             complete = False
             continue
-        candidates = [blueprint_root / relative, blueprint_root / domain / relative]
-        blueprint_file: Path | None = None
-        for candidate in candidates:
-            resolved = _resolve_path(candidate)
-            if resolved is None or blueprint_root not in resolved.parents:
-                continue
-            if resolved.is_file():
-                blueprint_file = resolved
-                break
-        if blueprint_file is None:
+        resolved = _resolve_path(domain_root / relative)
+        if resolved is None or domain_root not in resolved.parents or not resolved.is_file():
             complete = False
             continue
         try:
-            blueprint = _read_include_file(blueprint_file)
+            blueprint = _read_include_file(resolved)
         except (OSError, UnicodeError, yaml.YAMLError):
             complete = False
             continue
@@ -950,14 +1070,12 @@ def _collect_blueprint_references(
         inputs = _blueprint_inputs_with_defaults(
             metadata.get("input") if isinstance(metadata, dict) else None, supplied
         )
-        resolved_blueprint = {
-            key: _deep_substitute_inputs(value, inputs)
-            for key, value in blueprint.items()
-            if key != "blueprint"
-        }
-        if _has_unresolved_input(resolved_blueprint):
+        resolved_blueprint, acyclic = _substitute_blueprint_inputs(
+            {key: value for key, value in blueprint.items() if key != "blueprint"}, inputs
+        )
+        if not acyclic or _has_unresolved_input(resolved_blueprint):
             # An input the instance does not supply and the blueprint does not
-            # default leaves the references of this instance unknown.
+            # default, or a reference cycle, leaves the references unknown.
             complete = False
         records.append(resolved_blueprint)
     return records, "SCANNED" if complete else "PARTIAL"
@@ -1033,6 +1151,27 @@ def _collect_storage_dashboards(config_path: str) -> tuple[list[Any], bool]:
     return records, complete
 
 
+def _read_dashboard_storage(name: str, config_path: str) -> tuple[dict[str, Any] | None, bool]:
+    """Read one dashboard storage file, telling absent from unreadable.
+
+    Args:
+        name: Storage file name under ``.storage``.
+        config_path: Home Assistant configuration directory.
+
+    Returns:
+        The stored object and ``True`` when it was read, ``None`` and ``True``
+        when no such file exists, or ``None`` and ``False`` when the file exists
+        but was not read as a JSON object.
+    """
+    path = Path(config_path).resolve() / ".storage" / name
+    if path.is_symlink():
+        return None, False
+    data = load_registry(name, config_path)
+    if isinstance(data, dict) and data:
+        return data, True
+    return None, not path.exists()
+
+
 def _collect_dashboard_records(
     config_path: str, configuration: dict[str, Any] | None
 ) -> tuple[list[Any], str]:
@@ -1063,8 +1202,18 @@ def _collect_dashboard_records(
         elif value is not None:
             complete = False
 
-    storage = load_registry("lovelace", config_path)
-    if storage:
+    # Home Assistant names an extra dashboard by its URL path under dashboards.
+    for declaration in list(declarations):
+        if isinstance(declaration, dict) and "dashboards" in declaration:
+            nested = declaration["dashboards"]
+            if isinstance(nested, dict):
+                declarations.extend(nested.values())
+            elif nested is not None:
+                complete = False
+
+    storage, storage_readable = _read_dashboard_storage("lovelace", config_path)
+    complete = complete and storage_readable
+    if storage is not None:
         data = storage.get("data", {})
         default_config = data.get("config") if isinstance(data, dict) else None
         if isinstance(default_config, (dict, list)):
@@ -1078,8 +1227,9 @@ def _collect_dashboard_records(
         elif named_dashboards:
             complete = False
 
-    dashboards = load_registry("lovelace_dashboards", config_path)
-    if dashboards:
+    dashboards, dashboards_readable = _read_dashboard_storage("lovelace_dashboards", config_path)
+    complete = complete and dashboards_readable
+    if dashboards is not None:
         items = dashboards.get("data", {}).get("items", [])
         if isinstance(items, list):
             records.extend(items)
@@ -1094,8 +1244,6 @@ def _collect_dashboard_records(
         filename = declaration.get("filename")
         if not (isinstance(filename, str) and filename):
             if declaration.get("mode") != "yaml":
-                continue
-            if not (root / _DEFAULT_DASHBOARD_FILE).is_file():
                 continue
             filename = _DEFAULT_DASHBOARD_FILE
         record, declaration_complete = _read_yaml_dashboard(config_path, filename)
@@ -1430,18 +1578,56 @@ def _collect_package_records(
     return _package_scan_status(records, failures)
 
 
-def _collect_template_records(
-    config_path: str, configuration: dict[str, Any] | None
-) -> tuple[list[Any], str]:
-    """Collect template records, resolving bounded Home Assistant include forms."""
-    if not isinstance(configuration, dict) or "template" not in configuration:
-        return [], "NOT_PRESENT"
-    root = Path(config_path).resolve()
-    seen = {root / "configuration.yaml"}
-    resolved, complete = _resolve_package_data(configuration["template"], root, root, seen, 0)
-    if resolved is _CYCLIC_COLLECTION:
-        return [], "INSUFFICIENT_COVERAGE"
-    if isinstance(resolved, HomeAssistantTag):
+_COVERAGE_SEVERITY = {"SCANNED": 0, "PARTIAL": 1, "FAILED": 2, "INSUFFICIENT_COVERAGE": 3}
+
+
+def _worst_coverage(statuses: Iterable[str]) -> str:
+    """Return the least complete of the coverage statuses of one source class.
+
+    Args:
+        statuses: Coverage statuses of the parts of a source class.
+
+    Returns:
+        The status that reports the least complete scan.
+    """
+    return max(statuses, key=lambda status: _COVERAGE_SEVERITY.get(status, 3))
+
+
+def _labeled_configuration_values(configuration: dict[str, Any] | None, key: str) -> list[Any]:
+    """Collect the values a configuration gives to a key and to its labeled sections.
+
+    Home Assistant lets a key be split into sections that carry a label, such as
+    ``automation manual:`` or ``template presence:``.
+
+    Args:
+        configuration: Parsed ``configuration.yaml`` content.
+        key: The configuration key, for example ``automation``.
+
+    Returns:
+        The value of every matching section, in configuration order.
+    """
+    if not isinstance(configuration, dict):
+        return []
+    return [
+        value
+        for name, value in configuration.items()
+        if name == key or (isinstance(name, str) and name.startswith(key + " "))
+    ]
+
+
+def _resolve_template_section(value: Any, root: Path, seen: set[Path]) -> tuple[list[Any], str]:
+    """Resolve one ``template`` section and report how completely it was read.
+
+    Args:
+        value: The value of the section.
+        root: Resolved configuration directory.
+        seen: Include targets that are already being resolved.
+
+    Returns:
+        The template records and the coverage status of the section.
+    """
+    resolved, complete = _resolve_package_data(value, root, root, seen, 0)
+    if resolved is _CYCLIC_COLLECTION or isinstance(resolved, HomeAssistantTag):
         # The template source is declared but entirely unreadable or unsupported.
         return [], "INSUFFICIENT_COVERAGE"
     if isinstance(resolved, list):
@@ -1451,6 +1637,23 @@ def _collect_template_records(
     if resolved is None:
         return [], "SCANNED" if complete else "INSUFFICIENT_COVERAGE"
     return [], "FAILED"
+
+
+def _collect_template_records(
+    config_path: str, configuration: dict[str, Any] | None
+) -> tuple[list[Any], str]:
+    """Collect template records from the template key and its labeled sections."""
+    sections = _labeled_configuration_values(configuration, "template")
+    if not sections:
+        return [], "NOT_PRESENT"
+    root = Path(config_path).resolve()
+    records: list[Any] = []
+    statuses: list[str] = []
+    for value in sections:
+        resolved, status = _resolve_template_section(value, root, {root / "configuration.yaml"})
+        records.extend(resolved)
+        statuses.append(status)
+    return records, _worst_coverage(statuses)
 
 
 _CYCLE_DIGEST = hashlib.sha256(b"C").hexdigest()
@@ -1641,9 +1844,27 @@ def _extract_entities_key_references(data: Any, found: set[str]) -> None:
     walk(data)
 
 
-def _extract_dashboard_entities(data: Any, found: set[str]) -> None:
-    """Extract entity references from Lovelace entity cards and rows."""
+def _extract_dashboard_entities(
+    data: Any, found: set[str], _visited: set[int] | None = None
+) -> None:
+    """Extract entity references from Lovelace entity cards and rows.
+
+    Each container is visited once per object identity, so a shared alias node
+    is scanned once and a reference cycle stops where it started.
+
+    Args:
+        data: Parsed dashboard configuration.
+        found: Set receiving every literal entity id.
+        _visited: Identities of the containers already visited.
+    """
     pattern = re.compile(r"\b[a-z][a-z0-9_]*\.[a-z0-9_]+\b")
+    if not isinstance(data, (dict, list)):
+        return
+    visited = set() if _visited is None else _visited
+    identity = id(data)
+    if identity in visited:
+        return
+    visited.add(identity)
     if isinstance(data, dict):
         for key, value in data.items():
             if key in {"entity", "entities", "entity_id"}:
@@ -1655,10 +1876,10 @@ def _extract_dashboard_entities(data: Any, found: set[str]) -> None:
                         entity = candidate.get("entity")
                         if isinstance(entity, str):
                             found.update(pattern.findall(entity))
-            _extract_dashboard_entities(value, found)
-    elif isinstance(data, list):
+            _extract_dashboard_entities(value, found, visited)
+    else:
         for item in data:
-            _extract_dashboard_entities(item, found)
+            _extract_dashboard_entities(item, found, visited)
 
 
 def _collect_definition_ids(sources: list[Any], *, by_key: bool) -> frozenset[str]:
@@ -1744,6 +1965,21 @@ def _configured_source_coverage(base: str, complete: bool) -> str:
     return "SCANNED" if complete else "PARTIAL"
 
 
+def _api_read_status(available: bool, degraded: bool) -> str:
+    """Name how completely an authoritative API could be read.
+
+    Args:
+        available: Whether the API answered with a usable response.
+        degraded: Whether part of the response had to be discarded.
+
+    Returns:
+        ``unavailable``, ``degraded`` or ``complete``.
+    """
+    if not available:
+        return "unavailable"
+    return "degraded" if degraded else "complete"
+
+
 def _do_audit_config_orphans(
     config_path: str,
     ha_url: str,
@@ -1773,13 +2009,12 @@ def _do_audit_config_orphans(
         scenes, scenes_coverage = _read_root_audit_yaml(config_path, "scenes.yaml", mapping=False)
         configuration, configuration_coverage = _read_configuration_root(config_path)
         root = Path(config_path).resolve()
-        if isinstance(configuration, dict) and "automation" in configuration:
+        script_source_ids = _read_root_mapping_ids(config_path, "scripts.yaml")
+        configured_root_seen = {(root / "configuration.yaml").resolve()}
+
+        for value in _labeled_configuration_values(configuration, "automation"):
             configured, configured_complete = _resolve_package_data(
-                configuration["automation"],
-                root,
-                root,
-                {(root / "configuration.yaml").resolve()},
-                0,
+                value, root, root, set(configured_root_seen), 0
             )
             if isinstance(configured, list):
                 automations.extend(configured)
@@ -1790,30 +2025,22 @@ def _do_audit_config_orphans(
             )
 
         configured_script_ids: frozenset[str] = frozenset()
-        if isinstance(configuration, dict) and "script" in configuration:
+        for value in _labeled_configuration_values(configuration, "script"):
             # Scripts can be defined inline or included from any file, so the
             # conventional scripts.yaml alone does not cover this source class.
             configured, configured_complete = _resolve_package_data(
-                configuration["script"],
-                root,
-                root,
-                {(root / "configuration.yaml").resolve()},
-                0,
+                value, root, root, set(configured_root_seen), 0
             )
             if isinstance(configured, dict):
                 scripts.extend(configured.values())
-                configured_script_ids = _collect_definition_ids([configured], by_key=True)
+                configured_script_ids |= _collect_definition_ids([configured], by_key=True)
             elif configured is not None:
                 configured_complete = False
             scripts_coverage = _configured_source_coverage(scripts_coverage, configured_complete)
 
-        if isinstance(configuration, dict) and "scene" in configuration:
+        for value in _labeled_configuration_values(configuration, "scene"):
             configured, configured_complete = _resolve_package_data(
-                configuration["scene"],
-                root,
-                root,
-                {(root / "configuration.yaml").resolve()},
-                0,
+                value, root, root, set(configured_root_seen), 0
             )
             if isinstance(configured, list):
                 scenes.extend(configured)
@@ -1825,34 +2052,29 @@ def _do_audit_config_orphans(
         templates, templates_coverage = _collect_template_records(config_path, configuration)
         dashboards, dashboards_coverage = _collect_dashboard_records(config_path, configuration)
 
-        def blueprint_instances(value: Any, domain: str) -> list[dict[str, Any]]:
-            found: list[dict[str, Any]] = []
-            if isinstance(value, dict):
-                if isinstance(value.get("use_blueprint"), dict):
-                    found.append(value)
-                for nested in value.values():
-                    found.extend(blueprint_instances(nested, domain))
-            elif isinstance(value, list):
-                for nested in value:
-                    found.extend(blueprint_instances(nested, domain))
-            return found
-
-        automation_instances = blueprint_instances(automations, "automation")
-        script_instances = blueprint_instances(scripts, "script")
+        automation_instances = _find_blueprint_instances(automations)
+        script_instances = _find_blueprint_instances(scripts)
+        template_instances = _find_blueprint_instances(templates)
         for package in packages:
-            automation_instances.extend(
-                blueprint_instances(package.get("automation"), "automation")
-            )
-            script_instances.extend(blueprint_instances(package.get("script"), "script"))
+            automation_instances.extend(_find_blueprint_instances(package.get("automation")))
+            script_instances.extend(_find_blueprint_instances(package.get("script")))
+            template_instances.extend(_find_blueprint_instances(package.get("template")))
         resolved_automation_blueprints, automation_blueprint_coverage = (
             _collect_blueprint_references(config_path, automation_instances, "automation")
         )
         resolved_script_blueprints, script_blueprint_coverage = _collect_blueprint_references(
             config_path, script_instances, "script"
         )
+        resolved_template_blueprints, template_blueprint_coverage = _collect_blueprint_references(
+            config_path, template_instances, "template"
+        )
         blueprint_statuses = {
             status
-            for status in (automation_blueprint_coverage, script_blueprint_coverage)
+            for status in (
+                automation_blueprint_coverage,
+                script_blueprint_coverage,
+                template_blueprint_coverage,
+            )
             if status != "NOT_PRESENT"
         }
         blueprint_coverage = (
@@ -1877,6 +2099,7 @@ def _do_audit_config_orphans(
             dashboards,
             resolved_automation_blueprints,
             resolved_script_blueprints,
+            resolved_template_blueprints,
         ]
         for source in all_audit_sources:
             for item in source:
@@ -1893,6 +2116,7 @@ def _do_audit_config_orphans(
         never_triggered: list[dict[str, Any]] = []
         states_api_ok = False
         states_api_error: str | None = None
+        states_degraded = False
         states_by_id: dict[str, dict[str, Any]] = {}
         if ha_url and ha_token:
             states_data = make_ha_request(ha_url, ha_token, "/api/states")
@@ -1901,9 +2125,11 @@ def _do_audit_config_orphans(
                 states_api_ok = True
                 for state in state_objects:
                     if not isinstance(state, dict):
+                        states_degraded = True
                         continue
                     eid = state.get("entity_id")
                     if not isinstance(eid, str) or not eid:
+                        states_degraded = True
                         continue
                     states_by_id[eid] = state
                     if eid.startswith("automation."):
@@ -1933,7 +2159,7 @@ def _do_audit_config_orphans(
             blueprints_dir = Path(config_path) / "blueprints"
             if blueprints_dir.is_dir():
                 all_blueprints: set[str] = set()
-                for domain in ("automation", "script"):
+                for domain in ("automation", "script", "template"):
                     domain_dir = blueprints_dir / domain
                     if domain_dir.is_dir():
                         for dirpath, _, files in os.walk(domain_dir):
@@ -1941,12 +2167,13 @@ def _do_audit_config_orphans(
                                 if name.endswith(".yaml"):
                                     rel = Path(dirpath).relative_to(blueprints_dir)
                                     all_blueprints.add((rel / name).as_posix())
-                used_blueprints = {
-                    item["use_blueprint"]["path"]
-                    for item in [*automation_instances, *script_instances]
-                    if isinstance(item.get("use_blueprint"), dict)
-                    and isinstance(item["use_blueprint"].get("path"), str)
-                }
+                used_blueprints: set[str] = set()
+                for domain, instances in (
+                    ("automation", automation_instances),
+                    ("script", script_instances),
+                    ("template", template_instances),
+                ):
+                    used_blueprints |= _used_blueprint_paths(instances, domain)
                 unused_blueprints = sorted(all_blueprints - used_blueprints)
         except Exception:
             warnings.append("Could not scan blueprints directory")
@@ -1960,7 +2187,7 @@ def _do_audit_config_orphans(
         if scripts_coverage in {"SCANNED", "NOT_PRESENT"}:
             # The reference scan keeps script bodies and drops their keys, so the
             # definition ids are read from the source itself.
-            script_ids = _read_root_mapping_ids(config_path, "scripts.yaml")
+            script_ids = script_source_ids
             if script_ids is not None:
                 defined_ids["script"] = (
                     configured_script_ids
@@ -1971,8 +2198,11 @@ def _do_audit_config_orphans(
                 )
 
         entry_states: dict[str, str] | None = None
+        entry_states_complete = False
         if ha_url and ha_token:
-            entry_states = fetch_entry_states(ha_url, ha_token, request_fn=make_ha_request)
+            report = fetch_entry_state_report(ha_url, ha_token, request_fn=make_ha_request)
+            if report is not None:
+                entry_states, entry_states_complete = report
 
         reference_coverage = {
             "configuration_yaml": configuration_coverage,
@@ -2020,12 +2250,16 @@ def _do_audit_config_orphans(
                 "configuration": configuration,
                 "automations": automations,
                 "scripts": scripts,
+                "script_definition_ids": (
+                    sorted(script_source_ids) if script_source_ids is not None else None
+                ),
                 "scenes": scenes,
                 "packages": packages,
                 "templates": templates,
                 "dashboards": dashboards,
                 "resolved_automation_blueprints": resolved_automation_blueprints,
                 "resolved_script_blueprints": resolved_script_blueprints,
+                "resolved_template_blueprints": resolved_template_blueprints,
             },
         )
         registry_generation = _source_generation_digest(
@@ -2038,6 +2272,9 @@ def _do_audit_config_orphans(
         )
         dynamic_unresolved = sorted(dynamic_references)
         disabled_owner_ids = _disabled_config_entry_ids(entry_reg)
+        # A config entries registry that could not be read says nothing about
+        # which owners are disabled.
+        disabled_owners_known = bool(entry_reg)
         entity_by_id = {
             entity.get("entity_id"): entity
             for entity in entities
@@ -2062,7 +2299,10 @@ def _do_audit_config_orphans(
                     states=states_by_id if states_api_ok else None,
                     defined_ids=defined_ids,
                     disabled_owner_ids=disabled_owner_ids,
+                    disabled_owners_known=disabled_owners_known,
+                    states_complete=not states_degraded,
                 ),
+                entry_states_complete,
             )
             if finding_class == REGISTRY_ORPHAN_EVIDENCED:
                 evidenced_entities.append(entity_id)
@@ -2092,9 +2332,9 @@ def _do_audit_config_orphans(
                         "registry_generation": registry_generation,
                         "owner_evidence": {
                             "runtime_sources": _owner_evidence_sources(reasons),
-                            "states_api": "complete" if states_api_ok else "unavailable",
-                            "config_entries_api": (
-                                "complete" if entry_states is not None else "unavailable"
+                            "states_api": _api_read_status(states_api_ok, states_degraded),
+                            "config_entries_api": _api_read_status(
+                                entry_states is not None, not entry_states_complete
                             ),
                             "observed_at_utc": observed_at,
                         },
@@ -2214,11 +2454,11 @@ def _do_audit_config_orphans(
             "runtime_evidence": {
                 "observed_at_utc": observed_at,
                 "states_api": {
-                    "status": "complete" if states_api_ok else "unavailable",
+                    "status": _api_read_status(states_api_ok, states_degraded),
                     "entity_count": len(states_by_id),
                 },
                 "config_entries_api": {
-                    "status": "complete" if entry_states is not None else "unavailable",
+                    "status": _api_read_status(entry_states is not None, not entry_states_complete),
                     "entry_count": len(entry_states or {}),
                 },
                 "note": (
@@ -2237,11 +2477,17 @@ def _do_audit_config_orphans(
             "orphan_count": len(orphan_entities),
             "never_triggered_automations": never_triggered,
             "never_triggered_count": len(never_triggered),
-            "never_triggered_status": "unknown" if not states_api_ok else "complete",
+            "never_triggered_status": (
+                "unknown" if not states_api_ok else "degraded" if states_degraded else "complete"
+            ),
             "data_quality": (
                 {
-                    "overall": "complete" if reference_coverage_complete else "partial",
-                    "states_api": "complete" if states_api_ok else "failed",
+                    "overall": (
+                        "complete"
+                        if reference_coverage_complete and not states_degraded
+                        else "partial"
+                    ),
+                    "states_api": "degraded" if states_degraded else "complete",
                     "reference_sources": "complete" if source_scan_complete else "partial",
                 }
                 if states_api_ok

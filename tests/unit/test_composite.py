@@ -1498,7 +1498,7 @@ class TestAuditConfigOrphans:
                     {
                         "id": "blueprint_instance",
                         "use_blueprint": {
-                            "path": "automation/motion.yaml",
+                            "path": "motion.yaml",
                             "input": {"motion_entity": "binary_sensor.blueprint_motion"},
                         },
                     }
@@ -2432,6 +2432,14 @@ class TestAuditConfigOrphans:
             {"entity_id": "sensor.dormant", "config_entry_id": "entry_dormant"},
             {"entity_id": "sensor.retrying", "config_entry_id": "entry_retry"},
         )
+        registry["core.config_entries"] = {
+            "data": {
+                "entries": [
+                    {"entry_id": "entry_dormant", "domain": "mqtt", "disabled_by": None},
+                    {"entry_id": "entry_retry", "domain": "mqtt", "disabled_by": None},
+                ]
+            }
+        }
         responses = {
             "/api/config/config_entries/entry": {
                 "success": True,
@@ -3158,7 +3166,7 @@ class TestAuditConfigOrphans:
                     {
                         "id": "motion_light",
                         "use_blueprint": {
-                            "path": "automation/motion_light.yaml",
+                            "path": "motion_light.yaml",
                             "input": {"motion_entity": "binary_sensor.motion"},
                         },
                     }
@@ -3207,7 +3215,7 @@ class TestAuditConfigOrphans:
                     {
                         "id": "motion_light",
                         "use_blueprint": {
-                            "path": "automation/motion_light.yaml",
+                            "path": "motion_light.yaml",
                             "input": {"motion_entity": "binary_sensor.motion"},
                         },
                     }
@@ -3255,7 +3263,7 @@ class TestAuditConfigOrphans:
                     {
                         "id": "motion_light",
                         "use_blueprint": {
-                            "path": "automation/motion_light.yaml",
+                            "path": "motion_light.yaml",
                             "input": {"motion_entity": "binary_sensor.motion"},
                         },
                     }
@@ -3318,6 +3326,424 @@ class TestAuditConfigOrphans:
         assert "binary_sensor.motion" in result["reference_candidates"]
         assert result["reference_coverage_complete"] is True
         assert result["registry_orphan_evidenced"] == []
+
+    @pytest.mark.asyncio
+    async def test_blueprint_is_resolved_in_its_domain_directory(self):
+        Path(self.config_path, "automations.yaml").write_text(
+            yaml.dump([{"id": "motion", "use_blueprint": {"path": "motion_light.yaml"}}]),
+            encoding="utf-8",
+        )
+        decoy = Path(self.config_path, "blueprints", "motion_light.yaml")
+        decoy.parent.mkdir(parents=True, exist_ok=True)
+        decoy.write_text(
+            "blueprint:\n  name: Decoy\n  domain: automation\ntrigger:\n"
+            "  - platform: state\n    entity_id: light.decoy\n",
+            encoding="utf-8",
+        )
+        real = Path(self.config_path, "blueprints", "automation", "motion_light.yaml")
+        real.parent.mkdir(parents=True, exist_ok=True)
+        real.write_text(
+            "blueprint:\n  name: Real\n  domain: automation\ntrigger:\n"
+            "  - platform: state\n    entity_id: light.real\n",
+            encoding="utf-8",
+        )
+        registry = self._registry(
+            {"entity_id": "light.real", "config_entry_id": "entry_removed"},
+            {"entity_id": "light.decoy", "config_entry_id": "entry_removed"},
+        )
+
+        result = await self._audit(registry)
+
+        assert result["reference_source_coverage"]["blueprint_instances"] == "SCANNED"
+        assert "light.real" in result["reference_candidates"]
+        assert result["registry_orphan_evidenced"] == ["light.decoy"]
+
+    @pytest.mark.asyncio
+    async def test_blueprint_outside_the_domain_directory_downgrades_coverage(self):
+        Path(self.config_path, "automations.yaml").write_text(
+            yaml.dump([{"id": "motion", "use_blueprint": {"path": "motion_light.yaml"}}]),
+            encoding="utf-8",
+        )
+        decoy = Path(self.config_path, "blueprints", "motion_light.yaml")
+        decoy.parent.mkdir(parents=True, exist_ok=True)
+        decoy.write_text(
+            "blueprint:\n  name: Decoy\n  domain: automation\ntrigger:\n"
+            "  - platform: state\n    entity_id: light.decoy\n",
+            encoding="utf-8",
+        )
+
+        result = await self._audit(
+            self._registry({"entity_id": "light.decoy", "config_entry_id": "entry_removed"})
+        )
+
+        assert result["reference_source_coverage"]["blueprint_instances"] == "PARTIAL"
+        assert "light.decoy" not in result["reference_candidates"]
+
+    @pytest.mark.asyncio
+    async def test_unused_blueprints_compare_domain_relative_paths(self):
+        for relative in (
+            "automation/motion.yaml",
+            "automation/unused.yaml",
+            "template/forward.yaml",
+        ):
+            blueprint = Path(self.config_path, "blueprints", relative)
+            blueprint.parent.mkdir(parents=True, exist_ok=True)
+            blueprint.write_text("blueprint: {}\n", encoding="utf-8")
+        Path(self.config_path, "automations.yaml").write_text(
+            yaml.dump([{"id": "bp", "use_blueprint": {"path": "motion.yaml"}}]),
+            encoding="utf-8",
+        )
+
+        result = await self._audit(self._registry())
+
+        assert result["unused_blueprints"] == ["automation/unused.yaml", "template/forward.yaml"]
+
+    @pytest.mark.asyncio
+    async def test_blueprint_with_cyclic_alias_downgrades_coverage(self):
+        Path(self.config_path, "automations.yaml").write_text(
+            yaml.dump([{"id": "cyclic", "use_blueprint": {"path": "cyclic.yaml"}}]),
+            encoding="utf-8",
+        )
+        blueprint = Path(self.config_path, "blueprints", "automation", "cyclic.yaml")
+        blueprint.parent.mkdir(parents=True, exist_ok=True)
+        blueprint.write_text(
+            "blueprint:\n  name: Cyclic\n  domain: automation\ntrigger:\n"
+            "  - platform: state\n    entity_id: binary_sensor.motion\n"
+            "action: &cycle\n  - *cycle\n",
+            encoding="utf-8",
+        )
+        registry = self._registry(
+            {"entity_id": "binary_sensor.motion", "config_entry_id": "entry_removed"}
+        )
+
+        result = await self._audit(registry)
+
+        assert result["success"] is True
+        assert result["reference_source_coverage"]["blueprint_instances"] == "PARTIAL"
+        assert "binary_sensor.motion" in result["reference_candidates"]
+
+    @pytest.mark.asyncio
+    async def test_dashboard_declarations_under_lovelace_dashboards_are_scanned(self):
+        Path(self.config_path, "automations.yaml").write_text("[]\n", encoding="utf-8")
+        Path(self.config_path, "configuration.yaml").write_text(
+            "lovelace:\n"
+            "  dashboards:\n"
+            "    office-view:\n"
+            "      mode: yaml\n"
+            "      filename: office.yaml\n"
+            "      title: Office\n",
+            encoding="utf-8",
+        )
+        Path(self.config_path, "office.yaml").write_text(
+            "views:\n  - cards:\n      - type: entity\n        entity: light.office_display\n",
+            encoding="utf-8",
+        )
+        registry = self._registry(
+            {"entity_id": "light.office_display", "config_entry_id": "entry_removed"}
+        )
+
+        result = await self._audit(registry)
+
+        assert result["reference_source_coverage"]["dashboards_ui"] == "SCANNED"
+        assert "light.office_display" in result["reference_candidates"]
+        assert result["registry_orphan_evidenced"] == []
+
+    @pytest.mark.asyncio
+    async def test_unreadable_dashboard_storage_downgrades_coverage(self):
+        Path(self.config_path, "automations.yaml").write_text("[]\n", encoding="utf-8")
+        storage_dir = Path(self.config_path, ".storage")
+        storage_dir.mkdir(exist_ok=True)
+        (storage_dir / "lovelace").write_text("{not json", encoding="utf-8")
+        (storage_dir / "lovelace_dashboards").write_text("[not json", encoding="utf-8")
+        registry = self._registry(
+            {"entity_id": "sensor.registry_zombie", "config_entry_id": "entry_removed"}
+        )
+
+        result = await self._audit(registry)
+
+        assert result["reference_source_coverage"]["dashboards_ui"] == "PARTIAL"
+        assert result["reference_coverage_complete"] is False
+        assert result["registry_orphan_evidenced"] == []
+
+    @pytest.mark.asyncio
+    async def test_missing_default_yaml_dashboard_downgrades_coverage(self):
+        Path(self.config_path, "automations.yaml").write_text("[]\n", encoding="utf-8")
+        Path(self.config_path, "configuration.yaml").write_text(
+            "lovelace:\n  mode: yaml\n", encoding="utf-8"
+        )
+
+        result = await self._audit(self._registry())
+
+        assert result["reference_source_coverage"]["dashboards_ui"] == "PARTIAL"
+
+    @pytest.mark.asyncio
+    async def test_labeled_automation_and_script_sections_are_scanned(self):
+        Path(self.config_path, "automations_presence.yaml").write_text(
+            "- id: presence\n"
+            "  trigger:\n"
+            "    platform: state\n"
+            "    entity_id: device_tracker.phone\n"
+            "  action: []\n",
+            encoding="utf-8",
+        )
+        Path(self.config_path, "configuration.yaml").write_text(
+            "automation manual:\n"
+            "  - id: manual\n"
+            "    trigger:\n"
+            "      platform: state\n"
+            "      entity_id: binary_sensor.motion\n"
+            "    action: []\n"
+            "automation presence: !include automations_presence.yaml\n"
+            "script evening:\n"
+            "  evening_lights:\n"
+            "    sequence:\n"
+            "      - service: light.turn_on\n"
+            "        target:\n"
+            "          entity_id: light.living_room\n",
+            encoding="utf-8",
+        )
+        registry = self._registry(
+            {"entity_id": "binary_sensor.motion", "config_entry_id": "entry_removed"},
+            {"entity_id": "device_tracker.phone", "config_entry_id": "entry_removed"},
+            {"entity_id": "light.living_room", "config_entry_id": "entry_removed"},
+            {
+                "entity_id": "script.evening_lights",
+                "platform": "script",
+                "unique_id": "evening_lights",
+            },
+        )
+
+        result = await self._audit(registry)
+
+        assert result["reference_source_coverage"]["automations_yaml"] == "SCANNED"
+        assert result["reference_source_coverage"]["scripts_yaml"] == "SCANNED"
+        assert "binary_sensor.motion" in result["reference_candidates"]
+        assert "device_tracker.phone" in result["reference_candidates"]
+        assert "light.living_room" in result["reference_candidates"]
+        assert self._finding(result, "script.evening_lights")["coverage"]["reasons"] == [
+            "SOURCE_DEFINITION_PRESENT"
+        ]
+        assert result["registry_orphan_evidenced"] == []
+
+    @pytest.mark.asyncio
+    async def test_labeled_template_sections_are_scanned(self):
+        Path(self.config_path, "automations.yaml").write_text("[]\n", encoding="utf-8")
+        Path(self.config_path, "configuration.yaml").write_text(
+            "template presence:\n"
+            "  - binary_sensor:\n"
+            "      - name: Someone home\n"
+            "        state: \"{{ is_state('binary_sensor.motion', 'on') }}\"\n",
+            encoding="utf-8",
+        )
+
+        result = await self._audit(self._registry())
+
+        assert result["reference_source_coverage"]["templates"] == "SCANNED"
+        assert result["dynamic_unresolved_references"] == ["binary_sensor.motion"]
+
+    @pytest.mark.asyncio
+    async def test_template_blueprint_instances_are_resolved(self):
+        Path(self.config_path, "automations.yaml").write_text("[]\n", encoding="utf-8")
+        blueprint = Path(self.config_path, "blueprints", "template", "forward.yaml")
+        blueprint.parent.mkdir(parents=True, exist_ok=True)
+        blueprint.write_text(
+            "blueprint:\n"
+            "  name: Forward\n"
+            "  domain: template\n"
+            "  input:\n"
+            "    watch_entity:\n"
+            "      name: Watched entity\n"
+            "sensor:\n"
+            "  - name: Forwarded\n"
+            "    triggers:\n"
+            "      - trigger: state\n"
+            "        entity_id: !input watch_entity\n"
+            '    state: "on"\n',
+            encoding="utf-8",
+        )
+        Path(self.config_path, "configuration.yaml").write_text(
+            "template:\n"
+            "  - use_blueprint:\n"
+            "      path: forward.yaml\n"
+            "      input:\n"
+            "        watch_entity: binary_sensor.motion\n",
+            encoding="utf-8",
+        )
+        registry = self._registry(
+            {"entity_id": "binary_sensor.motion", "config_entry_id": "entry_removed"}
+        )
+
+        result = await self._audit(registry)
+
+        assert result["reference_source_coverage"]["blueprint_instances"] == "SCANNED"
+        assert "binary_sensor.motion" in result["reference_candidates"]
+        assert result["registry_orphan_evidenced"] == []
+
+    @pytest.mark.asyncio
+    async def test_malformed_state_rows_do_not_prove_absence(self):
+        Path(self.config_path, "automations.yaml").write_text("[]\n", encoding="utf-8")
+        registry = self._registry(
+            {"entity_id": "sensor.registry_zombie", "config_entry_id": "entry_removed"}
+        )
+        responses = {"/api/states": {"success": True, "data": [None]}}
+
+        result = await self._audit(registry, responses)
+
+        assert result["registry_orphan_evidenced"] == []
+        zombie = self._finding(result, "sensor.registry_zombie")
+        assert zombie["coverage"]["reasons"] == ["RUNTIME_STATE_UNAVAILABLE"]
+        assert zombie["owner_evidence"]["states_api"] == "degraded"
+        assert result["runtime_evidence"]["states_api"] == {
+            "status": "degraded",
+            "entity_count": 0,
+        }
+        assert result["data_quality"]["states_api"] == "degraded"
+
+    @pytest.mark.asyncio
+    async def test_malformed_config_entry_rows_do_not_prove_absence(self):
+        Path(self.config_path, "automations.yaml").write_text("[]\n", encoding="utf-8")
+        registry = self._registry(
+            {"entity_id": "sensor.registry_zombie", "config_entry_id": "entry_removed"}
+        )
+        responses = {"/api/config/config_entries/entry": {"success": True, "data": [None]}}
+
+        result = await self._audit(registry, responses)
+
+        assert result["registry_orphan_evidenced"] == []
+        zombie = self._finding(result, "sensor.registry_zombie")
+        assert zombie["coverage"]["reasons"] == ["CONFIG_ENTRY_API_DEGRADED"]
+        assert zombie["owner_evidence"]["config_entries_api"] == "degraded"
+        assert result["runtime_evidence"]["config_entries_api"] == {
+            "status": "degraded",
+            "entry_count": 0,
+        }
+
+    @pytest.mark.asyncio
+    async def test_failed_unload_owner_stays_a_candidate(self):
+        Path(self.config_path, "automations.yaml").write_text("[]\n", encoding="utf-8")
+        registry = self._registry({"entity_id": "sensor.stuck", "config_entry_id": "entry_stuck"})
+        registry["core.config_entries"] = {
+            "data": {"entries": [{"entry_id": "entry_stuck", "domain": "mqtt"}]}
+        }
+        responses = {
+            "/api/config/config_entries/entry": {
+                "success": True,
+                "data": [{"entry_id": "entry_stuck", "state": "failed_unload"}],
+            }
+        }
+
+        result = await self._audit(registry, responses)
+
+        assert result["registry_orphan_evidenced"] == []
+        stuck = self._finding(result, "sensor.stuck")
+        assert stuck["class"] == "REGISTRY_ORPHAN_CANDIDATE"
+        assert stuck["coverage"]["reasons"] == ["OWNER_CONFIG_ENTRY_FAILED_UNLOAD"]
+
+    @pytest.mark.asyncio
+    async def test_unknown_disabled_status_keeps_not_loaded_owner_a_candidate(self):
+        Path(self.config_path, "automations.yaml").write_text("[]\n", encoding="utf-8")
+        registry = self._registry(
+            {"entity_id": "sensor.dormant", "config_entry_id": "entry_dormant"}
+        )
+        responses = {
+            "/api/config/config_entries/entry": {
+                "success": True,
+                "data": [{"entry_id": "entry_dormant", "state": "not_loaded"}],
+            }
+        }
+
+        result = await self._audit(registry, responses)
+
+        assert result["registry_orphan_evidenced"] == []
+        dormant = self._finding(result, "sensor.dormant")
+        assert dormant["coverage"]["reasons"] == ["OWNER_DISABLED_STATUS_UNKNOWN"]
+
+    @pytest.mark.asyncio
+    async def test_live_entity_blocks_promotion_under_a_not_loaded_owner(self):
+        Path(self.config_path, "automations.yaml").write_text("[]\n", encoding="utf-8")
+        registry = self._registry({"entity_id": "sensor.alive", "config_entry_id": "entry_off"})
+        registry["core.config_entries"] = {
+            "data": {"entries": [{"entry_id": "entry_off", "domain": "mqtt"}]}
+        }
+        responses = {
+            "/api/states": {
+                "success": True,
+                "data": [{"entity_id": "sensor.alive", "state": "on", "attributes": {}}],
+            },
+            "/api/config/config_entries/entry": {
+                "success": True,
+                "data": [{"entry_id": "entry_off", "state": "not_loaded"}],
+            },
+        }
+
+        result = await self._audit(registry, responses)
+
+        assert result["registry_orphan_evidenced"] == []
+        alive = self._finding(result, "sensor.alive")
+        assert alive["class"] == "REGISTRY_ORPHAN_CANDIDATE"
+        assert alive["coverage"]["reasons"] == [
+            "OWNER_CONFIG_ENTRY_NOT_LOADED",
+            "RUNTIME_ENTITY_PRESENT",
+        ]
+
+    @pytest.mark.asyncio
+    async def test_transitional_owner_blocks_restored_evidence(self):
+        Path(self.config_path, "automations.yaml").write_text("[]\n", encoding="utf-8")
+        registry = self._registry({"entity_id": "sensor.zombie", "config_entry_id": "entry_retry"})
+        registry["core.config_entries"] = {
+            "data": {"entries": [{"entry_id": "entry_retry", "domain": "mqtt"}]}
+        }
+        responses = {
+            "/api/states": {
+                "success": True,
+                "data": [
+                    {
+                        "entity_id": "sensor.zombie",
+                        "state": "unavailable",
+                        "attributes": {"restored": True},
+                    }
+                ],
+            },
+            "/api/config/config_entries/entry": {
+                "success": True,
+                "data": [{"entry_id": "entry_retry", "state": "setup_retry"}],
+            },
+        }
+
+        result = await self._audit(registry, responses)
+
+        assert result["registry_orphan_evidenced"] == []
+        zombie = self._finding(result, "sensor.zombie")
+        assert zombie["class"] == "REGISTRY_ORPHAN_CANDIDATE"
+        assert zombie["coverage"]["reasons"] == [
+            "ENTITY_RESTORED_BY_RUNTIME",
+            "OWNER_CONFIG_ENTRY_SETUP_RETRY",
+        ]
+
+    @pytest.mark.asyncio
+    async def test_generation_digest_tracks_script_rename(self):
+        scripts_path = Path(self.config_path, "scripts.yaml")
+        scripts_path.write_text(
+            "night_mode:\n"
+            "  sequence:\n"
+            "    - service: light.turn_on\n"
+            "      target:\n"
+            "        entity_id: light.living_room\n",
+            encoding="utf-8",
+        )
+
+        first = await self._audit(self._registry())
+        scripts_path.write_text(
+            "evening_mode:\n"
+            "  sequence:\n"
+            "    - service: light.turn_on\n"
+            "      target:\n"
+            "        entity_id: light.living_room\n",
+            encoding="utf-8",
+        )
+        second = await self._audit(self._registry())
+
+        assert second["source_snapshot"]["generation"] != first["source_snapshot"]["generation"]
 
     @pytest.mark.asyncio
     async def test_exception_handler(self):
@@ -4070,6 +4496,90 @@ class TestAuditCoverageHelpers:
             "cover.garage",
         }
 
+    def test_dashboard_entity_walk_visits_each_shared_node_once(self):
+        from tools.composite import _extract_dashboard_entities
+
+        level = [{"type": "entity", "entity": "light.living_room"}]
+        for _ in range(26):
+            level = [level, level]
+        found: set[str] = set()
+
+        _extract_dashboard_entities(level, found)
+
+        assert found == {"light.living_room"}
+
+    def test_blueprint_instance_discovery_visits_each_shared_node_once(self):
+        from tools.composite import _find_blueprint_instances
+
+        instance = {"id": "bp", "use_blueprint": {"path": "motion.yaml"}}
+        level = [instance]
+        for _ in range(20):
+            level = [level, level]
+
+        assert _find_blueprint_instances(level) == [instance]
+
+        distinct = [
+            {"use_blueprint": {"path": "motion.yaml"}},
+            {"use_blueprint": {"path": "motion.yaml"}},
+        ]
+        assert len(_find_blueprint_instances(distinct)) == 2
+
+    def test_substitute_blueprint_inputs_keeps_shared_nodes_shared(self):
+        from tools.composite import _substitute_blueprint_inputs
+
+        shared = ["!input light_target"]
+        level = [shared, shared]
+        value = {"action": [level, level]}
+
+        result, acyclic = _substitute_blueprint_inputs(value, {"light_target": "light.hallway"})
+
+        assert acyclic is True
+        assert result["action"][0][0][0] == "light.hallway"
+        assert result["action"][0][0] is result["action"][1][1]
+
+        cyclic: list = []
+        cyclic.append(cyclic)
+        result, acyclic = _substitute_blueprint_inputs(cyclic, {})
+
+        assert acyclic is False
+        assert result is cyclic
+
+        from tools.composite import _has_unresolved_input
+
+        assert _has_unresolved_input(cyclic) is False
+
+    def test_labeled_configuration_values_include_labeled_sections(self):
+        from tools.composite import _labeled_configuration_values
+
+        configuration = {
+            "automation": [1],
+            "automation manual": [2],
+            "automation public transport": [3],
+            "automations": [4],
+            "script": {"a": {}},
+            "script evening": {"b": {}},
+        }
+
+        assert _labeled_configuration_values(configuration, "automation") == [[1], [2], [3]]
+        assert _labeled_configuration_values(configuration, "script") == [{"a": {}}, {"b": {}}]
+        assert _labeled_configuration_values(None, "script") == []
+        assert _labeled_configuration_values({"scene": []}, "template") == []
+
+    def test_used_blueprint_paths_are_relative_to_the_blueprint_root(self):
+        from tools.composite import _used_blueprint_paths
+
+        instances = [
+            {"use_blueprint": {"path": "homeassistant/motion.yaml"}},
+            {"use_blueprint": {"path": "./custom.yaml"}},
+            {"use_blueprint": {}},
+            {"use_blueprint": "not a mapping"},
+        ]
+
+        assert _used_blueprint_paths(instances, "automation") == {
+            "automation/homeassistant/motion.yaml",
+            "automation/custom.yaml",
+        }
+
     def test_blueprint_inputs_with_defaults_mirrors_home_assistant(self):
         from tools.composite import _blueprint_inputs_with_defaults
 
@@ -4313,7 +4823,7 @@ class TestAuditCoverageHelpers:
             "blueprint: {}\n", encoding="utf-8"
         )
         Path(root / "automations.yaml").write_text(
-            yaml.dump([{"id": "bp", "use_blueprint": {"path": "automation/used.yaml"}}]),
+            yaml.dump([{"id": "bp", "use_blueprint": {"path": "used.yaml"}}]),
             encoding="utf-8",
         )
         with (
@@ -4325,7 +4835,7 @@ class TestAuditCoverageHelpers:
         assert scanned["reference_source_coverage"]["blueprint_instances"] == "SCANNED"
 
         Path(root / "automations.yaml").write_text(
-            yaml.dump([{"id": "bp", "use_blueprint": {"path": "automation/missing.yaml"}}]),
+            yaml.dump([{"id": "bp", "use_blueprint": {"path": "missing.yaml"}}]),
             encoding="utf-8",
         )
         with (
