@@ -11,6 +11,7 @@ Tests composite/aggregate functions that combine multiple operations:
 
 import json
 import os
+from datetime import date
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -2707,29 +2708,142 @@ class TestAuditCoverageHelpers:
         assert _without_dynamic_strings({"service": "light.turn_on"}) == {"service": ""}
         assert _without_dynamic_strings("{{ dynamic }}") == ""
 
-    def test_cyclic_dict_digest_returns_marker_without_recursion_error(self):
-        from tools.composite import _canonical_digest_value
+    @staticmethod
+    def _digest(value: object) -> str:
+        from tools.composite import _hash_canonical_value
 
-        cyclic = {"name": "root"}
+        return _hash_canonical_value(value, set(), {})
+
+    @staticmethod
+    def _shared_alias_bomb(leaf: object, depth: int = 14) -> dict[str, object]:
+        """Two references to the previous anchor at every level."""
+        shared: object = leaf
+        for _ in range(depth):
+            shared = {"left": shared, "right": shared}
+        return {"root": shared}
+
+    def test_digest_separates_type_domains(self):
+        # An empty mapping and an empty sequence are different values.
+        assert self._digest({}) != self._digest([])
+        # A mapping key keeps its own type instead of being flattened to text.
+        assert self._digest({1: "x"}) != self._digest({"1": "x"})
+        # A YAML timestamp scalar is not the same value as an equal string.
+        assert self._digest(date(2026, 1, 1)) != self._digest("2026-01-01")
+        assert self._digest(True) != self._digest("true")
+        assert self._digest(1) != self._digest(1.0)
+
+    def test_cyclic_digest_is_stable_and_marked_without_recursion_error(self):
+        cyclic: dict[str, object] = {"name": "root"}
         cyclic["self"] = cyclic
-        assert _canonical_digest_value(cyclic) == {
-            "name": "root",
-            "self": {"__cycle__": True},
-        }
 
-    def test_cyclic_list_digest_returns_marker_without_recursion_error(self):
-        from tools.composite import _canonical_digest_value
+        assert self._digest(cyclic) == self._digest(cyclic)
+        assert self._digest(cyclic) != self._digest({"name": "root"})
 
-        cyclic = ["leaf"]
-        cyclic.append(cyclic)
-        assert _canonical_digest_value(cyclic) == ["leaf", {"__cycle__": True}]
-
-    def test_shared_acyclic_alias_canonicalizes_normally(self):
-        from tools.composite import _canonical_digest_value
-
+    def test_shared_acyclic_alias_hashes_like_the_expanded_value(self):
         shared = {"k": "v"}
-        root = {"a": shared, "b": shared}
-        assert _canonical_digest_value(root) == {"a": {"k": "v"}, "b": {"k": "v"}}
+        assert self._digest({"a": shared, "b": shared}) == self._digest(
+            {"a": {"k": "v"}, "b": {"k": "v"}}
+        )
+
+    def test_without_dynamic_strings_keeps_shared_nodes_shared(self):
+        from tools.composite import _without_dynamic_strings
+
+        transformed = _without_dynamic_strings(
+            self._shared_alias_bomb({"service": "light.turn_on", "entity_id": "light.living_room"})
+        )
+
+        # Every alias reference would otherwise be rebuilt as its own copy.
+        node: object = transformed["root"]
+        for _ in range(14):
+            assert isinstance(node, dict)
+            assert node["left"] is node["right"]
+            node = node["left"]
+        assert node == {"service": "", "entity_id": "light.living_room"}
+
+    def test_collect_dynamic_references_visits_each_shared_node_once(self):
+        from tools.composite import _collect_dynamic_references
+
+        class CountingDict(dict):
+            visits = 0
+
+            def values(self):
+                CountingDict.visits += 1
+                return super().values()
+
+        found: set[str] = set()
+        _collect_dynamic_references(
+            self._shared_alias_bomb(CountingDict(entity_id="{{ states('light.living_room') }}")),
+            found,
+        )
+
+        assert "light.living_room" in found
+        assert CountingDict.visits == 1
+
+    def test_entity_extraction_visits_each_shared_node_once(self):
+        from tools.automations import _extract_entities_recursive
+
+        class CountingDict(dict):
+            visits = 0
+
+            def items(self):
+                CountingDict.visits += 1
+                return super().items()
+
+        found: set[str] = set()
+        _extract_entities_recursive(
+            self._shared_alias_bomb(CountingDict(entity_id="light.living_room")), found
+        )
+
+        assert found == {"light.living_room"}
+        assert CountingDict.visits == 1
+
+    def test_reference_walkers_survive_reference_cycles(self):
+        from tools.automations import _extract_entities_recursive
+        from tools.composite import _collect_dynamic_references, _without_dynamic_strings
+
+        cyclic: list[object] = [{"entity_id": "light.living_room"}]
+        cyclic.append(cyclic)
+
+        entities: set[str] = set()
+        _extract_entities_recursive(cyclic, entities)
+        assert entities == {"light.living_room"}
+
+        dynamic: set[str] = set()
+        _collect_dynamic_references(
+            [{"template": "{{ states('light.living_room') }}"}, cyclic], dynamic
+        )
+        assert dynamic == {"light.living_room"}
+
+        transformed = _without_dynamic_strings(cyclic)
+        assert transformed is not cyclic
+        assert transformed[0] == {"entity_id": "light.living_room"}
+        assert transformed[1] is transformed
+
+    @pytest.mark.asyncio
+    async def test_audit_scans_shared_alias_sources_without_expanding_them(
+        self, mock_mcp, config_path, ha_url, ha_token
+    ):
+        from tools.composite import register_composite_tools
+
+        lines = ["first: &level0", "  entity_id: light.living_room"]
+        for level in range(1, 15):
+            lines += [
+                f"level_{level}: &level{level}",
+                f"  left: *level{level - 1}",
+                f"  right: *level{level - 1}",
+            ]
+        (Path(config_path) / "scripts.yaml").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+        with (
+            patch("tools.composite.load_registry", return_value={}),
+            patch("tools.composite.make_ha_request", return_value={"success": True, "data": []}),
+        ):
+            register_composite_tools(mock_mcp, config_path, ha_url, ha_token)
+            result = json.loads(await mock_mcp._tools["audit_config_orphans"]())
+
+        assert result["success"] is True
+        assert result["reference_source_coverage"]["scripts_yaml"] == "SCANNED"
+        assert "light.living_room" not in result["orphan_entities"]
 
     def test_source_generation_digest_is_stable_for_cyclic_sources(self, tmp_path):
         from tools.composite import _source_generation_digest

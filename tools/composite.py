@@ -1072,35 +1072,7 @@ def _collect_template_records(
     return [], "FAILED"
 
 
-def _canonical_digest_value(data: Any) -> Any:
-    """Render parsed YAML data into a deterministic JSON-safe structure."""
-    return _canonical_digest_value_active(data, set())
-
-
-def _canonical_digest_value_active(data: Any, active: set[int]) -> Any:
-    """Canonicalize one node, breaking reference cycles via the active object-id set."""
-    if isinstance(data, dict):
-        node_id = id(data)
-        if node_id in active:
-            return {"__cycle__": True}
-        active.add(node_id)
-        try:
-            ordered = sorted(data.items(), key=lambda item: str(item[0]))
-            return {
-                str(key): _canonical_digest_value_active(value, active) for key, value in ordered
-            }
-        finally:
-            active.discard(node_id)
-    if isinstance(data, list):
-        node_id = id(data)
-        if node_id in active:
-            return {"__cycle__": True}
-        active.add(node_id)
-        try:
-            return [_canonical_digest_value_active(item, active) for item in data]
-        finally:
-            active.discard(node_id)
-    return data
+_CYCLE_DIGEST = hashlib.sha256(b"C").hexdigest()
 
 
 def _hash_canonical_value(
@@ -1108,22 +1080,30 @@ def _hash_canonical_value(
     active: set[int],
     memo: dict[int, str],
 ) -> str:
-    """Hash one YAML node with bounded cycle and shared-alias expansion."""
+    """Hash one YAML node with bounded cycle and shared-alias expansion.
+
+    Every node is tagged with its kind, so values from different type domains
+    never share a digest: a mapping is not a sequence, an empty mapping is
+    not an empty sequence, a key keeps its own type, and a YAML scalar such as
+    a timestamp is not the string it renders to.
+    """
+    digest = hashlib.sha256()
     if isinstance(data, dict):
         node_id = id(data)
         if node_id in active:
-            return hashlib.sha256(b'{"__cycle__":true}').hexdigest()
+            return _CYCLE_DIGEST
         if node_id in memo:
             return memo[node_id]
         active.add(node_id)
-        digest = hashlib.sha256()
         try:
-            for key, value in sorted(data.items(), key=lambda item: str(item[0])):
-                key_bytes = str(key).encode("utf-8")
+            digest.update(b"M")
+            for key, value in sorted(
+                data.items(), key=lambda item: (str(item[0]), type(item[0]).__name__)
+            ):
+                key_bytes = type(key).__name__.encode("utf-8") + b"\x00" + str(key).encode("utf-8")
                 digest.update(len(key_bytes).to_bytes(8, "big"))
                 digest.update(key_bytes)
-                value_digest = _hash_canonical_value(value, active, memo)
-                digest.update(bytes.fromhex(value_digest))
+                digest.update(bytes.fromhex(_hash_canonical_value(value, active, memo)))
         finally:
             active.discard(node_id)
         memo[node_id] = digest.hexdigest()
@@ -1131,20 +1111,24 @@ def _hash_canonical_value(
     if isinstance(data, list):
         node_id = id(data)
         if node_id in active:
-            return hashlib.sha256(b'{"__cycle__":true}').hexdigest()
+            return _CYCLE_DIGEST
         if node_id in memo:
             return memo[node_id]
         active.add(node_id)
-        digest = hashlib.sha256()
         try:
+            digest.update(b"S")
+            digest.update(len(data).to_bytes(8, "big"))
             for value in data:
                 digest.update(bytes.fromhex(_hash_canonical_value(value, active, memo)))
         finally:
             active.discard(node_id)
         memo[node_id] = digest.hexdigest()
         return memo[node_id]
-    encoded = json.dumps(data, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8")
-    return hashlib.sha256(encoded).hexdigest()
+    digest.update(b"V")
+    digest.update(type(data).__name__.encode("utf-8"))
+    digest.update(b"\x00")
+    digest.update(json.dumps(data, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8"))
+    return digest.hexdigest()
 
 
 def _source_generation_digest(config_path: str, sources: dict[str, Any]) -> str:
@@ -1157,35 +1141,63 @@ def _source_generation_digest(config_path: str, sources: dict[str, Any]) -> str:
     return digest.hexdigest()
 
 
-def _without_dynamic_strings(data: Any) -> Any:
-    """Return source data with Jinja strings and unresolved tags excluded from static scans."""
+def _without_dynamic_strings(data: Any, memo: dict[int, Any] | None = None) -> Any:
+    """Return source data with Jinja strings and unresolved tags excluded from static scans.
+
+    Each container is rebuilt once per object identity, so a node shared through
+    YAML aliases is copied once and stays shared in the result, and a reference
+    cycle reproduces itself instead of recursing forever.
+    """
     if isinstance(data, HomeAssistantTag):
         return ""
     if isinstance(data, str):
         return "" if "{{" in data or "{%" in data else data
     if isinstance(data, list):
-        return [_without_dynamic_strings(item) for item in data]
+        known = {} if memo is None else memo
+        node_id = id(data)
+        if node_id in known:
+            return known[node_id]
+        items: list[Any] = []
+        known[node_id] = items
+        items.extend(_without_dynamic_strings(item, known) for item in data)
+        return items
     if isinstance(data, dict):
-        return {
-            key: ""
-            if key in {"service", "action"} and isinstance(value, str)
-            else _without_dynamic_strings(value)
-            for key, value in data.items()
-        }
+        known = {} if memo is None else memo
+        node_id = id(data)
+        if node_id in known:
+            return known[node_id]
+        mapping: dict[Any, Any] = {}
+        known[node_id] = mapping
+        for key, value in data.items():
+            mapping[key] = (
+                ""
+                if key in {"service", "action"} and isinstance(value, str)
+                else _without_dynamic_strings(value, known)
+            )
+        return mapping
     return data
 
 
-def _collect_dynamic_references(data: Any, found: set[str]) -> None:
-    """Collect references that require runtime Jinja evaluation."""
+def _collect_dynamic_references(
+    data: Any, found: set[str], visited: set[int] | None = None
+) -> None:
+    """Collect references that require runtime Jinja evaluation.
+
+    Each container is visited once per object identity, so a shared alias node
+    is scanned once and a reference cycle stops where it started.
+    """
     if isinstance(data, str):
         if "{{" in data or "{%" in data:
             _extract_entities_recursive({"entity_id": data}, found)
-    elif isinstance(data, list):
-        for item in data:
-            _collect_dynamic_references(item, found)
-    elif isinstance(data, dict):
-        for value in data.values():
-            _collect_dynamic_references(value, found)
+    elif isinstance(data, (list, dict)):
+        known = set() if visited is None else visited
+        node_id = id(data)
+        if node_id in known:
+            return
+        known.add(node_id)
+        children = data if isinstance(data, list) else data.values()
+        for child in children:
+            _collect_dynamic_references(child, found, known)
 
 
 def _do_audit_config_orphans(
@@ -1248,10 +1260,9 @@ def _do_audit_config_orphans(
             else:
                 states_api_error = states_data.get("error", "Unknown error from /api/states")
 
-        all_config_entities: set[str] = set()
-        for source in all_audit_sources:
-            for item in source:
-                _extract_entities_recursive(_without_dynamic_strings(item), all_config_entities)
+        # Broken references come from the same sources and the same static
+        # extraction as the orphan candidates, so the walk is not repeated.
+        all_config_entities = referenced
 
         broken_references = sorted(all_config_entities - entity_ids)
 
