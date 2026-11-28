@@ -11,6 +11,7 @@ Tests composite/aggregate functions that combine multiple operations:
 
 import json
 import os
+from datetime import date
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -1711,6 +1712,159 @@ class TestAuditConfigOrphans:
         assert result["safe_to_delete"] is False
 
     @pytest.mark.asyncio
+    async def test_template_include_dir_merge_list_with_nested_include_is_scanned(self):
+        Path(self.config_path, "automations.yaml").write_text("[]\n", encoding="utf-8")
+        Path(self.config_path, "configuration.yaml").write_text(
+            "template: !include_dir_merge_list templates\n",
+            encoding="utf-8",
+        )
+        templates_dir = Path(self.config_path, "templates")
+        templates_dir.mkdir()
+        Path(templates_dir, "weather.yaml").write_text(
+            "- trigger:\n"
+            "    - platform: state\n"
+            "      entity_id: sensor.outdoor_probe\n"
+            "  sensor:\n"
+            "    - name: Outdoor Temperature\n"
+            "      state: \"{{ states('sensor.outdoor_probe') }}\"\n",
+            encoding="utf-8",
+        )
+        Path(templates_dir, "grouped.yaml").write_text(
+            "- trigger: !include inner_trigger.yaml\n"
+            "  sensor:\n"
+            "    - name: Indoor Humidity\n"
+            "      state: \"{{ states('sensor.indoor_probe') }}\"\n",
+            encoding="utf-8",
+        )
+        Path(templates_dir, "inner_trigger.yaml").write_text(
+            "- platform: state\n  entity_id: sensor.indoor_probe\n",
+            encoding="utf-8",
+        )
+        registry = {
+            "core.entity_registry": {
+                "data": {
+                    "entities": [
+                        {"entity_id": "sensor.outdoor_probe"},
+                        {"entity_id": "sensor.indoor_probe"},
+                    ]
+                }
+            }
+        }
+        with (
+            patch("tools.composite.load_registry") as mock_load,
+            patch("tools.composite.make_ha_request", return_value={"success": True, "data": []}),
+        ):
+            mock_load.side_effect = lambda name, path: registry.get(name, {})
+            result = json.loads(await self.mcp._tools["audit_config_orphans"]())
+
+        assert result["reference_source_coverage"]["templates"] == "SCANNED"
+        assert "sensor.outdoor_probe" not in result["orphan_entities"]
+        assert "sensor.indoor_probe" not in result["orphan_entities"]
+        assert result["source_scan_complete"] is True
+        assert result["safe_to_delete"] is False
+
+    @pytest.mark.asyncio
+    async def test_inaccessible_template_source_yields_insufficient_coverage(self):
+        Path(self.config_path, "automations.yaml").write_text("[]\n", encoding="utf-8")
+        Path(self.config_path, "configuration.yaml").write_text(
+            "template: !include_dir_merge_list missing_templates\n",
+            encoding="utf-8",
+        )
+        registry = {
+            "core.entity_registry": {
+                "data": {"entities": [{"entity_id": "sensor.temperature_living_room"}]}
+            }
+        }
+        with (
+            patch("tools.composite.load_registry") as mock_load,
+            patch("tools.composite.make_ha_request", return_value={"success": True, "data": []}),
+        ):
+            mock_load.side_effect = lambda name, path: registry.get(name, {})
+            result = json.loads(await self.mcp._tools["audit_config_orphans"]())
+
+        assert result["reference_source_coverage"]["templates"] == "INSUFFICIENT_COVERAGE"
+        assert result["source_scan_complete"] is False
+        assert "sensor.temperature_living_room" in result["orphan_entities"]
+        orphan_finding = next(
+            f for f in result["findings"] if f["entity_id"] == "sensor.temperature_living_room"
+        )
+        assert orphan_finding["class"] == "REGISTRY_ORPHAN_CANDIDATE"
+        assert result["safe_to_delete"] is False
+
+    @pytest.mark.asyncio
+    async def test_generation_digest_tracks_source_change(self):
+        Path(self.config_path, "automations.yaml").write_text("[]\n", encoding="utf-8")
+        Path(self.config_path, "configuration.yaml").write_text(
+            "template: !include templates.yaml\n",
+            encoding="utf-8",
+        )
+        nested_path = Path(self.config_path, "templates.yaml")
+        nested_path.write_text(
+            "- trigger:\n    - platform: state\n      entity_id: sensor.template_probe\n",
+            encoding="utf-8",
+        )
+        registry = {
+            "core.entity_registry": {"data": {"entities": [{"entity_id": "sensor.template_probe"}]}}
+        }
+
+        async def run_audit() -> dict:
+            with (
+                patch("tools.composite.load_registry") as mock_load,
+                patch(
+                    "tools.composite.make_ha_request",
+                    return_value={"success": True, "data": []},
+                ),
+            ):
+                mock_load.side_effect = lambda name, path: registry.get(name, {})
+                return json.loads(await self.mcp._tools["audit_config_orphans"]())
+
+        first = await run_audit()
+        generation = first["source_snapshot"]["generation"]
+        assert generation != "UNKNOWN"
+        assert len(generation) == 64
+        int(generation, 16)
+
+        second = await run_audit()
+        assert second["source_snapshot"]["generation"] == generation
+
+        nested_path.write_text(
+            "- trigger:\n"
+            "    - platform: state\n"
+            "      entity_id: sensor.template_probe\n"
+            "  sensor:\n"
+            "    - name: Template Sensor\n",
+            encoding="utf-8",
+        )
+        third = await run_audit()
+        assert third["source_snapshot"]["generation"] != generation
+
+    @pytest.mark.asyncio
+    async def test_deletion_authorization_is_never_granted(self):
+        Path(self.config_path, "automations.yaml").write_text("[]\n", encoding="utf-8")
+        Path(self.config_path, "configuration.yaml").write_text(
+            "template: !include missing_templates.yaml\n",
+            encoding="utf-8",
+        )
+        registry = {
+            "core.entity_registry": {
+                "data": {"entities": [{"entity_id": "sensor.temperature_living_room"}]}
+            }
+        }
+        with (
+            patch("tools.composite.load_registry") as mock_load,
+            patch("tools.composite.make_ha_request", return_value={"success": True, "data": []}),
+        ):
+            mock_load.side_effect = lambda name, path: registry.get(name, {})
+            result = json.loads(await self.mcp._tools["audit_config_orphans"]())
+
+        assert result["deletion_authorization"]["status"] == "DENIED"
+        assert result["safe_to_delete"] is False
+        assert result["reference_coverage_complete"] is False
+        finding_classes = {f["class"] for f in result["findings"]}
+        assert "REGISTRY_ORPHAN_EVIDENCED" not in finding_classes
+        assert not any(f["class"].endswith("_EVIDENCED") for f in result["findings"])
+
+    @pytest.mark.asyncio
     async def test_dynamic_jinja_is_unresolved_not_missing_reference(self):
         automations = [
             {
@@ -1956,12 +2110,12 @@ class TestAuditCoverageHelpers:
         records, status = _collect_package_records(str(tmp_path), configuration)
         assert status == "SCANNED"
         assert records[0]["automation"]
-        assert _collect_template_records(configuration) == (
+        assert _collect_template_records(str(tmp_path), configuration) == (
             [{"sensor": [{"name": "x"}]}],
             "SCANNED",
         )
-        assert _collect_template_records(None) == ([], "NOT_PRESENT")
-        assert _collect_template_records({"template": "bad"}) == ([], "FAILED")
+        assert _collect_template_records(str(tmp_path), None) == ([], "NOT_PRESENT")
+        assert _collect_template_records(str(tmp_path), {"template": "bad"}) == ([], "FAILED")
 
     def test_package_include_file_and_directory_forms(self, tmp_path):
         from tools.composite import _collect_package_records
@@ -2553,6 +2707,243 @@ class TestAuditCoverageHelpers:
         assert _without_dynamic_strings(3) == 3
         assert _without_dynamic_strings({"service": "light.turn_on"}) == {"service": ""}
         assert _without_dynamic_strings("{{ dynamic }}") == ""
+
+    @staticmethod
+    def _digest(value: object) -> str:
+        from tools.composite import _hash_canonical_value
+
+        return _hash_canonical_value(value, set(), {})
+
+    @staticmethod
+    def _shared_alias_bomb(leaf: object, depth: int = 14) -> dict[str, object]:
+        """Two references to the previous anchor at every level."""
+        shared: object = leaf
+        for _ in range(depth):
+            shared = {"left": shared, "right": shared}
+        return {"root": shared}
+
+    def test_digest_separates_type_domains(self):
+        # An empty mapping and an empty sequence are different values.
+        assert self._digest({}) != self._digest([])
+        # A mapping key keeps its own type instead of being flattened to text.
+        assert self._digest({1: "x"}) != self._digest({"1": "x"})
+        # A YAML timestamp scalar is not the same value as an equal string.
+        assert self._digest(date(2026, 1, 1)) != self._digest("2026-01-01")
+        assert self._digest(True) != self._digest("true")
+        assert self._digest(1) != self._digest(1.0)
+
+    def test_cyclic_digest_is_stable_and_marked_without_recursion_error(self):
+        cyclic: dict[str, object] = {"name": "root"}
+        cyclic["self"] = cyclic
+
+        assert self._digest(cyclic) == self._digest(cyclic)
+        assert self._digest(cyclic) != self._digest({"name": "root"})
+
+    def test_shared_acyclic_alias_hashes_like_the_expanded_value(self):
+        shared = {"k": "v"}
+        assert self._digest({"a": shared, "b": shared}) == self._digest(
+            {"a": {"k": "v"}, "b": {"k": "v"}}
+        )
+
+    def test_without_dynamic_strings_keeps_shared_nodes_shared(self):
+        from tools.composite import _without_dynamic_strings
+
+        transformed = _without_dynamic_strings(
+            self._shared_alias_bomb({"service": "light.turn_on", "entity_id": "light.living_room"})
+        )
+
+        # Every alias reference would otherwise be rebuilt as its own copy.
+        node: object = transformed["root"]
+        for _ in range(14):
+            assert isinstance(node, dict)
+            assert node["left"] is node["right"]
+            node = node["left"]
+        assert node == {"service": "", "entity_id": "light.living_room"}
+
+    def test_collect_dynamic_references_visits_each_shared_node_once(self):
+        from tools.composite import _collect_dynamic_references
+
+        class CountingDict(dict):
+            visits = 0
+
+            def values(self):
+                CountingDict.visits += 1
+                return super().values()
+
+        found: set[str] = set()
+        _collect_dynamic_references(
+            self._shared_alias_bomb(CountingDict(entity_id="{{ states('light.living_room') }}")),
+            found,
+        )
+
+        assert "light.living_room" in found
+        assert CountingDict.visits == 1
+
+    def test_include_resolution_keeps_shared_nodes_shared(self):
+        from tools.composite import _resolve_package_data
+
+        resolved, complete = _resolve_package_data(
+            self._shared_alias_bomb({"entity_id": "light.living_room"}),
+            Path("."),
+            Path("."),
+            set(),
+            0,
+        )
+
+        assert complete is True
+        # Every alias reference would otherwise be rebuilt as its own container.
+        node: object = resolved["root"]
+        for _ in range(14):
+            assert isinstance(node, dict)
+            assert node["left"] is node["right"]
+            node = node["left"]
+        assert node == {"entity_id": "light.living_room"}
+
+    def test_template_include_does_not_expand_shared_aliases(self, tmp_path):
+        from tools.composite import _collect_template_records
+
+        lines = ["- &level0", "  entity_id: light.living_room"]
+        for level in range(1, 15):
+            lines += [
+                f"- &level{level}",
+                f"  left: *level{level - 1}",
+                f"  right: *level{level - 1}",
+            ]
+        (tmp_path / "templates.yaml").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+        records, coverage = _collect_template_records(
+            str(tmp_path), {"template": HomeAssistantTag("include", "templates.yaml")}
+        )
+
+        assert coverage == "SCANNED"
+        assert len(records) == 15
+        node: object = records[-1]
+        for _ in range(14):
+            assert isinstance(node, dict)
+            assert node["left"] is node["right"]
+            node = node["left"]
+        assert node == {"entity_id": "light.living_room"}
+
+    def test_include_resolution_reports_incomplete_coverage_when_the_budget_runs_out(
+        self, monkeypatch
+    ):
+        from tools import composite
+
+        monkeypatch.setattr(composite, "_RESOLVE_CONTAINER_BUDGET", 20)
+        wide = [{"entity_id": f"light.area_{index}"} for index in range(100)]
+
+        resolved, complete = composite._resolve_package_data(
+            {"items": wide}, Path("."), Path("."), set(), 0
+        )
+
+        assert complete is False
+
+    def test_cycle_marker_stays_path_dependent_with_memoization(self):
+        from tools.composite import _resolve_package_data
+
+        # "shared" refers back to "outer"; it is reached once inside "outer" (a
+        # cycle) and once from the top level (no cycle on that path).
+        outer: dict[str, object] = {}
+        shared: dict[str, object] = {"back": outer, "entity_id": "light.living_room"}
+        outer["shared"] = shared
+        top = {"outer": outer, "alias": shared}
+
+        resolved, complete = _resolve_package_data(top, Path("."), Path("."), set(), 0)
+
+        assert complete is False
+        # Inside "outer" the back reference is a cycle, so it is dropped.
+        assert resolved["outer"]["shared"] == {"entity_id": "light.living_room"}
+        # From the top level the back reference reaches "outer", whose own reference to
+        # "shared" is now the cycle: the result is recomputed for this path, not reused.
+        assert resolved["alias"] == {"entity_id": "light.living_room"}
+
+    def test_entity_extraction_visits_each_shared_node_once(self):
+        from tools.automations import _extract_entities_recursive
+
+        class CountingDict(dict):
+            visits = 0
+
+            def items(self):
+                CountingDict.visits += 1
+                return super().items()
+
+        found: set[str] = set()
+        _extract_entities_recursive(
+            self._shared_alias_bomb(CountingDict(entity_id="light.living_room")), found
+        )
+
+        assert found == {"light.living_room"}
+        assert CountingDict.visits == 1
+
+    def test_reference_walkers_survive_reference_cycles(self):
+        from tools.automations import _extract_entities_recursive
+        from tools.composite import _collect_dynamic_references, _without_dynamic_strings
+
+        cyclic: list[object] = [{"entity_id": "light.living_room"}]
+        cyclic.append(cyclic)
+
+        entities: set[str] = set()
+        _extract_entities_recursive(cyclic, entities)
+        assert entities == {"light.living_room"}
+
+        dynamic: set[str] = set()
+        _collect_dynamic_references(
+            [{"template": "{{ states('light.living_room') }}"}, cyclic], dynamic
+        )
+        assert dynamic == {"light.living_room"}
+
+        transformed = _without_dynamic_strings(cyclic)
+        assert transformed is not cyclic
+        assert transformed[0] == {"entity_id": "light.living_room"}
+        assert transformed[1] is transformed
+
+    @pytest.mark.asyncio
+    async def test_audit_scans_shared_alias_sources_without_expanding_them(
+        self, mock_mcp, config_path, ha_url, ha_token
+    ):
+        from tools.composite import register_composite_tools
+
+        lines = ["first: &level0", "  entity_id: light.living_room"]
+        for level in range(1, 15):
+            lines += [
+                f"level_{level}: &level{level}",
+                f"  left: *level{level - 1}",
+                f"  right: *level{level - 1}",
+            ]
+        (Path(config_path) / "scripts.yaml").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+        with (
+            patch("tools.composite.load_registry", return_value={}),
+            patch("tools.composite.make_ha_request", return_value={"success": True, "data": []}),
+        ):
+            register_composite_tools(mock_mcp, config_path, ha_url, ha_token)
+            result = json.loads(await mock_mcp._tools["audit_config_orphans"]())
+
+        assert result["success"] is True
+        assert result["reference_source_coverage"]["scripts_yaml"] == "SCANNED"
+        assert "light.living_room" not in result["orphan_entities"]
+
+    def test_source_generation_digest_is_stable_for_cyclic_sources(self, tmp_path):
+        from tools.composite import _source_generation_digest
+
+        sources = {"config": {"automation": [{"id": "good"}]}}
+        sources["config"]["self"] = sources["config"]
+        first = _source_generation_digest(str(tmp_path), sources)
+        assert first == _source_generation_digest(str(tmp_path), sources)
+
+    def test_source_generation_digest_bounds_shared_alias_expansion(self, tmp_path):
+        from tools.composite import _source_generation_digest
+
+        shared: dict[str, object] = {"value": "leaf"}
+        for _ in range(24):
+            shared = {"left": shared, "right": shared}
+        sources = {"configuration": shared}
+
+        first = _source_generation_digest(str(tmp_path), sources)
+        second = _source_generation_digest(str(tmp_path), sources)
+
+        assert first == second
+        assert len(first) == 64
 
     @pytest.mark.asyncio
     async def test_blueprint_coverage_scanned_and_partial(

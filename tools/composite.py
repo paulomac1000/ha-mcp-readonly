@@ -22,6 +22,7 @@ Design Principles
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import os
 from collections import defaultdict
@@ -794,6 +795,27 @@ def _resolve_package_include_path(
 
 _CYCLIC_COLLECTION = object()
 
+# Upper bound on containers built while resolving the includes of one source.
+_RESOLVE_CONTAINER_BUDGET = 100_000
+
+
+class _ResolveBudget:
+    """Per-call state that keeps include resolution bounded.
+
+    ``memo`` maps a source container to its resolved form. The source object is
+    stored with the entry so it stays alive and its ``id`` cannot be recycled.
+    Only path-independent results are memoized: a result is stored when no
+    cycle was met anywhere below the node, because a cycle marker depends on
+    the path being walked. ``remaining`` bounds the containers built in all.
+    """
+
+    __slots__ = ("remaining", "memo", "cycle_hits")
+
+    def __init__(self) -> None:
+        self.remaining = _RESOLVE_CONTAINER_BUDGET
+        self.memo: dict[int, tuple[Any, Any, bool]] = {}
+        self.cycle_hits = 0
+
 
 def _resolve_package_data(
     value: Any,
@@ -802,8 +824,15 @@ def _resolve_package_data(
     seen: set[Path],
     depth: int,
     active_collections: frozenset[int] = frozenset(),
+    budget: _ResolveBudget | None = None,
 ) -> tuple[Any, bool]:
-    """Resolve Home Assistant include directives while preserving coverage gaps."""
+    """Resolve Home Assistant include directives while preserving coverage gaps.
+
+    A node that many YAML aliases point at is resolved once and stays shared in
+    the result instead of being rebuilt once per reference.
+    """
+    if budget is None:
+        budget = _ResolveBudget()
     if depth >= _MAX_PACKAGE_INCLUDE_DEPTH:
         if isinstance(value, (dict, list)):
             return _CYCLIC_COLLECTION, False
@@ -835,7 +864,7 @@ def _resolve_package_data(
             if data is None:
                 data = {}
             return _resolve_package_data(
-                data, root, lexical.parent, next_seen, depth + 1, active_collections
+                data, root, lexical.parent, next_seen, depth + 1, active_collections, budget
             )
         try:
             target_is_dir = target.is_dir()
@@ -878,6 +907,7 @@ def _resolve_package_data(
                         next_seen | {resolved_path},
                         depth + 1,
                         active_collections,
+                        budget,
                     )
                     complete = complete and item_complete
                     if resolved_data is _CYCLIC_COLLECTION:
@@ -919,6 +949,7 @@ def _resolve_package_data(
                     next_seen | {resolved_path},
                     depth + 1,
                     active_collections,
+                    budget,
                 )
                 complete = complete and item_complete
                 if resolved_data is _CYCLIC_COLLECTION:
@@ -947,7 +978,15 @@ def _resolve_package_data(
     if isinstance(value, (dict, list)):
         identity = id(value)
         if identity in active_collections:
+            budget.cycle_hits += 1
             return _CYCLIC_COLLECTION, False
+        cached = budget.memo.get(identity)
+        if cached is not None and cached[0] is value:
+            return cached[1], cached[2]
+        if budget.remaining <= 0:
+            return _CYCLIC_COLLECTION, False
+        budget.remaining -= 1
+        hits_before = budget.cycle_hits
         next_active = active_collections | {identity}
         if isinstance(value, dict):
             resolved_mapping: dict[Any, Any] = {}
@@ -955,7 +994,7 @@ def _resolve_package_data(
             cyclic = False
             for key, item in value.items():
                 resolved_item, item_complete = _resolve_package_data(
-                    item, root, base_dir, seen, depth, next_active
+                    item, root, base_dir, seen, depth, next_active, budget
                 )
                 complete = complete and item_complete
                 if resolved_item is _CYCLIC_COLLECTION:
@@ -964,13 +1003,15 @@ def _resolve_package_data(
                 resolved_mapping[key] = resolved_item
             if cyclic and not resolved_mapping:
                 return _CYCLIC_COLLECTION, False
+            if budget.cycle_hits == hits_before:
+                budget.memo[identity] = (value, resolved_mapping, complete)
             return resolved_mapping, complete
         resolved_items: list[Any] = []
         complete = True
         cyclic = False
         for item in value:
             resolved_item, item_complete = _resolve_package_data(
-                item, root, base_dir, seen, depth, next_active
+                item, root, base_dir, seen, depth, next_active, budget
             )
             complete = complete and item_complete
             if resolved_item is _CYCLIC_COLLECTION:
@@ -979,6 +1020,8 @@ def _resolve_package_data(
             resolved_items.append(resolved_item)
         if cyclic and not resolved_items:
             return _CYCLIC_COLLECTION, False
+        if budget.cycle_hits == hits_before:
+            budget.memo[identity] = (value, resolved_items, complete)
         return resolved_items, complete
     return value, True
 
@@ -1048,47 +1091,155 @@ def _collect_package_records(
     return _package_scan_status(records, failures)
 
 
-def _collect_template_records(configuration: dict[str, Any] | None) -> tuple[list[Any], str]:
-    """Collect directly declared template configuration records."""
+def _collect_template_records(
+    config_path: str, configuration: dict[str, Any] | None
+) -> tuple[list[Any], str]:
+    """Collect template records, resolving bounded Home Assistant include forms."""
     if not isinstance(configuration, dict) or "template" not in configuration:
         return [], "NOT_PRESENT"
-    value = configuration["template"]
-    if isinstance(value, list):
-        return value, "SCANNED"
-    if isinstance(value, dict):
-        return [value], "SCANNED"
+    root = Path(config_path).resolve()
+    seen = {root / "configuration.yaml"}
+    resolved, complete = _resolve_package_data(configuration["template"], root, root, seen, 0)
+    if resolved is _CYCLIC_COLLECTION:
+        return [], "INSUFFICIENT_COVERAGE"
+    if isinstance(resolved, HomeAssistantTag):
+        # The template source is declared but entirely unreadable or unsupported.
+        return [], "INSUFFICIENT_COVERAGE"
+    if isinstance(resolved, list):
+        return resolved, "SCANNED" if complete else "PARTIAL"
+    if isinstance(resolved, dict):
+        return [resolved], "SCANNED" if complete else "PARTIAL"
+    if resolved is None:
+        return [], "SCANNED" if complete else "INSUFFICIENT_COVERAGE"
     return [], "FAILED"
 
 
-def _without_dynamic_strings(data: Any) -> Any:
-    """Return source data with Jinja strings and unresolved tags excluded from static scans."""
+_CYCLE_DIGEST = hashlib.sha256(b"C").hexdigest()
+
+
+def _hash_canonical_value(
+    data: Any,
+    active: set[int],
+    memo: dict[int, str],
+) -> str:
+    """Hash one YAML node with bounded cycle and shared-alias expansion.
+
+    Every node is tagged with its kind, so values from different type domains
+    never share a digest: a mapping is not a sequence, an empty mapping is
+    not an empty sequence, a key keeps its own type, and a YAML scalar such as
+    a timestamp is not the string it renders to.
+    """
+    digest = hashlib.sha256()
+    if isinstance(data, dict):
+        node_id = id(data)
+        if node_id in active:
+            return _CYCLE_DIGEST
+        if node_id in memo:
+            return memo[node_id]
+        active.add(node_id)
+        try:
+            digest.update(b"M")
+            for key, value in sorted(
+                data.items(), key=lambda item: (str(item[0]), type(item[0]).__name__)
+            ):
+                key_bytes = type(key).__name__.encode("utf-8") + b"\x00" + str(key).encode("utf-8")
+                digest.update(len(key_bytes).to_bytes(8, "big"))
+                digest.update(key_bytes)
+                digest.update(bytes.fromhex(_hash_canonical_value(value, active, memo)))
+        finally:
+            active.discard(node_id)
+        memo[node_id] = digest.hexdigest()
+        return memo[node_id]
+    if isinstance(data, list):
+        node_id = id(data)
+        if node_id in active:
+            return _CYCLE_DIGEST
+        if node_id in memo:
+            return memo[node_id]
+        active.add(node_id)
+        try:
+            digest.update(b"S")
+            digest.update(len(data).to_bytes(8, "big"))
+            for value in data:
+                digest.update(bytes.fromhex(_hash_canonical_value(value, active, memo)))
+        finally:
+            active.discard(node_id)
+        memo[node_id] = digest.hexdigest()
+        return memo[node_id]
+    digest.update(b"V")
+    digest.update(type(data).__name__.encode("utf-8"))
+    digest.update(b"\x00")
+    digest.update(json.dumps(data, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8"))
+    return digest.hexdigest()
+
+
+def _source_generation_digest(config_path: str, sources: dict[str, Any]) -> str:
+    """Digest scanned sources without expanding shared YAML aliases."""
+    digest = hashlib.sha256()
+    root = str(Path(config_path).resolve()).encode("utf-8")
+    digest.update(len(root).to_bytes(8, "big"))
+    digest.update(root)
+    digest.update(bytes.fromhex(_hash_canonical_value(sources, set(), {})))
+    return digest.hexdigest()
+
+
+def _without_dynamic_strings(data: Any, memo: dict[int, Any] | None = None) -> Any:
+    """Return source data with Jinja strings and unresolved tags excluded from static scans.
+
+    Each container is rebuilt once per object identity, so a node shared through
+    YAML aliases is copied once and stays shared in the result, and a reference
+    cycle reproduces itself instead of recursing forever.
+    """
     if isinstance(data, HomeAssistantTag):
         return ""
     if isinstance(data, str):
         return "" if "{{" in data or "{%" in data else data
     if isinstance(data, list):
-        return [_without_dynamic_strings(item) for item in data]
+        known = {} if memo is None else memo
+        node_id = id(data)
+        if node_id in known:
+            return known[node_id]
+        items: list[Any] = []
+        known[node_id] = items
+        items.extend(_without_dynamic_strings(item, known) for item in data)
+        return items
     if isinstance(data, dict):
-        return {
-            key: ""
-            if key in {"service", "action"} and isinstance(value, str)
-            else _without_dynamic_strings(value)
-            for key, value in data.items()
-        }
+        known = {} if memo is None else memo
+        node_id = id(data)
+        if node_id in known:
+            return known[node_id]
+        mapping: dict[Any, Any] = {}
+        known[node_id] = mapping
+        for key, value in data.items():
+            mapping[key] = (
+                ""
+                if key in {"service", "action"} and isinstance(value, str)
+                else _without_dynamic_strings(value, known)
+            )
+        return mapping
     return data
 
 
-def _collect_dynamic_references(data: Any, found: set[str]) -> None:
-    """Collect references that require runtime Jinja evaluation."""
+def _collect_dynamic_references(
+    data: Any, found: set[str], visited: set[int] | None = None
+) -> None:
+    """Collect references that require runtime Jinja evaluation.
+
+    Each container is visited once per object identity, so a shared alias node
+    is scanned once and a reference cycle stops where it started.
+    """
     if isinstance(data, str):
         if "{{" in data or "{%" in data:
             _extract_entities_recursive({"entity_id": data}, found)
-    elif isinstance(data, list):
-        for item in data:
-            _collect_dynamic_references(item, found)
-    elif isinstance(data, dict):
-        for value in data.values():
-            _collect_dynamic_references(value, found)
+    elif isinstance(data, (list, dict)):
+        known = set() if visited is None else visited
+        node_id = id(data)
+        if node_id in known:
+            return
+        known.add(node_id)
+        children = data if isinstance(data, list) else data.values()
+        for child in children:
+            _collect_dynamic_references(child, found, known)
 
 
 def _do_audit_config_orphans(
@@ -1113,7 +1264,7 @@ def _do_audit_config_orphans(
         scenes, scenes_coverage = _read_audit_yaml(Path(config_path) / "scenes.yaml", mapping=False)
         configuration, configuration_coverage = _read_configuration_root(config_path)
         packages, packages_coverage = _collect_package_records(config_path, configuration)
-        templates, templates_coverage = _collect_template_records(configuration)
+        templates, templates_coverage = _collect_template_records(config_path, configuration)
 
         dashboards = load_registry("lovelace", config_path).get("data", {}).get("dashboards", {})
 
@@ -1151,10 +1302,9 @@ def _do_audit_config_orphans(
             else:
                 states_api_error = states_data.get("error", "Unknown error from /api/states")
 
-        all_config_entities: set[str] = set()
-        for source in all_audit_sources:
-            for item in source:
-                _extract_entities_recursive(_without_dynamic_strings(item), all_config_entities)
+        # Broken references come from the same sources and the same static
+        # extraction as the orphan candidates, so the walk is not repeated.
+        all_config_entities = referenced
 
         broken_references = sorted(all_config_entities - entity_ids)
 
@@ -1217,6 +1367,18 @@ def _do_audit_config_orphans(
         )
         observed_at = datetime.now(UTC).isoformat()
         source_identity = str(Path(config_path).resolve())
+        generation = _source_generation_digest(
+            config_path,
+            {
+                "configuration": configuration,
+                "automations": automations,
+                "scripts": scripts,
+                "scenes": scenes,
+                "packages": packages,
+                "templates": templates,
+                "dashboards": dashboards,
+            },
+        )
         dynamic_unresolved = sorted(dynamic_references)[:100]
         findings = [
             {
@@ -1240,7 +1402,15 @@ def _do_audit_config_orphans(
             "source_snapshot": {
                 "config_path": source_identity,
                 "observed_at_utc": observed_at,
-                "generation": "UNKNOWN",
+                "generation": generation,
+            },
+            "deletion_authorization": {
+                "status": "DENIED",
+                "reason": (
+                    "reference source coverage incomplete"
+                    if not source_scan_complete
+                    else "candidate-only evidence without owner verification"
+                ),
             },
             "findings": findings,
             "dynamic_unresolved_references": dynamic_unresolved,
@@ -1422,6 +1592,8 @@ def register_composite_tools(  # type: ignore[no-untyped-def]
             - never_triggered_automations: automations with no last_triggered
             - broken_references: entity references in configs but missing from registry
             - unused_blueprints: blueprint files not used by any automation or script
+            - source_snapshot: config identity plus generation digest of scanned sources
+            - deletion_authorization: always DENIED; output never grants deletion
             - summary: plain-text summary string
         """
         try:
