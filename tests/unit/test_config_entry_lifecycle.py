@@ -17,6 +17,7 @@ from tools.config_entry_lifecycle import (
     ConfigEntryLifecycle,
     classify_domain_lifecycle,
     classify_entry_lifecycle,
+    fetch_entry_state_report,
     fetch_entry_states,
 )
 
@@ -87,6 +88,32 @@ class TestFetchEntryStates:
         )
 
         assert fetch_entry_states("http://localhost:8123", "token") == {"entry_ok": "loaded"}
+
+    def test_report_separates_a_degraded_response_from_a_valid_empty_one(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        """A row that carries no usable state makes the report incomplete."""
+        responses = iter(
+            [
+                {"success": True, "data": [None]},
+                {"success": True, "data": []},
+                {
+                    "success": True,
+                    "data": [{"entry_id": "entry_ok", "state": "loaded"}, {"entry_id": "only"}],
+                },
+                {"success": False},
+            ]
+        )
+        monkeypatch.setattr(
+            "tools.config_entry_lifecycle.make_ha_request",
+            lambda *args, **kwargs: next(responses),
+        )
+
+        assert fetch_entry_state_report("http://localhost:8123", "token") == ({}, False)
+        assert fetch_entry_state_report("http://localhost:8123", "token") == ({}, True)
+        report = fetch_entry_state_report("http://localhost:8123", "token")
+        assert report == ({"entry_ok": "loaded"}, False)
+        assert fetch_entry_state_report("http://localhost:8123", "token") is None
 
     def test_calls_config_entry_endpoint(self, monkeypatch: pytest.MonkeyPatch):
         """The request targets the config entry REST endpoint with a raised timeout."""

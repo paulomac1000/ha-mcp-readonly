@@ -68,6 +68,41 @@ class HARequestFn(Protocol):
     ) -> dict[str, Any]: ...
 
 
+def fetch_entry_state_report(
+    ha_url: str | None, ha_token: str | None, *, request_fn: HARequestFn | None = None
+) -> tuple[dict[str, str], bool] | None:
+    """Fetch per-entry states and whether every row of the response was usable.
+
+    Args:
+        ha_url: Home Assistant base URL, or None when unconfigured.
+        ha_token: Long-lived access token, or None when unconfigured.
+
+    Returns:
+        The mapping of entry_id to API state and whether the response was
+        complete, or None when the API is unreachable. A row that is not an
+        object, or that carries no entry id or state, makes the report
+        incomplete: the entries it would have listed are then unknown.
+    """
+    result = (request_fn or make_ha_request)(
+        ha_url, ha_token, "/api/config/config_entries/entry", timeout=30
+    )
+    if not result.get("success") or not isinstance(result.get("data"), list):
+        return None
+    states: dict[str, str] = {}
+    complete = True
+    for entry in result["data"]:
+        if not isinstance(entry, dict):
+            complete = False
+            continue
+        entry_id = entry.get("entry_id")
+        state = entry.get("state")
+        if isinstance(entry_id, str) and isinstance(state, str):
+            states[entry_id] = state
+        else:
+            complete = False
+    return states, complete
+
+
 def fetch_entry_states(
     ha_url: str | None, ha_token: str | None, *, request_fn: HARequestFn | None = None
 ) -> dict[str, str] | None:
@@ -84,20 +119,8 @@ def fetch_entry_states(
         Mapping of entry_id to API state, or None when the API is unreachable
         so callers can distinguish "no state available" from a real state.
     """
-    result = (request_fn or make_ha_request)(
-        ha_url, ha_token, "/api/config/config_entries/entry", timeout=30
-    )
-    if not result.get("success") or not isinstance(result.get("data"), list):
-        return None
-    states: dict[str, str] = {}
-    for entry in result["data"]:
-        if not isinstance(entry, dict):
-            continue
-        entry_id = entry.get("entry_id")
-        state = entry.get("state")
-        if isinstance(entry_id, str) and isinstance(state, str):
-            states[entry_id] = state
-    return states
+    report = fetch_entry_state_report(ha_url, ha_token, request_fn=request_fn)
+    return None if report is None else report[0]
 
 
 def classify_entry_lifecycle(
