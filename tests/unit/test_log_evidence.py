@@ -241,3 +241,266 @@ class TestCoveredWindowVersusSightings:
             "last_seen_utc": None,
             "reason": log_evidence_module._AMBIGUOUS_LOCAL_TIME_REASON,
         }
+
+
+class TestRecordHeader:
+    """A record is read from its header, never from tokens inside its payload."""
+
+    def test_payload_tokens_do_not_form_a_record(self):
+        event = log_evidence_module.parse_event(
+            "ValueError: previous ERROR at 2026-11-02 10:00:00\n"
+        )
+
+        assert event.source_time is None
+        assert event.level is None
+        assert event.unparsed is True
+
+    def test_header_is_read_at_the_start_of_the_record(self):
+        event = log_evidence_module.parse_event(
+            "2026-11-02 10:00:00 ERROR (MainThread) [integration.a] failed with INFO and DEBUG\n"
+        )
+
+        assert (event.source_time, event.level, event.component) == (
+            "2026-11-02 10:00:00",
+            "ERROR",
+            "integration.a",
+        )
+        assert event.message == "failed with INFO and DEBUG"
+
+    def test_supported_header_shapes(self):
+        parse = log_evidence_module.parse_event
+        fractional = parse("2026-11-02 10:00:00.123 WARNING (SyncWorker_1) [py.warnings] text\n")
+        zoned = parse("2026-11-02 10:00:00,456+00:00 INFO (MainThread) [homeassistant.core] text\n")
+        undated = parse("WARNING [integration.a] undated severity-only line\n")
+        dated_only = parse("2026-11-02 10:00:00 record without a severity that says error\n")
+
+        assert (fractional.source_time, fractional.level, fractional.component) == (
+            "2026-11-02 10:00:00",
+            "WARNING",
+            "py.warnings",
+        )
+        assert (zoned.source_time, zoned.level) == ("2026-11-02 10:00:00", "INFO")
+        assert (undated.source_time, undated.level) == (None, "WARNING")
+        assert undated.parsing_class == "undated"
+        assert (dated_only.source_time, dated_only.level) == ("2026-11-02 10:00:00", None)
+
+    def test_invalid_calendar_date_is_a_parsing_gap(self):
+        parse = log_evidence_module.parse_event
+        impossible = parse("2026-11-31 12:00:00 WARNING [integration.a] impossible date\n")
+        not_leap = parse("2027-02-29 12:00:00 INFO [integration.a] not a leap year\n")
+        leap = parse("2028-02-29 12:00:00 INFO [integration.a] leap year\n")
+
+        assert (impossible.source_time, impossible.level) == (None, "WARNING")
+        assert impossible.parsing_class == "undated"
+        assert not_leap.source_time is None
+        assert leap.source_time == "2028-02-29 12:00:00"
+
+    def test_continuation_line_is_not_a_dated_severity(self):
+        session = _session(
+            [
+                MARKER,
+                "2026-11-02 10:00:01 ERROR (MainThread) [integration.a] failed\n",
+                "ValueError: previous ERROR at 2026-11-02 10:00:01\n",
+            ]
+        )
+        _feed(session)
+
+        assert session.raw_level_counts() == {"ERROR": 1, "WARNING": 0}
+        assert (session.dated, session.undated, session.unparsed) == (2, 0, 1)
+
+
+class TestImpossibleSourceTimestamps:
+    """A timestamp that names no real instant never becomes a coverage endpoint."""
+
+    def test_impossible_date_keeps_the_valid_records_and_the_parsing_gap(self):
+        session = _session(
+            [
+                MARKER,
+                "2026-11-02 10:01:00 INFO [integration.a] ready\n",
+                "2026-11-31 12:00:00 WARNING [integration.a] impossible date\n",
+            ]
+        )
+        _feed(session)
+
+        assert session.covered_utc_window() == {
+            "status": "VERIFIED",
+            "first_line_utc": "2026-11-02T10:00:00+00:00",
+            "last_line_utc": "2026-11-02T10:01:00+00:00",
+        }
+        assert (session.dated, session.undated, session.unparsed) == (2, 1, 0)
+        assert session.generation["source_file_span"] == {
+            "earliest": "2026-11-02 10:00:00",
+            "latest": "2026-11-02 10:01:00",
+        }
+        assert session.coverage()["coverage_status"] == "PARTIAL"
+
+
+class TestStartupRecord:
+    """Boot identity comes only from the startup record, not from a mention."""
+
+    DECOY = (
+        "2026-11-02 10:00:05 INFO (MainThread) [custom.integration] "
+        "Check for Starting Home Assistant in the log\n"
+    )
+
+    def test_a_mention_of_the_phrase_is_not_a_startup_record(self):
+        result = log_evidence_module.scan_generation([MARKER, self.DECOY])
+
+        assert (result["status"], result["startup_marker_count"]) == ("DERIVED", 1)
+        assert result["marker_indices"] == [0]
+        assert result["generation"] == log_evidence_module.scan_generation([MARKER])["generation"]
+        assert log_evidence_module.scan_generation([self.DECOY])["status"] == "START_MARKER_MISSING"
+
+    def test_startup_record_needs_a_timestamp_and_the_info_level(self):
+        scan = log_evidence_module.scan_generation
+        failure = (
+            "2026-11-02 10:00:00 ERROR (MainThread) [homeassistant.bootstrap] "
+            "Starting Home Assistant failed\n"
+        )
+
+        assert scan(["Starting Home Assistant\n"])["startup_marker_count"] == 0
+        assert scan([failure])["startup_marker_count"] == 0
+
+
+def test_excerpt_digest_keeps_line_boundaries():
+    joined = _session(["2026-11-02 10:00:00 ERROR [c] first\nsecond\n"])
+    split = _session(["2026-11-02 10:00:00 ERROR [c] first\n", "second\n"])
+
+    assert joined.excerpt_sha256 != split.excerpt_sha256
+    assert _session(["a\n", "b\n"]).excerpt_sha256 == _session(["a\n", "b\n"]).excerpt_sha256
+
+
+class TestWindowReach:
+    """The dated source extent shows whether the source reaches the bounds."""
+
+    WINDOW = ("2026-01-01 10:05:00", "2026-01-01 10:09:00")
+    MARKER_LINE = (
+        "2026-01-01 {} INFO (MainThread) [homeassistant.bootstrap] Starting Home Assistant\n"
+    )
+
+    def _session(self, lines):
+        session = _session(lines, window=self.WINDOW)
+        _feed(session)
+        return session
+
+    def test_bracketing_source_lines_show_that_the_window_is_reached(self):
+        session = self._session(
+            [
+                self.MARKER_LINE.format("09:59:00"),
+                "2026-01-01 10:00:00 INFO [integration.a] before\n",
+                "2026-01-01 10:06:00 INFO [integration.a] inside\n",
+                "2026-01-01 10:10:00 INFO [integration.a] after\n",
+            ]
+        )
+
+        assert session.coverage()["coverage_status"] == "SOURCE_SNAPSHOT_ONLY"
+        assert session.covered_utc_window() == {
+            "status": "VERIFIED",
+            "first_line_utc": "2026-01-01T10:06:00+00:00",
+            "last_line_utc": "2026-01-01T10:06:00+00:00",
+        }
+
+    def test_source_that_starts_inside_the_window_is_unverified(self):
+        session = self._session(
+            [
+                self.MARKER_LINE.format("10:06:00"),
+                "2026-01-01 10:10:00 INFO [integration.a] after\n",
+            ]
+        )
+
+        assert session.coverage()["coverage_status"] == "WINDOW_UNVERIFIED"
+
+    def test_source_that_ends_inside_the_window_is_unverified(self):
+        session = self._session(
+            [
+                self.MARKER_LINE.format("09:59:00"),
+                "2026-01-01 10:06:00 INFO [integration.a] inside\n",
+            ]
+        )
+
+        assert session.coverage()["coverage_status"] == "WINDOW_UNVERIFIED"
+
+
+class TestInteriorNonConvertibleTimestamps:
+    """A time with no single exact instant inside a span keeps that span unverified."""
+
+    def _clock(self):
+        return log_evidence_module.TrustedClock(
+            zone=NEW_YORK,
+            source_timezone="America/New_York",
+            now_utc=datetime(2026, 3, 8, 12, 0, tzinfo=UTC),
+        )
+
+    def _session(self, middle_level):
+        session = _session(
+            [
+                "2026-03-08 01:59:00 ERROR [integration.a] first\n",
+                f"2026-03-08 02:30:00 {middle_level} [integration.a] inside the skipped hour\n",
+                "2026-03-08 03:01:00 ERROR [integration.a] last\n",
+            ],
+            self._clock(),
+        )
+        _feed(session)
+        return session
+
+    def test_skipped_hour_inside_the_severity_span_keeps_it_unverified(self):
+        session = self._session("ERROR")
+
+        assert session.sighting_utc_span() == {
+            "status": "UNVERIFIED",
+            "first_seen_utc": None,
+            "last_seen_utc": None,
+            "reason": log_evidence_module._AMBIGUOUS_LOCAL_TIME_REASON,
+        }
+        assert session.covered_utc_window()["status"] == "UNVERIFIED"
+
+    def test_skipped_hour_on_a_plain_line_affects_only_source_coverage(self):
+        session = self._session("INFO")
+
+        assert session.sighting_utc_span() == {
+            "status": "VERIFIED",
+            "first_seen_utc": "2026-03-08T06:59:00+00:00",
+            "last_seen_utc": "2026-03-08T07:01:00+00:00",
+        }
+        assert session.covered_utc_window()["status"] == "UNVERIFIED"
+
+
+class TestCleanClaimReceipts:
+    """A clean claim needs verified UTC receipts for the requested and covered window."""
+
+    def test_unverified_utc_windows_block_the_claim(self):
+        clock = log_evidence_module.TrustedClock(
+            zone=NEW_YORK,
+            source_timezone="America/New_York",
+            now_utc=datetime(2026, 11, 1, 12, 0, tzinfo=UTC),
+        )
+        session = _session(
+            [
+                "2026-10-31 23:00:00 INFO (MainThread) [homeassistant.bootstrap] "
+                "Starting Home Assistant\n",
+                "2026-11-01 01:30:00 INFO [integration.a] repeated hour\n",
+            ],
+            clock,
+            window=("2026-11-01 01:30:00", None),
+        )
+        _feed(session)
+        requested = log_evidence_module.bounds_requested_utc_window(
+            "2026-11-01 01:30:00", None, clock
+        )
+
+        assert requested["status"] == "UNVERIFIED"
+        status, reasons = log_evidence_module.clean_claim(session.build(requested, {}, 10))
+
+        assert status == "UNVERIFIED"
+        assert "REQUESTED_WINDOW_UNVERIFIED" in reasons
+        assert "COVERED_WINDOW_UNVERIFIED" in reasons
+
+    def test_a_request_without_bounds_needs_no_requested_window(self):
+        session = _session([MARKER])
+        _feed(session)
+        requested = log_evidence_module.bounds_requested_utc_window(None, None, session.clock)
+
+        status, reasons = log_evidence_module.clean_claim(session.build(requested, {}, 10))
+
+        assert requested["status"] == "NOT_REQUESTED"
+        assert (status, reasons) == ("VERIFIED", [])

@@ -23,13 +23,25 @@ from datetime import UTC, datetime, timedelta, timezone, tzinfo
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-CONTRACT_VERSION = 3
+CONTRACT_VERSION = 4
 
 STARTUP_MARKER = "Starting Home Assistant"
 
-_TIMESTAMP_PATTERN = re.compile(r"(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})(?:\.\d+)?")
-_COMPONENT_PATTERN = re.compile(r"\[([^\]]+)\]")
-_LEVEL_PATTERN = re.compile(r"\b(ERROR|WARNING|INFO|DEBUG)\b")
+# A record is read from its header at the start of the line: an optional
+# timestamp with an optional fraction and zone, an optional severity, an
+# optional thread in parentheses and an optional component in brackets. The
+# text that follows is the message and is never searched for a timestamp or a
+# severity, so a continuation line that quotes both stays unparsed.
+_RECORD_HEADER_PATTERN = re.compile(
+    r"^\s*"
+    r"(?:(?P<timestamp>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})(?:[.,]\d+)?"
+    r"(?:\s*(?:Z|[+-]\d{2}:?\d{2}))?)?"
+    r"(?:\s*(?P<level>ERROR|WARNING|INFO|DEBUG)\b)?"
+    r":?"
+    r"\s*(?:\((?P<thread>[^)]*)\))?"
+    r"\s*(?:\[(?P<component>[^\]]*)\])?"
+    r"\s*(?P<message>.*)$"
+)
 _OFFSET_PATTERN = re.compile(r"([+-])(\d{2}):(\d{2})")
 
 _SOURCE_TIME_FORMAT = "%Y-%m-%d %H:%M:%S"
@@ -47,7 +59,8 @@ class ParsedEvent:
     """One normalized log line.
 
     Attributes:
-        source_time: Naive wall-clock timestamp string, or None when absent.
+        source_time: Naive wall-clock timestamp string read from the record
+            header, or None when the header has none or it names no real instant.
         level: Severity token (ERROR/WARNING/INFO/DEBUG), or None when absent.
         component: Bracketed component name, or empty string.
         message: Free-form message text after the component bracket.
@@ -71,19 +84,45 @@ class ParsedEvent:
         return "unparsed" if self.unparsed else "undated"
 
 
+def _usable_source_time(value: str | None) -> str | None:
+    """Return a header timestamp only when it names a real instant.
+
+    Args:
+        value: Timestamp text read from a record header, or None.
+
+    Returns:
+        The timestamp, or None when it is absent or invalid, such as a day
+        that does not exist in its month.
+    """
+    if value is None:
+        return None
+    try:
+        datetime.strptime(value, _SOURCE_TIME_FORMAT)
+    except ValueError:
+        return None
+    return value
+
+
 def parse_event(line: str) -> ParsedEvent:
-    """Parse a single log line into its normalized event identity."""
-    ts_match = _TIMESTAMP_PATTERN.search(line)
-    source_time = ts_match.group(1) if ts_match else None
-    level_match = _LEVEL_PATTERN.search(line)
-    level = level_match.group(1) if level_match else None
-    comp_match = _COMPONENT_PATTERN.search(line)
-    component = comp_match.group(1) if comp_match else ""
-    if comp_match:
-        message = line[comp_match.end() :].strip()
-    else:
-        message = line.strip()
-    return ParsedEvent(source_time=source_time, level=level, component=component, message=message)
+    """Parse a single log line from the record header at its start.
+
+    A timestamp or a severity that only appears inside the message does not
+    make a record. A header timestamp that names no real instant is dropped:
+    the record keeps its severity and counts as a parsing gap.
+    """
+    header = _RECORD_HEADER_PATTERN.match(line)
+    if header is None:
+        return ParsedEvent(source_time=None, level=None, component="", message=line.strip())
+    timestamp = header.group("timestamp")
+    level = header.group("level")
+    if timestamp is None and level is None:
+        return ParsedEvent(source_time=None, level=None, component="", message=line.strip())
+    return ParsedEvent(
+        source_time=_usable_source_time(timestamp),
+        level=level,
+        component=header.group("component") or "",
+        message=header.group("message").strip(),
+    )
 
 
 def normalize_pattern(message: str) -> str:
@@ -194,20 +233,40 @@ class TrustedClock:
         }
 
 
+def is_startup_record(event: ParsedEvent) -> bool:
+    """Return whether an event is the startup record of a boot.
+
+    The startup record is a dated INFO record whose message starts with the
+    startup phrase. A message that only mentions the phrase is not one.
+
+    Args:
+        event: One parsed log record.
+
+    Returns:
+        True for the startup record of a boot.
+    """
+    return (
+        event.source_time is not None
+        and event.level == "INFO"
+        and event.message.startswith(STARTUP_MARKER)
+    )
+
+
 def scan_generation(log_lines: list[str]) -> dict[str, Any]:
     """Derive boot generation and file span without assuming a clean boot.
 
-    The generation is the digest of the startup marker line, so it names the
-    boot itself: another record appended to the same boot leaves it unchanged,
+    The generation is the digest of the startup record, so it names the boot
+    itself: another record appended to the same boot leaves it unchanged,
     while the content revision stays visible through ``excerpt_sha256``.
     """
-    marker_indices = [i for i, line in enumerate(log_lines) if STARTUP_MARKER in line]
-    dated = [m.group(1) for line in log_lines if (m := _TIMESTAMP_PATTERN.search(line)) is not None]
+    events = [parse_event(line) for line in log_lines]
+    marker_indices = [i for i, event in enumerate(events) if is_startup_record(event)]
+    dated = [event.source_time for event in events if event.source_time is not None]
     marker_count = len(marker_indices)
     marker_source_time: str | None = None
     generation: str | None = None
     if marker_indices:
-        marker_source_time = parse_event(log_lines[marker_indices[-1]]).source_time
+        marker_source_time = events[marker_indices[-1]].source_time
     if marker_count == 1:
         generation = (
             "sha256:" + hashlib.sha256(log_lines[marker_indices[0]].encode("utf-8")).hexdigest()
@@ -241,6 +300,16 @@ class EvidenceSession:
         clock: The per-call trusted clock capture.
         rotated: True when the source is a rotated/previous log file.
         window: Requested source-local window (since, until); None sides open.
+        captured_until: Source-local capture time of a rolling window, set only
+            when the capture time is on the source's clock. Records dated after
+            it are not selected; it is not a coverage bound.
+        dated_after_captured_end: Dated lines that lie after ``captured_until``.
+        source_earliest: Earliest dated line of the whole excerpt.
+        source_latest: Latest dated line of the whole excerpt.
+        observed_ambiguous: True when a selected dated line has no single
+            exact UTC instant.
+        sighting_ambiguous: True when a selected severity sighting has no
+            single exact UTC instant.
     """
 
     lines: list[str]
@@ -260,32 +329,72 @@ class EvidenceSession:
     observed_latest: str | None = field(init=False, default=None)
     sighting_earliest: str | None = field(init=False, default=None)
     sighting_latest: str | None = field(init=False, default=None)
+    captured_until: str | None = field(init=False, default=None)
+    dated_after_captured_end: int = field(init=False, default=0)
+    source_earliest: str | None = field(init=False, default=None)
+    source_latest: str | None = field(init=False, default=None)
+    observed_ambiguous: bool = field(init=False, default=False)
+    sighting_ambiguous: bool = field(init=False, default=False)
 
     def __post_init__(self) -> None:
         self.truncated = bool(self.source_meta.get("truncated"))
-        self.excerpt_sha256 = hashlib.sha256("".join(self.lines).encode("utf-8")).hexdigest()
+        # The line sequence is hashed as such, so two excerpts that differ only
+        # in where a line breaks never share a content revision.
+        self.excerpt_sha256 = hashlib.sha256(
+            json.dumps(self.lines, ensure_ascii=False).encode("utf-8")
+        ).hexdigest()
         self.generation = scan_generation(self.lines)
         self.observed_at_utc = self.clock.now_utc.isoformat()
         self._raw: Counter[str] = Counter()
         self._patterns: dict[tuple[str, str, str], dict[str, Any]] = {}
+        self._exact_instant: dict[str, bool] = {}
 
     def parse(self, line: str) -> ParsedEvent:
-        """Parse one line and account for its parsing-quality class."""
+        """Parse one line and account for its parsing-quality class.
+
+        A dated line also extends the dated source extent, on whichever side
+        of the requested window it lies.
+        """
         event = parse_event(line)
-        if event.parsing_class == "dated":
+        ts = event.source_time
+        if event.parsing_class == "dated" and ts is not None:
             self.dated += 1
+            if self.source_earliest is None or ts < self.source_earliest:
+                self.source_earliest = ts
+            if self.source_latest is None or ts > self.source_latest:
+                self.source_latest = ts
+            if self.captured_until is not None and ts > self.captured_until:
+                # Dated after the capture on the source's own clock, so it is
+                # reported rather than silently dropped from the window.
+                self.dated_after_captured_end += 1
         elif event.parsing_class == "undated":
             self.undated += 1
         else:
             self.unparsed += 1
         return event
 
+    def _has_exact_instant(self, source_time: str) -> bool:
+        """Return whether the trusted clock gives a timestamp one exact instant."""
+        if self.clock.zone is None:
+            return False
+        known = self._exact_instant.get(source_time)
+        if known is None:
+            known = self.clock.to_utc(source_time) is not None
+            self._exact_instant[source_time] = known
+        return known
+
     def in_window(self, source_time: str | None) -> bool:
-        """Return True when a dated timestamp falls inside the requested window."""
+        """Return True when a dated timestamp falls inside the selected window.
+
+        A record is selected only inside the requested window and not after the
+        captured end time of a rolling window.
+        """
+        if source_time is None:
+            return self.window is None
+        if self.captured_until is not None and source_time > self.captured_until:
+            return False
         if self.window is None:
             return True
-        if source_time is None:
-            return False
         since, until = self.window
         if since is not None and source_time < since:
             return False
@@ -297,6 +406,10 @@ class EvidenceSession:
             return
         self.observed_in_window += 1
         ts = event.source_time
+        if not self._has_exact_instant(ts):
+            # The instant does not exist in the source zone, so it cannot be
+            # an endpoint or an interior point of a verified span.
+            self.observed_ambiguous = True
         if self.observed_earliest is None or ts < self.observed_earliest:
             self.observed_earliest = ts
         if self.observed_latest is None or ts > self.observed_latest:
@@ -325,6 +438,8 @@ class EvidenceSession:
         entry["segments"].add(self._segment(line_index))
         if event.source_time is not None:
             ts = event.source_time
+            if not self._has_exact_instant(ts):
+                self.sighting_ambiguous = True
             if entry["first_source_time"] is None or ts < entry["first_source_time"]:
                 entry["first_source_time"] = ts
             if entry["last_source_time"] is None or ts > entry["last_source_time"]:
@@ -405,20 +520,21 @@ class EvidenceSession:
         }
 
     def _window_fully_covered(self) -> bool:
+        """Return whether the dated source extent reaches the requested bounds.
+
+        Only the lines inside the window are selected and reported, but a
+        source that has records on both sides of the window shows that the
+        window was reached; looking at the selected lines alone would report a
+        quiet window as uncovered.
+        """
         if self.window is None or self.observed_in_window == 0:
             return False
         since, until = self.window
-        if (
-            since is not None
-            and self.observed_earliest is not None
-            and self.observed_earliest > since
-        ):
+        if since is not None and (self.source_earliest is None or self.source_earliest > since):
             return False
         if until is None:
             return True
-        return not (
-            until is not None and self.observed_latest is not None and self.observed_latest < until
-        )
+        return self.source_latest is not None and self.source_latest >= until
 
     @staticmethod
     def _unverified_window(reason: str, first_key: str, last_key: str) -> dict[str, Any]:
@@ -429,7 +545,9 @@ class EvidenceSession:
 
         This is real source coverage: every dated line counts, not only the
         lines that carry an ERROR or WARNING. Where those severity sightings
-        sit inside the interval is reported by :meth:`sighting_utc_span`.
+        sit inside the interval is reported by :meth:`sighting_utc_span`. A
+        selected line whose local time has no single exact instant keeps the
+        interval unverified, even between two endpoints that convert.
         """
         if self.clock.zone is None:
             return self._unverified_window(
@@ -441,7 +559,7 @@ class EvidenceSession:
             )
         first_utc = self.clock.to_utc(self.observed_earliest)
         last_utc = self.clock.to_utc(self.observed_latest or self.observed_earliest)
-        if first_utc is None or last_utc is None:
+        if self.observed_ambiguous or first_utc is None or last_utc is None:
             return self._unverified_window(
                 _AMBIGUOUS_LOCAL_TIME_REASON, "first_line_utc", "last_line_utc"
             )
@@ -452,7 +570,11 @@ class EvidenceSession:
         }
 
     def sighting_utc_span(self) -> dict[str, Any]:
-        """Return the UTC interval between the first and last ERROR/WARNING sightings."""
+        """Return the UTC interval between the first and last ERROR/WARNING sightings.
+
+        A selected sighting whose local time has no single exact instant keeps
+        the span unverified, even between two endpoints that convert.
+        """
         if self.clock.zone is None:
             return self._unverified_window(
                 _NO_TRUSTED_OFFSET_REASON, "first_seen_utc", "last_seen_utc"
@@ -461,7 +583,7 @@ class EvidenceSession:
             return self._unverified_window(_NO_SIGHTINGS_REASON, "first_seen_utc", "last_seen_utc")
         first_utc = self.clock.to_utc(self.sighting_earliest)
         last_utc = self.clock.to_utc(self.sighting_latest or self.sighting_earliest)
-        if first_utc is None or last_utc is None:
+        if self.sighting_ambiguous or first_utc is None or last_utc is None:
             return self._unverified_window(
                 _AMBIGUOUS_LOCAL_TIME_REASON, "first_seen_utc", "last_seen_utc"
             )
@@ -495,6 +617,7 @@ class EvidenceSession:
                 "max_lines": self.source_meta.get("max_lines"),
                 "truncated": self.truncated,
             },
+            "dated_lines_after_captured_end": self.dated_after_captured_end,
             "excerpt_sha256": self.excerpt_sha256,
             "boot_generation": generation if isinstance(generation, str) else "UNKNOWN",
             "generation_status": self.generation["status"],
@@ -561,6 +684,31 @@ def bounds_requested_utc_window(
     }
 
 
+def rolling_selection(clock: TrustedClock, hours: int) -> tuple[str, str | None]:
+    """Return the source-local bounds that select a rolling window.
+
+    The window starts ``hours`` before the capture. It stops at the capture
+    time only when that time is on the source's clock, which is the case when
+    the caller supplied a trusted source timezone. Without one the capture time
+    is the host's wall clock, and cutting records by it would silently drop
+    every record of a source that keeps a different clock.
+
+    Args:
+        clock: The per-call trusted clock capture.
+        hours: Effective length of the window in whole hours.
+
+    Returns:
+        The lower bound, and the upper bound or None when the end stays open.
+    """
+    since = clock.rolling_cutoff_naive(hours).strftime(_SOURCE_TIME_FORMAT)
+    until = (
+        clock.source_local_now_naive().strftime(_SOURCE_TIME_FORMAT)
+        if clock.zone is not None
+        else None
+    )
+    return since, until
+
+
 def hours_requested_utc_window(
     requested_hours: int, effective_hours: int, clock: TrustedClock
 ) -> dict[str, Any]:
@@ -603,6 +751,10 @@ def clean_claim(
             force the claim to UNVERIFIED.
 
     Returns:
+        The requested and the covered UTC window must both be verified; no
+        severity sighting and no explicit bound is required.
+
+    Returns:
         Tuple of ("VERIFIED" | "UNVERIFIED", missing-evidence reason list).
     """
     reasons: list[str] = []
@@ -615,6 +767,13 @@ def clean_claim(
         reasons.append("COVERAGE_PARTIAL")
     elif coverage_status == "WINDOW_UNVERIFIED":
         reasons.append("WINDOW_UNVERIFIED")
+    requested_window = evidence.get("requested_utc_window") or {}
+    covered_window = evidence.get("covered_utc_window") or {}
+    if requested_window.get("status") == "UNVERIFIED":
+        # A requested local bound with no single exact instant anchors nothing.
+        reasons.append("REQUESTED_WINDOW_UNVERIFIED")
+    if covered_window.get("status") == "UNVERIFIED":
+        reasons.append("COVERED_WINDOW_UNVERIFIED")
     generation_status = evidence["generation_status"]
     if generation_status == "START_MARKER_MISSING":
         reasons.append("START_MARKER_MISSING")

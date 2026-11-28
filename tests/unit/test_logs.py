@@ -336,6 +336,92 @@ class TestLogTimelineEvidence:
         assert result["observed_source_window"]["latest"] == f"{now:%Y-%m-%d %H:%M:%S}"
         assert result["total_events_found"] == 1
 
+    def test_rolling_window_stops_at_the_captured_end_on_the_source_clock(
+        self, mock_mcp, config_path
+    ):
+        log = Path(config_path) / "home-assistant.log"
+        frozen = datetime.now(UTC).replace(microsecond=0)
+        inside = frozen - timedelta(minutes=30)
+        marker = frozen - timedelta(minutes=20)
+        after = frozen + timedelta(minutes=3)
+        log.write_text(
+            f"{marker:%Y-%m-%d %H:%M:%S} INFO (MainThread) [homeassistant.bootstrap] "
+            "Starting Home Assistant\n"
+            f"{inside:%Y-%m-%d %H:%M:%S} ERROR [integration.a] inside the hour\n"
+            f"{after:%Y-%m-%d %H:%M:%S} ERROR [integration.a] dated after the capture\n",
+            encoding="utf-8",
+        )
+        register_log_tools(mock_mcp, config_path)
+
+        with _frozen_datetime(frozen):
+            result = json.loads(
+                mock_mcp._tools["get_log_timeline"](hours="1", source_timezone="UTC")
+            )
+            insights = json.loads(
+                mock_mcp._tools["get_log_insights"](hours=1, source_timezone="UTC")
+            )
+
+        assert result["time_basis"] == "CALLER_TRUSTED_OFFSET"
+        assert result["raw_level_counts"] == {"ERROR": 1, "WARNING": 0}
+        assert result["total_events_found"] == 1
+        assert result["timeline"][0]["timestamp"] == f"{inside:%Y-%m-%d %H:%M:%S}"
+        assert result["log_evidence"]["dated_lines_after_captured_end"] == 1
+        assert insights["summary"]["total_errors"] == 1
+
+    def test_rolling_window_without_a_trusted_timezone_stays_open_at_the_end(
+        self, mock_mcp, config_path
+    ):
+        # Without a trusted timezone the capture time is the host's wall clock,
+        # not the source's. It must not drop records of a source that keeps
+        # another clock: a UTC server reading a local-time log would otherwise
+        # report no errors at all.
+        log = Path(config_path) / "home-assistant.log"
+        frozen = datetime.now(UTC).replace(microsecond=0)
+        host_now = frozen.astimezone().replace(tzinfo=None)
+        after = host_now + timedelta(minutes=3)
+        log.write_text(
+            f"{after:%Y-%m-%d %H:%M:%S} ERROR [integration.a] dated after the capture\n",
+            encoding="utf-8",
+        )
+        register_log_tools(mock_mcp, config_path)
+
+        with _frozen_datetime(frozen):
+            result = json.loads(mock_mcp._tools["get_log_timeline"](hours="1"))
+
+        assert result["time_basis"] == "SOURCE_LOG_LOCAL_UNVERIFIED"
+        assert result["raw_level_counts"] == {"ERROR": 1, "WARNING": 0}
+        assert result["log_evidence"]["dated_lines_after_captured_end"] == 0
+
+    def test_timeline_source_window_is_the_dated_extent_not_the_severity_range(
+        self, mock_mcp, config_path
+    ):
+        log = Path(config_path) / "home-assistant.log"
+        base = datetime.now().replace(microsecond=0) - timedelta(minutes=30)
+        first = base
+        failure = base + timedelta(minutes=25)
+        last = base + timedelta(minutes=29)
+        log.write_text(
+            f"{base - timedelta(hours=2):%Y-%m-%d %H:%M:%S} INFO (MainThread) "
+            "[homeassistant.bootstrap] Starting Home Assistant\n"
+            f"{first:%Y-%m-%d %H:%M:%S} INFO [integration.a] first dated line\n"
+            f"{failure:%Y-%m-%d %H:%M:%S} ERROR [integration.a] failure\n"
+            f"{last:%Y-%m-%d %H:%M:%S} INFO [integration.a] last dated line\n",
+            encoding="utf-8",
+        )
+        register_log_tools(mock_mcp, config_path)
+
+        result = json.loads(mock_mcp._tools["get_log_timeline"](hours="1"))
+
+        assert result["observed_source_window"] == {
+            "earliest": f"{first:%Y-%m-%d %H:%M:%S}",
+            "latest": f"{last:%Y-%m-%d %H:%M:%S}",
+        }
+        assert result["severity_sighting_window"] == {
+            "earliest": f"{failure:%Y-%m-%d %H:%M:%S}",
+            "latest": f"{failure:%Y-%m-%d %H:%M:%S}",
+        }
+        assert result["observed_source_window"] == result["log_evidence"]["observed_source_window"]
+
 
 class TestBasicLogReading:
     def test_get_recent_logs(self, mock_mcp, config_path, sample_log_lines):
@@ -1214,7 +1300,7 @@ class TestSharedEvidenceContract:
             timeline["log_evidence"],
         ]
         for evidence in blocks:
-            assert evidence["contract_version"] == 3
+            assert evidence["contract_version"] == 4
             assert evidence["raw_level_counts"] == {"ERROR": 2, "WARNING": 3}
             assert evidence["backend"] == "log_file"
             assert evidence["log_source"] == "home-assistant.log"
@@ -1547,7 +1633,7 @@ class TestEvidenceBoundsAndRedaction:
         for output in outputs:
             data = json.loads(output)
             assert data["success"] is True
-            assert data["log_evidence"]["contract_version"] == 3
+            assert data["log_evidence"]["contract_version"] == 4
             assert data["log_evidence"]["backend"] == "log_file"
             assert data["raw_level_counts"] == {"ERROR": 1, "WARNING": 1}
 
