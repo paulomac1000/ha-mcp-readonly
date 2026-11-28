@@ -2194,6 +2194,682 @@ class TestAuditConfigOrphans:
         # Automation was triggered, so never_triggered should be empty
         assert result["never_triggered_automations"] == []
 
+    @staticmethod
+    def _registry(*entities):
+        return {"core.entity_registry": {"data": {"entities": list(entities)}}}
+
+    async def _audit(self, registry, responses=None):
+        """Run the audit with canned registry content and Home Assistant responses."""
+        canned = responses or {}
+
+        def fake_request(_url, _token, endpoint, **_kwargs):
+            return canned.get(endpoint, {"success": True, "data": []})
+
+        with (
+            patch("tools.composite.load_registry") as mock_load,
+            patch("tools.composite.make_ha_request", side_effect=fake_request),
+        ):
+            mock_load.side_effect = lambda name, path: registry.get(name, {})
+            return json.loads(await self.mcp._tools["audit_config_orphans"]())
+
+    @staticmethod
+    def _finding(result, entity_id):
+        return next(item for item in result["findings"] if item["entity_id"] == entity_id)
+
+    @pytest.mark.asyncio
+    async def test_defined_automation_is_a_candidate_not_an_evidenced_orphan(self):
+        Path(self.config_path, "automations.yaml").write_text(
+            "- id: auto1\n"
+            "  alias: Evening lights\n"
+            "  trigger:\n"
+            "    - platform: state\n"
+            "      entity_id: sensor.temperature_living_room\n"
+            "  action: []\n",
+            encoding="utf-8",
+        )
+        registry = self._registry(
+            {"entity_id": "automation.evening", "platform": "automation", "unique_id": "auto1"}
+        )
+
+        result = await self._audit(registry)
+
+        assert result["registry_orphan_evidenced"] == []
+        assert result["no_consumers_proven"] is False
+        assert result["reference_evidence_class"] == "REFERENCE_CANDIDATE"
+        finding = self._finding(result, "automation.evening")
+        assert finding["class"] == "REGISTRY_ORPHAN_CANDIDATE"
+        assert finding["coverage"]["reasons"] == ["SOURCE_DEFINITION_PRESENT"]
+        assert finding["owner"]["kind"] == "integration_identity"
+        assert finding["owner_evidence"]["runtime_sources"] == []
+
+    @pytest.mark.asyncio
+    async def test_automation_without_definition_and_runtime_is_evidenced(self):
+        Path(self.config_path, "automations.yaml").write_text(
+            "- id: auto1\n"
+            "  trigger:\n"
+            "    - platform: state\n"
+            "      entity_id: sensor.temperature_living_room\n"
+            "  action: []\n",
+            encoding="utf-8",
+        )
+        registry = self._registry(
+            {"entity_id": "automation.ghost", "platform": "automation", "unique_id": "ghost_auto"}
+        )
+
+        result = await self._audit(registry)
+
+        assert result["registry_orphan_evidenced"] == ["automation.ghost"]
+        assert result["registry_orphan_evidenced_count"] == 1
+        assert result["reference_evidence_class"] == "REGISTRY_ORPHAN_EVIDENCED"
+        assert result["no_consumers_proven"] is True
+        assert result["safe_to_delete"] is False
+        assert result["deletion_authorization"]["status"] == "DENIED"
+        finding = self._finding(result, "automation.ghost")
+        assert finding["class"] == "REGISTRY_ORPHAN_EVIDENCED"
+        assert finding["coverage"]["reasons"] == ["AUTOMATION_SOURCE_DEFINITION_ABSENT"]
+        assert finding["owner_evidence"]["runtime_sources"] == [
+            "scanned_definitions",
+            "states_api",
+        ]
+        assert finding["owner_evidence"]["states_api"] == "complete"
+
+    @pytest.mark.asyncio
+    async def test_automation_backed_only_by_runtime_is_not_evidenced(self):
+        Path(self.config_path, "automations.yaml").write_text("[]\n", encoding="utf-8")
+        registry = self._registry(
+            {"entity_id": "automation.ui_made", "platform": "automation", "unique_id": "ui_made"}
+        )
+        responses = {
+            "/api/states": {
+                "success": True,
+                "data": [
+                    {
+                        "entity_id": "automation.ui_made",
+                        "state": "on",
+                        "attributes": {"last_triggered": "2024-01-01T00:00:00"},
+                    }
+                ],
+            }
+        }
+
+        result = await self._audit(registry, responses)
+
+        assert result["registry_orphan_evidenced"] == []
+        finding = self._finding(result, "automation.ui_made")
+        assert finding["class"] == "REGISTRY_ORPHAN_CANDIDATE"
+        assert finding["coverage"]["reasons"] == ["RUNTIME_ENTITY_PRESENT"]
+        assert finding["owner_evidence"]["runtime_sources"] == ["states_api"]
+
+    @pytest.mark.asyncio
+    async def test_service_names_are_not_entity_references(self):
+        Path(self.config_path, "automations.yaml").write_text(
+            "- id: auto1\n"
+            "  trigger:\n"
+            "    - platform: state\n"
+            "      entity_id: sensor.temperature_living_room\n"
+            "  action:\n"
+            "    - service: light.turn_on\n"
+            "      target:\n"
+            "        entity_id: light.living_room\n"
+            "    - service: notify.notify\n"
+            "      data:\n"
+            "        message: Motion detected\n",
+            encoding="utf-8",
+        )
+        Path(self.config_path, "scripts.yaml").write_text(
+            "living_room_lights:\n"
+            "  sequence:\n"
+            "    - service: light.turn_off\n"
+            "      target:\n"
+            "        entity_id: light.living_room\n",
+            encoding="utf-8",
+        )
+        registry = self._registry(
+            {"entity_id": "light.living_room", "config_entry_id": "entry_lights"},
+            {"entity_id": "sensor.temperature_living_room", "config_entry_id": "entry_sensor"},
+            {"entity_id": "sun.sun", "config_entry_id": "entry_sun"},
+        )
+        responses = {
+            "/api/config/config_entries/entry": {
+                "success": True,
+                "data": [
+                    {"entry_id": entry, "state": "loaded"}
+                    for entry in ("entry_lights", "entry_sensor", "entry_sun")
+                ],
+            }
+        }
+
+        result = await self._audit(registry, responses)
+
+        service_names = {"light.turn_on", "notify.notify", "light.turn_off"}
+        assert result["broken_references"] == []
+        assert result["reference_coverage_complete"] is True
+        assert "light.living_room" in result["reference_candidates"]
+        assert "sensor.temperature_living_room" in result["reference_candidates"]
+        assert result["registry_orphan_evidenced"] == []
+        assert service_names.isdisjoint({item["entity_id"] for item in result["findings"]})
+        assert service_names.isdisjoint(result["dynamic_unresolved_references"])
+        assert self._finding(result, "sun.sun")["coverage"]["reasons"] == [
+            "OWNER_CONFIG_ENTRY_LOADED"
+        ]
+
+    @pytest.mark.asyncio
+    async def test_owner_absent_from_api_without_runtime_confirmation_stays_candidate(self):
+        Path(self.config_path, "automations.yaml").write_text("[]\n", encoding="utf-8")
+        registry = self._registry(
+            {"entity_id": "sensor.registry_zombie", "config_entry_id": "entry_removed"}
+        )
+        responses = {
+            "/api/states": {"success": False, "error": "Connection refused to /api/states"}
+        }
+
+        result = await self._audit(registry, responses)
+
+        assert result["registry_orphan_evidenced"] == []
+        assert result["no_consumers_proven"] is False
+        finding = self._finding(result, "sensor.registry_zombie")
+        assert finding["class"] == "REGISTRY_ORPHAN_CANDIDATE"
+        assert finding["coverage"]["reasons"] == ["RUNTIME_STATE_UNAVAILABLE"]
+        assert finding["owner_evidence"] == {
+            "runtime_sources": ["states_api"],
+            "states_api": "unavailable",
+            "config_entries_api": "complete",
+            "observed_at_utc": result["runtime_evidence"]["observed_at_utc"],
+        }
+        assert result["runtime_evidence"]["states_api"] == {
+            "status": "unavailable",
+            "entity_count": 0,
+        }
+        assert result["runtime_evidence"]["config_entries_api"] == {
+            "status": "complete",
+            "entry_count": 0,
+        }
+
+    @pytest.mark.asyncio
+    async def test_live_entity_contradicts_owner_absent_from_api(self):
+        Path(self.config_path, "automations.yaml").write_text("[]\n", encoding="utf-8")
+        registry = self._registry(
+            {"entity_id": "sensor.registry_zombie", "config_entry_id": "entry_removed"}
+        )
+        responses = {
+            "/api/states": {
+                "success": True,
+                "data": [{"entity_id": "sensor.registry_zombie", "state": "on", "attributes": {}}],
+            }
+        }
+
+        result = await self._audit(registry, responses)
+
+        assert result["registry_orphan_evidenced"] == []
+        finding = self._finding(result, "sensor.registry_zombie")
+        assert finding["class"] == "REGISTRY_ORPHAN_CANDIDATE"
+        assert finding["coverage"]["reasons"] == ["RUNTIME_ENTITY_PRESENT"]
+
+    @pytest.mark.asyncio
+    async def test_owner_without_loaded_runtime_is_evidenced_and_retry_is_not(self):
+        Path(self.config_path, "automations.yaml").write_text("[]\n", encoding="utf-8")
+        registry = self._registry(
+            {"entity_id": "sensor.dormant", "config_entry_id": "entry_dormant"},
+            {"entity_id": "sensor.retrying", "config_entry_id": "entry_retry"},
+        )
+        responses = {
+            "/api/config/config_entries/entry": {
+                "success": True,
+                "data": [
+                    {"entry_id": "entry_dormant", "state": "not_loaded"},
+                    {"entry_id": "entry_retry", "state": "setup_retry"},
+                ],
+            }
+        }
+
+        result = await self._audit(registry, responses)
+
+        assert result["registry_orphan_evidenced"] == ["sensor.dormant"]
+        dormant = self._finding(result, "sensor.dormant")
+        assert dormant["class"] == "REGISTRY_ORPHAN_EVIDENCED"
+        assert dormant["coverage"]["reasons"] == ["OWNER_CONFIG_ENTRY_NOT_LOADED"]
+        assert dormant["owner"]["config_entry_id"] == "entry_dormant"
+        assert dormant["owner_evidence"]["runtime_sources"] == ["config_entries_api"]
+        retrying = self._finding(result, "sensor.retrying")
+        assert retrying["class"] == "REGISTRY_ORPHAN_CANDIDATE"
+        assert retrying["coverage"]["reasons"] == ["OWNER_CONFIG_ENTRY_SETUP_RETRY"]
+        assert result["safe_to_delete"] is False
+        assert result["runtime_evidence"]["config_entries_api"]["entry_count"] == 2
+
+    @pytest.mark.asyncio
+    async def test_entity_the_runtime_marks_restored_is_evidenced(self):
+        Path(self.config_path, "automations.yaml").write_text("[]\n", encoding="utf-8")
+        registry = self._registry(
+            {"entity_id": "sensor.zombie", "config_entry_id": "entry_loaded"},
+            {"entity_id": "sensor.healthy", "config_entry_id": "entry_loaded"},
+        )
+        responses = {
+            "/api/states": {
+                "success": True,
+                "data": [
+                    {
+                        "entity_id": "sensor.zombie",
+                        "state": "unavailable",
+                        "attributes": {"restored": True},
+                    },
+                    {"entity_id": "sensor.healthy", "state": "on", "attributes": {}},
+                ],
+            },
+            "/api/config/config_entries/entry": {
+                "success": True,
+                "data": [{"entry_id": "entry_loaded", "state": "loaded"}],
+            },
+        }
+
+        result = await self._audit(registry, responses)
+
+        assert result["registry_orphan_evidenced"] == ["sensor.zombie"]
+        zombie = self._finding(result, "sensor.zombie")
+        assert zombie["class"] == "REGISTRY_ORPHAN_EVIDENCED"
+        assert zombie["coverage"]["reasons"] == ["ENTITY_RESTORED_BY_RUNTIME"]
+        assert zombie["owner_evidence"]["runtime_sources"] == ["states_api"]
+        healthy = self._finding(result, "sensor.healthy")
+        assert healthy["class"] == "REGISTRY_ORPHAN_CANDIDATE"
+        assert healthy["coverage"]["reasons"] == [
+            "RUNTIME_ENTITY_PRESENT",
+            "OWNER_CONFIG_ENTRY_LOADED",
+        ]
+
+    @pytest.mark.asyncio
+    async def test_inaccessible_source_blocks_owner_evidence(self):
+        Path(self.config_path, "automations.yaml").write_text("[]\n", encoding="utf-8")
+        Path(self.config_path, "configuration.yaml").write_text(
+            "template: !include_dir_merge_list missing_templates\n", encoding="utf-8"
+        )
+        registry = self._registry(
+            {"entity_id": "sensor.registry_zombie", "config_entry_id": "entry_removed"}
+        )
+
+        result = await self._audit(registry)
+
+        assert result["registry_orphan_evidenced"] == []
+        assert result["reference_evidence_class"] == "REFERENCE_CANDIDATE"
+        assert result["reference_coverage_complete"] is False
+        zombie = self._finding(result, "sensor.registry_zombie")
+        assert zombie["class"] == "REGISTRY_ORPHAN_CANDIDATE"
+        assert zombie["coverage"]["reasons"] == ["INCOMPLETE_SOURCE_COVERAGE"]
+        coverage = next(
+            item for item in result["findings"] if item["class"] == "INSUFFICIENT_COVERAGE"
+        )
+        assert coverage["subject"] == "templates"
+
+    @pytest.mark.asyncio
+    async def test_unreadable_blueprint_source_blocks_owner_evidence(self):
+        Path(self.config_path, "automations.yaml").write_text(
+            "- id: bp1\n"
+            "  use_blueprint:\n"
+            "    path: missing_blueprint.yaml\n"
+            "    input:\n"
+            "      target_entity: light.living_room\n",
+            encoding="utf-8",
+        )
+        registry = self._registry(
+            {"entity_id": "sensor.registry_zombie", "config_entry_id": "entry_removed"}
+        )
+
+        result = await self._audit(registry)
+
+        assert result["reference_source_coverage"]["blueprint_instances"] != "SCANNED"
+        assert result["registry_orphan_evidenced"] == []
+        zombie = self._finding(result, "sensor.registry_zombie")
+        assert zombie["class"] == "REGISTRY_ORPHAN_CANDIDATE"
+        assert zombie["coverage"]["reasons"] == ["INCOMPLETE_SOURCE_COVERAGE"]
+
+    @pytest.mark.asyncio
+    async def test_dynamic_reference_blocks_owner_evidence(self):
+        Path(self.config_path, "automations.yaml").write_text(
+            "- id: dynamic\n"
+            "  trigger:\n"
+            "    platform: template\n"
+            "    value_template: \"{{ states('sensor.runtime_selected') }}\"\n"
+            "  action: []\n",
+            encoding="utf-8",
+        )
+        registry = self._registry(
+            {"entity_id": "sensor.registry_zombie", "config_entry_id": "entry_removed"}
+        )
+
+        result = await self._audit(registry)
+
+        assert result["dynamic_unresolved_references"] == ["sensor.runtime_selected"]
+        assert result["reference_coverage_complete"] is False
+        assert result["registry_orphan_evidenced"] == []
+        zombie = self._finding(result, "sensor.registry_zombie")
+        assert zombie["class"] == "REGISTRY_ORPHAN_CANDIDATE"
+        assert zombie["coverage"]["reasons"] == ["INCOMPLETE_SOURCE_COVERAGE"]
+        dynamic = self._finding(result, "sensor.runtime_selected")
+        assert dynamic["class"] == "DYNAMIC_REFERENCE_UNRESOLVED"
+        assert dynamic["coverage"]["status"] == "INCOMPLETE"
+
+    @pytest.mark.asyncio
+    async def test_package_and_script_definitions_back_their_registry_entities(self):
+        Path(self.config_path, "automations.yaml").write_text("[]\n", encoding="utf-8")
+        Path(self.config_path, "configuration.yaml").write_text(
+            "homeassistant:\n"
+            "  packages:\n"
+            "    office:\n"
+            "      automation:\n"
+            "        - id: pkg1\n"
+            "          trigger:\n"
+            "            - platform: state\n"
+            "              entity_id: sensor.temperature_living_room\n"
+            "          action: []\n"
+            "      script:\n"
+            "        packaged_script:\n"
+            "          sequence:\n"
+            "            - service: light.turn_on\n"
+            "              target:\n"
+            "                entity_id: light.living_room\n",
+            encoding="utf-8",
+        )
+        Path(self.config_path, "scripts.yaml").write_text(
+            "living_room_lights:\n"
+            "  sequence:\n"
+            "    - service: light.turn_on\n"
+            "      target:\n"
+            "        entity_id: light.living_room\n",
+            encoding="utf-8",
+        )
+        registry = self._registry(
+            {"entity_id": "automation.packaged", "platform": "automation", "unique_id": "pkg1"},
+            {
+                "entity_id": "script.packaged_script",
+                "platform": "script",
+                "unique_id": "packaged_script",
+            },
+            {
+                "entity_id": "script.living_room_lights",
+                "platform": "script",
+                "unique_id": "living_room_lights",
+            },
+            {"entity_id": "script.ghost", "platform": "script", "unique_id": "ghost_script"},
+        )
+
+        result = await self._audit(registry)
+
+        assert result["reference_source_coverage"]["packages"] == "SCANNED"
+        assert result["reference_coverage_complete"] is True
+        backed = (
+            "automation.packaged",
+            "script.packaged_script",
+            "script.living_room_lights",
+        )
+        for entity_id in backed:
+            finding = self._finding(result, entity_id)
+            assert finding["class"] == "REGISTRY_ORPHAN_CANDIDATE", entity_id
+            assert finding["coverage"]["reasons"] == ["SOURCE_DEFINITION_PRESENT"], entity_id
+        assert result["registry_orphan_evidenced"] == ["script.ghost"]
+        assert self._finding(result, "script.ghost")["coverage"]["reasons"] == [
+            "SCRIPT_SOURCE_DEFINITION_ABSENT"
+        ]
+
+    @pytest.mark.asyncio
+    async def test_rescan_keeps_finding_identity_and_reports_freshness(self):
+        from datetime import datetime
+
+        automations_path = Path(self.config_path, "automations.yaml")
+        automations_path.write_text("[]\n", encoding="utf-8")
+        registry = self._registry(
+            {"entity_id": "automation.ghost", "platform": "automation", "unique_id": "ghost_auto"}
+        )
+
+        first = await self._audit(registry)
+        second = await self._audit(registry)
+        automations_path.write_text(
+            "- id: auto1\n"
+            "  trigger:\n"
+            "    - platform: state\n"
+            "      entity_id: sensor.temperature_living_room\n"
+            "  action: []\n",
+            encoding="utf-8",
+        )
+        third = await self._audit(registry)
+
+        identity = self._finding(first, "automation.ghost")["finding_id"]
+        assert len(identity) == 64
+        assert self._finding(second, "automation.ghost")["finding_id"] == identity
+        assert self._finding(third, "automation.ghost")["finding_id"] == identity
+
+        generation = first["source_snapshot"]["generation"]
+        assert second["source_snapshot"]["generation"] == generation
+        assert third["source_snapshot"]["generation"] != generation
+        registry_generation = first["source_snapshot"]["registry_generation"]
+        assert second["source_snapshot"]["registry_generation"] == registry_generation
+        assert third["source_snapshot"]["registry_generation"] == registry_generation
+
+        for report in (first, second, third):
+            observed = report["runtime_evidence"]["observed_at_utc"]
+            assert datetime.fromisoformat(observed).tzinfo is not None
+            finding = self._finding(report, "automation.ghost")
+            assert finding["owner_evidence"]["observed_at_utc"] == observed
+            assert finding["source_generation"] == report["source_snapshot"]["generation"]
+
+    @pytest.mark.asyncio
+    async def test_findings_are_bounded_while_counts_stay_true(self):
+        Path(self.config_path, "automations.yaml").write_text("[]\n", encoding="utf-8")
+        registry = self._registry(
+            *({"entity_id": f"sensor.unreferenced_{index}"} for index in range(520))
+        )
+
+        result = await self._audit(registry)
+
+        assert len(result["findings"]) == 500
+        assert result["findings_truncated"] is True
+        assert result["orphan_count"] == 520
+        assert result["registry_orphan_candidate_count"] == 520
+        assert result["registry_orphan_evidenced"] == []
+        expected_first_hundred = sorted(f"sensor.unreferenced_{index}" for index in range(520))
+        assert result["registry_orphan_candidates"] == expected_first_hundred[:100]
+
+    def _write_storage_file(self, name, content):
+        """Write one ``.storage`` file that the audit discovers on disk."""
+        storage_dir = Path(self.config_path, ".storage")
+        storage_dir.mkdir(exist_ok=True)
+        (storage_dir / name).write_text(json.dumps(content), encoding="utf-8")
+
+    @pytest.mark.asyncio
+    async def test_named_storage_dashboards_are_scanned(self):
+        Path(self.config_path, "automations.yaml").write_text("[]\n", encoding="utf-8")
+        office = {
+            "version": 1,
+            "key": "lovelace.office",
+            "data": {
+                "config": {
+                    "views": [{"cards": [{"type": "entity", "entity": "sensor.office_display"}]}]
+                }
+            },
+        }
+        untouched = {"version": 1, "key": "lovelace.garage", "data": {"config": None}}
+        self._write_storage_file("lovelace.office", office)
+        self._write_storage_file("lovelace.garage", untouched)
+        registry = self._registry(
+            {"entity_id": "sensor.office_display", "config_entry_id": "entry_removed"}
+        )
+        registry["lovelace_dashboards"] = {
+            "data": {
+                "items": [
+                    {"id": "office", "url_path": "office", "title": "Office", "mode": "storage"},
+                    {"id": "garage", "url_path": "garage", "title": "Garage", "mode": "storage"},
+                ]
+            }
+        }
+        registry["lovelace.office"] = office
+        registry["lovelace.garage"] = untouched
+
+        result = await self._audit(registry)
+
+        assert result["reference_source_coverage"]["dashboards_ui"] == "SCANNED"
+        assert "sensor.office_display" in result["reference_candidates"]
+        assert result["registry_orphan_evidenced"] == []
+
+    @pytest.mark.asyncio
+    async def test_named_yaml_dashboard_file_is_scanned(self):
+        Path(self.config_path, "automations.yaml").write_text("[]\n", encoding="utf-8")
+        Path(self.config_path, "dashboards").mkdir(exist_ok=True)
+        Path(self.config_path, "dashboards", "office.yaml").write_text(
+            "views:\n  - cards:\n      - type: entity\n        entity: sensor.office_display\n",
+            encoding="utf-8",
+        )
+        registry = self._registry(
+            {"entity_id": "sensor.office_display", "config_entry_id": "entry_removed"}
+        )
+        registry["lovelace_dashboards"] = {
+            "data": {
+                "items": [
+                    {
+                        "id": "office",
+                        "url_path": "office",
+                        "title": "Office",
+                        "mode": "yaml",
+                        "filename": "dashboards/office.yaml",
+                    }
+                ]
+            }
+        }
+
+        result = await self._audit(registry)
+
+        assert result["reference_source_coverage"]["dashboards_ui"] == "SCANNED"
+        assert "sensor.office_display" in result["reference_candidates"]
+        assert result["registry_orphan_evidenced"] == []
+
+    @pytest.mark.asyncio
+    async def test_default_yaml_dashboard_file_is_scanned(self):
+        Path(self.config_path, "automations.yaml").write_text("[]\n", encoding="utf-8")
+        Path(self.config_path, "configuration.yaml").write_text(
+            "lovelace:\n  mode: yaml\n", encoding="utf-8"
+        )
+        Path(self.config_path, "ui-lovelace.yaml").write_text(
+            "views:\n  - cards:\n      - type: entity\n        entity: sensor.office_display\n",
+            encoding="utf-8",
+        )
+        registry = self._registry(
+            {"entity_id": "sensor.office_display", "config_entry_id": "entry_removed"}
+        )
+
+        result = await self._audit(registry)
+
+        assert result["reference_source_coverage"]["dashboards_ui"] == "SCANNED"
+        assert "sensor.office_display" in result["reference_candidates"]
+        assert result["registry_orphan_evidenced"] == []
+
+    @pytest.mark.asyncio
+    async def test_unreadable_storage_dashboard_downgrades_coverage(self):
+        Path(self.config_path, "automations.yaml").write_text("[]\n", encoding="utf-8")
+        storage_dir = Path(self.config_path, ".storage")
+        storage_dir.mkdir(exist_ok=True)
+        (storage_dir / "lovelace.office").write_text("{not json", encoding="utf-8")
+        registry = self._registry(
+            {"entity_id": "sensor.registry_zombie", "config_entry_id": "entry_removed"}
+        )
+        registry["lovelace_dashboards"] = {
+            "data": {
+                "items": [
+                    {"id": "office", "url_path": "office", "title": "Office", "mode": "storage"}
+                ]
+            }
+        }
+
+        result = await self._audit(registry)
+
+        assert result["reference_source_coverage"]["dashboards_ui"] == "PARTIAL"
+        assert result["reference_coverage_complete"] is False
+        assert result["registry_orphan_evidenced"] == []
+        zombie = self._finding(result, "sensor.registry_zombie")
+        assert zombie["class"] == "REGISTRY_ORPHAN_CANDIDATE"
+        assert zombie["coverage"]["reasons"] == ["INCOMPLETE_SOURCE_COVERAGE"]
+        coverage = next(
+            item for item in result["findings"] if item.get("subject") == "dashboards_ui"
+        )
+        assert coverage["class"] == "INSUFFICIENT_COVERAGE"
+
+    @pytest.mark.asyncio
+    async def test_declared_yaml_dashboard_file_missing_downgrades_coverage(self):
+        Path(self.config_path, "automations.yaml").write_text("[]\n", encoding="utf-8")
+        registry = self._registry(
+            {"entity_id": "sensor.registry_zombie", "config_entry_id": "entry_removed"}
+        )
+        registry["lovelace_dashboards"] = {
+            "data": {
+                "items": [
+                    {
+                        "id": "office",
+                        "url_path": "office",
+                        "title": "Office",
+                        "mode": "yaml",
+                        "filename": "dashboards/missing.yaml",
+                    }
+                ]
+            }
+        }
+
+        result = await self._audit(registry)
+
+        assert result["reference_source_coverage"]["dashboards_ui"] == "PARTIAL"
+        assert result["registry_orphan_evidenced"] == []
+
+    @pytest.mark.asyncio
+    async def test_storage_dashboard_symlink_is_not_followed(self):
+        Path(self.config_path, "automations.yaml").write_text("[]\n", encoding="utf-8")
+        outside = {
+            "data": {
+                "config": {
+                    "views": [{"cards": [{"type": "entity", "entity": "sensor.outside_display"}]}]
+                }
+            }
+        }
+        outside_path = Path(self.config_path).parent / "outside-dashboard.json"
+        outside_path.write_text(json.dumps(outside), encoding="utf-8")
+        (Path(self.config_path, ".storage", "lovelace.office")).symlink_to(outside_path)
+        registry = self._registry(
+            {"entity_id": "sensor.outside_display", "config_entry_id": "entry_loaded"}
+        )
+        # Served only if the audit asked the loader for the symlinked dashboard.
+        registry["lovelace.office"] = outside
+
+        result = await self._audit(registry)
+
+        assert result["reference_source_coverage"]["dashboards_ui"] == "PARTIAL"
+        assert "sensor.outside_display" not in result["reference_candidates"]
+        assert "sensor.outside_display" in result["orphan_entities"]
+        assert result["registry_orphan_evidenced"] == []
+
+    @pytest.mark.asyncio
+    async def test_every_dynamic_reference_is_classified_beyond_the_output_bound(self):
+        names = sorted(f"sensor.runtime_{index}" for index in range(120))
+        beyond_bound = names[110]
+        template = " ".join(f"{{{{ states('{name}') }}}}" for name in names)
+        Path(self.config_path, "automations.yaml").write_text(
+            yaml.dump(
+                [
+                    {
+                        "id": "dynamic",
+                        "trigger": {"platform": "template", "value_template": template},
+                        "action": [],
+                    }
+                ]
+            ),
+            encoding="utf-8",
+        )
+        registry = self._registry({"entity_id": beyond_bound, "config_entry_id": "entry_removed"})
+
+        result = await self._audit(registry)
+
+        assert result["dynamic_unresolved_count"] == 120
+        assert result["dynamic_unresolved_references"] == names[:100]
+        finding = self._finding(result, beyond_bound)
+        assert finding["class"] == "DYNAMIC_REFERENCE_UNRESOLVED"
+        dynamic_findings = [
+            item for item in result["findings"] if item["class"] == "DYNAMIC_REFERENCE_UNRESOLVED"
+        ]
+        assert sorted(item["entity_id"] for item in dynamic_findings) == names
+        assert result["registry_orphan_evidenced"] == []
+
     @pytest.mark.asyncio
     async def test_exception_handler(self):
         with patch("tools.composite._do_audit_config_orphans") as mock_do:

@@ -21,16 +21,21 @@ REGISTRY_ORPHAN_EVIDENCED = "REGISTRY_ORPHAN_EVIDENCED"
 INSUFFICIENT_COVERAGE = "INSUFFICIENT_COVERAGE"
 
 _COMPLETE_SOURCE_STATUSES = frozenset({"SCANNED", "NOT_PRESENT"})
+
+# Platforms whose objects are defined in configuration sources. For them the
+# backing owner can be checked against the scanned definitions.
+SOURCE_DEFINED_PLATFORMS = frozenset({"automation", "script"})
+
+# Authoritative config-entry states under which no loaded owner backs the
+# entity. Transitional states (setup_retry, setup_in_progress,
+# unload_in_progress) are deliberately absent: the owner is still arriving.
 _NOT_LOADED_OWNER_STATES = frozenset(
     {
         "not_loaded",
-        "setup_retry",
         "setup_error",
         "failed",
         "migration_error",
         "failed_unload",
-        "setup_in_progress",
-        "unload_in_progress",
     }
 )
 
@@ -43,6 +48,21 @@ class OwnerIdentity:
     owner_id: str
     config_entry_id: str | None
     evidence: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class RuntimeEvidence:
+    """Authoritative runtime observations used as owner evidence.
+
+    Attributes:
+        states: Current state objects by ``entity_id``. ``None`` when the
+            states API could not be read; an absent key then means nothing.
+        defined_ids: Definition ids found in the scanned sources, keyed by
+            platform. A platform is present only when its sources were scanned.
+    """
+
+    states: Mapping[str, Mapping[str, Any]] | None
+    defined_ids: Mapping[str, frozenset[str]]
 
 
 def source_coverage_complete(
@@ -109,29 +129,90 @@ def classify_registry_entity(
     dynamic_unresolved: Sequence[str],
     coverage: Mapping[str, str],
     entry_states: Mapping[str, str] | None,
+    runtime: RuntimeEvidence | None = None,
 ) -> tuple[str, OwnerIdentity, list[str]]:
-    """Classify one registry entity without granting deletion authority."""
+    """Classify one registry entity without granting deletion authority.
+
+    ``REGISTRY_ORPHAN_EVIDENCED`` needs positive owner evidence, never the mere
+    absence of a static consumer: an authoritative config-entry state under
+    which no owner is loaded, a state the runtime marks as restored, a
+    definition missing from complete sources while the runtime does not have the
+    object either, or an owner missing from the config-entry API while the
+    runtime does not have the object. Any gap in that evidence keeps the entity
+    a candidate and names the gap.
+
+    Args:
+        entity_id: Registry entity identifier.
+        entity: Entity registry entry.
+        devices_by_id: Device registry entries keyed by device id.
+        referenced: Entity ids found as static references.
+        dynamic_unresolved: Entity ids that only appear in dynamic references.
+        coverage: Per-source coverage status.
+        entry_states: Config-entry states from the authoritative API, or
+            ``None`` when that API is unavailable.
+        runtime: Runtime observations; without them nothing is evidenced
+            except an explicit not-loaded owner state.
+
+    Returns:
+        The finding class, the owner identity, and the reasons for the class.
+    """
     owner = resolve_owner_identity(entity, devices_by_id)
     if entity_id in referenced:
         return REFERENCE_CANDIDATE, owner, []
     if entity_id in dynamic_unresolved:
         return DYNAMIC_REFERENCE_UNRESOLVED, owner, []
 
-    complete = source_coverage_complete(coverage, dynamic_unresolved)
-    if not complete:
+    if not source_coverage_complete(coverage, dynamic_unresolved):
         return REGISTRY_ORPHAN_CANDIDATE, owner, ["INCOMPLETE_SOURCE_COVERAGE"]
+    if owner.kind == "unattributed":
+        return REGISTRY_ORPHAN_CANDIDATE, owner, ["OWNER_IDENTITY_UNATTRIBUTED"]
 
-    if owner.config_entry_id is None:
-        return REGISTRY_ORPHAN_CANDIDATE, owner, ["OWNER_LIFECYCLE_NOT_AUTHORITATIVE"]
-    if entry_states is None:
-        return REGISTRY_ORPHAN_CANDIDATE, owner, ["CONFIG_ENTRY_API_UNAVAILABLE"]
+    stale: list[str] = []
+    gaps: list[str] = []
+    state: Mapping[str, Any] | None = None
+    state_known = False
+    if runtime is not None and runtime.states is not None:
+        state_known = True
+        state = runtime.states.get(entity_id)
+        if isinstance(state, Mapping):
+            attributes = state.get("attributes")
+            if isinstance(attributes, Mapping) and attributes.get("restored") is True:
+                stale.append("ENTITY_RESTORED_BY_RUNTIME")
+            else:
+                gaps.append("RUNTIME_ENTITY_PRESENT")
+    else:
+        gaps.append("RUNTIME_STATE_UNAVAILABLE")
 
-    owner_state = entry_states.get(owner.config_entry_id)
-    if owner_state is None:
-        return REGISTRY_ORPHAN_EVIDENCED, owner, ["CONFIG_ENTRY_ABSENT_FROM_API"]
-    if owner_state in _NOT_LOADED_OWNER_STATES:
-        return REGISTRY_ORPHAN_EVIDENCED, owner, [f"CONFIG_ENTRY_STATE_{owner_state.upper()}"]
-    return REGISTRY_ORPHAN_CANDIDATE, owner, [f"CONFIG_ENTRY_STATE_{owner_state.upper()}"]
+    platform = entity.get("platform")
+    if (
+        runtime is not None
+        and platform in SOURCE_DEFINED_PLATFORMS
+        and platform in runtime.defined_ids
+    ):
+        unique_id = entity.get("unique_id")
+        if isinstance(unique_id, str) and unique_id in runtime.defined_ids[platform]:
+            gaps.append("SOURCE_DEFINITION_PRESENT")
+        elif state_known and state is None and "ENTITY_RESTORED_BY_RUNTIME" not in stale:
+            stale.append(f"{str(platform).upper()}_SOURCE_DEFINITION_ABSENT")
+
+    if owner.config_entry_id is not None:
+        if entry_states is None:
+            gaps.append("CONFIG_ENTRY_API_UNAVAILABLE")
+        else:
+            owner_state = entry_states.get(owner.config_entry_id)
+            if owner_state in _NOT_LOADED_OWNER_STATES:
+                stale.append(f"OWNER_CONFIG_ENTRY_{owner_state.upper()}")
+            elif owner_state is None:
+                if state_known and state is None:
+                    stale.append("OWNER_CONFIG_ENTRY_ABSENT")
+                # Otherwise the runtime has the object or could not be read:
+                # the missing API row alone is not evidence.
+            else:
+                gaps.append(f"OWNER_CONFIG_ENTRY_{owner_state.upper()}")
+
+    if stale:
+        return REGISTRY_ORPHAN_EVIDENCED, owner, stale
+    return REGISTRY_ORPHAN_CANDIDATE, owner, gaps or ["NO_OWNER_EVIDENCE"]
 
 
 def stable_finding_id(finding_class: str, subject: str, owner_id: str) -> str:

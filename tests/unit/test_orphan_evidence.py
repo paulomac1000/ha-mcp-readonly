@@ -4,12 +4,14 @@ from tools.orphan_evidence import (
     REFERENCE_CANDIDATE,
     REGISTRY_ORPHAN_CANDIDATE,
     REGISTRY_ORPHAN_EVIDENCED,
+    RuntimeEvidence,
     classify_registry_entity,
     source_coverage_complete,
     stable_finding_id,
 )
 
 COVERAGE = {
+    "configuration_yaml": "SCANNED",
     "automations_yaml": "NOT_PRESENT",
     "scripts_yaml": "NOT_PRESENT",
     "scenes_yaml": "NOT_PRESENT",
@@ -19,49 +21,186 @@ COVERAGE = {
     "blueprint_instances": "NOT_PRESENT",
 }
 
+NO_ENTITIES_IN_RUNTIME = RuntimeEvidence(states={}, defined_ids={})
+
+
+def classify(entity, entry_states=None, runtime=None, referenced=frozenset()):
+    """Classify one unreferenced registry entity under the given evidence."""
+    return classify_registry_entity(
+        entity["entity_id"],
+        entity,
+        {},
+        set(referenced),
+        [],
+        COVERAGE,
+        entry_states,
+        runtime,
+    )
+
 
 def test_referenced_entity_is_not_an_orphan_candidate():
     entity = {"entity_id": "sun.sun", "config_entry_id": "entry_sun"}
 
-    finding, _owner, _reasons = classify_registry_entity(
-        "sun.sun", entity, {}, {"sun.sun"}, [], COVERAGE, {"entry_sun": "loaded"}
+    finding, _owner, _reasons = classify(
+        entity, {"entry_sun": "loaded"}, NO_ENTITIES_IN_RUNTIME, referenced={"sun.sun"}
     )
 
     assert finding == REFERENCE_CANDIDATE
 
 
-def test_missing_config_entry_with_complete_coverage_is_evidenced():
+def test_missing_config_entry_alone_is_not_evidence():
+    # An owner missing from the API list, with the runtime unavailable to confirm
+    # it, is not proof: the absence could still be contradicted by a live entity.
     entity = {"entity_id": "sensor.stale", "config_entry_id": "entry_removed"}
 
-    finding, owner, reasons = classify_registry_entity(
-        "sensor.stale", entity, {}, set(), [], COVERAGE, {}
-    )
+    finding, _owner, reasons = classify(entity, {}, RuntimeEvidence(states=None, defined_ids={}))
+
+    assert finding == REGISTRY_ORPHAN_CANDIDATE
+    assert reasons == ["RUNTIME_STATE_UNAVAILABLE"]
+
+
+def test_missing_config_entry_confirmed_by_runtime_absence_is_evidenced():
+    entity = {"entity_id": "sensor.stale", "config_entry_id": "entry_removed"}
+
+    finding, owner, reasons = classify(entity, {}, NO_ENTITIES_IN_RUNTIME)
 
     assert finding == REGISTRY_ORPHAN_EVIDENCED
     assert owner.config_entry_id == "entry_removed"
-    assert reasons == ["CONFIG_ENTRY_ABSENT_FROM_API"]
+    assert reasons == ["OWNER_CONFIG_ENTRY_ABSENT"]
+
+
+def test_missing_config_entry_contradicted_by_live_entity_stays_candidate():
+    entity = {"entity_id": "sensor.stale", "config_entry_id": "entry_removed"}
+    runtime = RuntimeEvidence(
+        states={"sensor.stale": {"state": "unavailable", "attributes": {}}},
+        defined_ids={},
+    )
+
+    finding, _owner, reasons = classify(entity, {}, runtime)
+
+    assert finding == REGISTRY_ORPHAN_CANDIDATE
+    assert reasons == ["RUNTIME_ENTITY_PRESENT"]
+
+
+def test_owner_without_loaded_runtime_is_evidenced():
+    entity = {"entity_id": "sensor.dormant", "config_entry_id": "entry_dormant"}
+
+    for state in ("not_loaded", "setup_error", "failed", "migration_error", "failed_unload"):
+        finding, _owner, reasons = classify(entity, {"entry_dormant": state})
+        assert finding == REGISTRY_ORPHAN_EVIDENCED
+        assert reasons == [f"OWNER_CONFIG_ENTRY_{state.upper()}"], state
 
 
 def test_loaded_owner_keeps_unreferenced_entity_as_candidate():
     entity = {"entity_id": "sensor.live", "config_entry_id": "entry_loaded"}
 
-    finding, _owner, reasons = classify_registry_entity(
-        "sensor.live", entity, {}, set(), [], COVERAGE, {"entry_loaded": "loaded"}
-    )
+    finding, _owner, reasons = classify(entity, {"entry_loaded": "loaded"})
 
     assert finding == REGISTRY_ORPHAN_CANDIDATE
-    assert reasons == ["CONFIG_ENTRY_STATE_LOADED"]
+    assert reasons == ["RUNTIME_STATE_UNAVAILABLE", "OWNER_CONFIG_ENTRY_LOADED"]
+
+
+def test_transitional_owner_states_remain_candidates():
+    entity = {"entity_id": "sensor.retrying", "config_entry_id": "entry_retry"}
+
+    for state in ("setup_retry", "setup_in_progress", "unload_in_progress"):
+        finding, _owner, reasons = classify(entity, {"entry_retry": state})
+        assert finding == REGISTRY_ORPHAN_CANDIDATE
+        assert reasons == ["RUNTIME_STATE_UNAVAILABLE", f"OWNER_CONFIG_ENTRY_{state.upper()}"]
 
 
 def test_unavailable_owner_api_never_promotes_candidate():
     entity = {"entity_id": "sensor.unknown", "config_entry_id": "entry_unknown"}
 
-    finding, _owner, reasons = classify_registry_entity(
-        "sensor.unknown", entity, {}, set(), [], COVERAGE, None
-    )
+    finding, _owner, reasons = classify(entity, None, NO_ENTITIES_IN_RUNTIME)
 
     assert finding == REGISTRY_ORPHAN_CANDIDATE
     assert reasons == ["CONFIG_ENTRY_API_UNAVAILABLE"]
+
+
+def test_entity_the_runtime_marks_restored_is_evidenced_with_a_loaded_owner():
+    entity = {"entity_id": "sensor.zombie", "config_entry_id": "entry_loaded"}
+    runtime = RuntimeEvidence(
+        states={
+            "sensor.zombie": {"state": "unavailable", "attributes": {"restored": True}},
+            "sensor.healthy": {"state": "on", "attributes": {"restored": False}},
+        },
+        defined_ids={},
+    )
+
+    finding, _owner, reasons = classify(entity, {"entry_loaded": "loaded"}, runtime)
+
+    assert finding == REGISTRY_ORPHAN_EVIDENCED
+    assert reasons == ["ENTITY_RESTORED_BY_RUNTIME"]
+
+    healthy = {"entity_id": "sensor.healthy", "config_entry_id": "entry_loaded"}
+    finding, _owner, reasons = classify(healthy, {"entry_loaded": "loaded"}, runtime)
+    assert finding == REGISTRY_ORPHAN_CANDIDATE
+    assert reasons == ["RUNTIME_ENTITY_PRESENT", "OWNER_CONFIG_ENTRY_LOADED"]
+
+
+def test_defined_automation_is_not_a_registry_orphan():
+    entity = {"entity_id": "automation.evening", "platform": "automation", "unique_id": "auto1"}
+    runtime = RuntimeEvidence(states={}, defined_ids={"automation": frozenset({"auto1"})})
+
+    finding, _owner, reasons = classify(entity, None, runtime)
+
+    assert finding == REGISTRY_ORPHAN_CANDIDATE
+    assert reasons == ["SOURCE_DEFINITION_PRESENT"]
+
+
+def test_automation_without_definition_or_runtime_is_evidenced():
+    entity = {"entity_id": "automation.ghost", "platform": "automation", "unique_id": "ghost"}
+    runtime = RuntimeEvidence(states={}, defined_ids={"automation": frozenset({"auto1"})})
+
+    finding, _owner, reasons = classify(entity, None, runtime)
+
+    assert finding == REGISTRY_ORPHAN_EVIDENCED
+    assert reasons == ["AUTOMATION_SOURCE_DEFINITION_ABSENT"]
+
+
+def test_automation_created_in_the_ui_is_backed_by_runtime_not_by_yaml():
+    entity = {"entity_id": "automation.ui_made", "platform": "automation", "unique_id": "ui_made"}
+    runtime = RuntimeEvidence(
+        states={"automation.ui_made": {"state": "on", "attributes": {}}},
+        defined_ids={"automation": frozenset({"auto1"})},
+    )
+
+    finding, _owner, reasons = classify(entity, None, runtime)
+
+    assert finding == REGISTRY_ORPHAN_CANDIDATE
+    assert reasons == ["RUNTIME_ENTITY_PRESENT"]
+
+
+def test_missing_definition_needs_runtime_confirmation():
+    entity = {"entity_id": "automation.ghost", "platform": "automation", "unique_id": "ghost"}
+    runtime = RuntimeEvidence(states=None, defined_ids={"automation": frozenset()})
+
+    finding, _owner, reasons = classify(entity, None, runtime)
+
+    assert finding == REGISTRY_ORPHAN_CANDIDATE
+    assert reasons == ["RUNTIME_STATE_UNAVAILABLE"]
+
+
+def test_entity_without_owner_identity_is_a_candidate():
+    entity = {"entity_id": "sensor.legacy"}
+
+    finding, _owner, reasons = classify(entity, None, NO_ENTITIES_IN_RUNTIME)
+
+    assert finding == REGISTRY_ORPHAN_CANDIDATE
+    assert reasons == ["OWNER_IDENTITY_UNATTRIBUTED"]
+
+
+def test_incomplete_source_coverage_blocks_every_stronger_class():
+    entity = {"entity_id": "sensor.stale", "config_entry_id": "entry_removed"}
+    partial = {**COVERAGE, "packages": "PARTIAL"}
+
+    finding, _owner, reasons = classify_registry_entity(
+        "sensor.stale", entity, {}, set(), [], partial, {}, NO_ENTITIES_IN_RUNTIME
+    )
+
+    assert finding == REGISTRY_ORPHAN_CANDIDATE
+    assert reasons == ["INCOMPLETE_SOURCE_COVERAGE"]
 
 
 def test_dynamic_reference_blocks_complete_coverage():
