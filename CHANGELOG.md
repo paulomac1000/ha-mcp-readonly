@@ -18,8 +18,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 - Orphan-audit results include a deterministic source generation and an explicit `deletion_authorization: DENIED` receipt; neither candidate nor evidenced findings grant cleanup authority.
+- Orphan-audit findings name the runtime sources their owner evidence relied on, and the report carries `runtime_evidence` freshness for the states and config-entry reads.
 
 ### Fixed
+- `audit_config_orphans` no longer promotes missing information into `REGISTRY_ORPHAN_EVIDENCED`. A config entry absent from the Home Assistant API counts as owner evidence only when the runtime does not have the entity either; an unavailable states read, a live entity, a transitional owner state, or an unattributed owner keeps the entity a candidate and names the gap. Automation and script registry entries are backed by the definitions found in `automations.yaml`, `scripts.yaml`, packages, and `configuration.yaml`, and `configuration.yaml` automations are scanned for references.
+- The orphan audit reads every dashboard that Home Assistant stores: named storage dashboards in `.storage/lovelace.<id>`, the file a dashboard declares with `filename`, and `ui-lovelace.yaml` for a default YAML dashboard. A dashboard that is declared but cannot be read, or that is a symlink, downgrades UI coverage to partial instead of a completed scan. Blueprint input defaults are substituted for inputs an instance does not set, and every dynamic reference is classified; only the returned list is bounded.
 - Template coverage resolves bounded nested `!include` and directory include forms, including `!include_dir_merge_list`, and reports inaccessible or unsupported required sources as insufficient coverage instead of a completed scan.
 - Source generation hashing, include resolution, and every static reference walk handle cyclic and shared YAML aliases by visiting each node once rather than expanding alias trees. Include resolution is additionally bounded by a per-source container budget and reports incomplete coverage when the budget runs out. The source generation digest tags each node with its kind, so an empty mapping, an empty sequence, and an equal-looking scalar never share a digest.
 
