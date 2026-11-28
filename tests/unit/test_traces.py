@@ -179,7 +179,7 @@ async def _call(tool, **kwargs):
 
 def _ok_session(trace_get=lambda payload: _detail(str(payload["run_id"])), **overrides):
     outcomes: dict[str, Any] = {
-        "config/get": {"version": HA_VERSION},
+        "get_config": {"version": HA_VERSION},
         "trace/list": _list_payload(),
         "trace/get": trace_get,
     }
@@ -251,7 +251,7 @@ class TestSessionLifecycle:
 
         assert data["success"] is True
         assert [command for command, _payload in session.calls] == [
-            "config/get",
+            "get_config",
             "trace/list",
             "trace/get",
             "trace/get",
@@ -286,7 +286,7 @@ class TestSessionLifecycle:
         assert session.closed is True
 
     def test_fake_session_refuses_requests_after_close_like_the_real_transport(self):
-        session = FakeSession({"config/get": {}})
+        session = FakeSession({"get_config": {}})
         session.close()
         with pytest.raises(WebSocketProtocolError, match="closed"):
             session.request("trace/get")
@@ -319,7 +319,7 @@ class TestSessionLifecycle:
         assert data["selected_run_ids"] == ["run1"]
         assert connection.closed is True
         assert [frame["type"] for frame in connection.sent[1:]] == [
-            "config/get",
+            "get_config",
             "trace/list",
             "trace/get",
         ]
@@ -607,7 +607,7 @@ class TestErrorClassification:
         data = await self._call_with_session(
             mock_mcp,
             {
-                "config/get": {"version": HA_VERSION},
+                "get_config": {"version": HA_VERSION},
                 "trace/list": WebSocketAuthError("rejected"),
             },
         )
@@ -619,7 +619,7 @@ class TestErrorClassification:
         data = await self._call_with_session(
             mock_mcp,
             {
-                "config/get": {"version": HA_VERSION},
+                "get_config": {"version": HA_VERSION},
                 "trace/list": WebSocketRemoteError("unauthorized", "user not admin"),
             },
         )
@@ -631,7 +631,7 @@ class TestErrorClassification:
         data = await self._call_with_session(
             mock_mcp,
             {
-                "config/get": {"version": HA_VERSION},
+                "get_config": {"version": HA_VERSION},
                 "trace/list": WebSocketDeadlineError("slow"),
             },
         )
@@ -643,7 +643,7 @@ class TestErrorClassification:
         data = await self._call_with_session(
             mock_mcp,
             {
-                "config/get": {"version": HA_VERSION},
+                "get_config": {"version": HA_VERSION},
                 "trace/list": WebSocketOversizedError("huge"),
             },
         )
@@ -655,7 +655,7 @@ class TestErrorClassification:
         data = await self._call_with_session(
             mock_mcp,
             {
-                "config/get": {"version": HA_VERSION},
+                "get_config": {"version": HA_VERSION},
                 "trace/list": {"unexpected": "shape"},
             },
         )
@@ -667,7 +667,7 @@ class TestErrorClassification:
         data = await self._call_with_session(
             mock_mcp,
             {
-                "config/get": {"version": HA_VERSION},
+                "get_config": {"version": HA_VERSION},
                 "trace/list": [{"run_id": 7, "item_id": None}],
             },
         )
@@ -679,7 +679,7 @@ class TestErrorClassification:
         data = await self._call_with_session(
             mock_mcp,
             {
-                "config/get": {"unexpected": True},
+                "get_config": {"unexpected": True},
                 "trace/list": _list_payload(),
             },
         )
@@ -691,7 +691,7 @@ class TestErrorClassification:
         data = await self._call_with_session(
             mock_mcp,
             {
-                "config/get": {"version": HA_VERSION},
+                "get_config": {"version": HA_VERSION},
                 "trace/list": _list_payload(),
                 "trace/get": WebSocketDeadlineError("slow"),
             },
@@ -705,7 +705,7 @@ class TestErrorClassification:
         data = await self._call_with_session(
             mock_mcp,
             {
-                "config/get": {"version": HA_VERSION},
+                "get_config": {"version": HA_VERSION},
                 "trace/list": _list_payload(),
                 "trace/get": ["not", "a", "dict"],
             },
@@ -717,7 +717,7 @@ class TestErrorClassification:
     @pytest.mark.asyncio
     async def test_all_multi_run_get_failures_are_unavailable(self, mock_mcp):
         outcomes: dict[str, Any] = {
-            "config/get": {"version": HA_VERSION},
+            "get_config": {"version": HA_VERSION},
             "trace/list": _list_payload(),
             "trace/get": WebSocketDeadlineError("slow"),
         }
@@ -894,7 +894,7 @@ class TestIndependentLimits:
 class TestEvidenceDigest:
     async def _digest(self, mock_mcp, detail_state=None, now=NOW, detail_getter=None):
         outcomes: dict[str, Any] = {
-            "config/get": {"version": HA_VERSION},
+            "get_config": {"version": HA_VERSION},
             "trace/list": _list_payload(),
             "trace/get": lambda payload: _detail(str(payload["run_id"])),
         }
@@ -1011,7 +1011,7 @@ class TestToolExecution:
         set_active_tools(set(get_all_manifests(active_only=True)) | {name})
         session = SlowFakeSession(
             {
-                "config/get": {"version": HA_VERSION},
+                "get_config": {"version": HA_VERSION},
                 "trace/list": [_summary("run3", _ts(hour=11))],
                 "trace/get": _detail("run3"),
             }

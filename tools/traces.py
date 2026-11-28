@@ -2,7 +2,7 @@
 
 Exposes ``get_automation_execution_evidence``, a read-only capability that
 talks exclusively to the official authenticated Home Assistant WebSocket
-trace API (``trace/list`` and ``trace/get``) plus ``config/get`` for
+trace API (``trace/list`` and ``trace/get``) plus ``get_config`` for
 instance identity. An administrator long-lived access token is required;
 non-administrative authority fails closed with ``TRACE_UNAUTHORIZED``.
 
@@ -547,7 +547,7 @@ def _build_response(
     response: dict[str, Any] = {
         "source": {
             "kind": "HA_WEBSOCKET_TRACE_API",
-            "endpoints": ["config/get", "trace/list", "trace/get"],
+            "endpoints": ["get_config", "trace/list", "trace/get"],
         },
         "authority": {
             "required_scope": "administrator",
@@ -644,13 +644,13 @@ def _do_get_automation_execution_evidence(
     session: HaWebSocketSession | None = None
     try:
         session = _open_session(ha_url, ha_token)
-        config_result = session.request("config/get")
+        config_result = session.request("get_config")
         if (
             not isinstance(config_result, dict)
             or not isinstance(config_result.get("version"), str)
             or not config_result["version"]
         ):
-            raise _TraceFailure("TRACE_MALFORMED", "config/get returned an unexpected shape")
+            raise _TraceFailure("TRACE_MALFORMED", "get_config returned an unexpected shape")
         # Home Assistant scopes trace/list to one item; a domain-wide list would let
         # unrelated automations push the response past the entry bound.
         trace_list = session.request("trace/list", {"domain": domain, "item_id": item_id})
