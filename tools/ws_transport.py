@@ -12,7 +12,9 @@ connection is then pinned to a validated address while the configured
 hostname keeps driving the ``Host`` header and TLS identity. The transport
 never uses a configured proxy and never follows redirects, because Home
 Assistant receives the token in an ``auth`` frame after the handshake rather
-than in a header a redirect could strip.
+than in a header a redirect could strip. Name resolution and the TCP connect
+are each bounded by the connect budget, so a stalled resolver never holds the
+worker thread running the session.
 """
 
 from __future__ import annotations
@@ -25,7 +27,11 @@ from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlparse
 
-from tools.utils import _validated_cleartext_target
+from tools.utils import (
+    HostnameResolutionTimeout,
+    _private_target,
+    resolve_addresses,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -38,6 +44,10 @@ CLOSE_TIMEOUT_S = 3.0
 _MAX_UNMATCHED_FRAMES = 32
 # RFC 6455 close code the client uses when a frame exceeds ``max_size``.
 _MESSAGE_TOO_BIG_CLOSE_CODE = 1009
+_REFUSED_MESSAGE = (
+    "refusing to send the access token over a cleartext WebSocket to a "
+    "non-local destination; use HTTPS or a local address"
+)
 
 
 class WebSocketTransportError(Exception):
@@ -113,12 +123,47 @@ def _assert_http_https(ha_url: str) -> None:
         raise ValueError("HA_URL must use http or https")
 
 
+def _connect_tcp(info: tuple[Any, ...], timeout: float) -> socket.socket:
+    """Connect one already-resolved stream address within the timeout.
+
+    The connect timeout is cleared before the socket is returned. websockets
+    only clears it for sockets it creates itself, and a leftover timeout on a
+    caller-provided cleartext socket would turn a quiet period into a lost
+    session.
+
+    Args:
+        info: One ``getaddrinfo`` entry.
+        timeout: TCP connect budget in seconds.
+
+    Returns:
+        The connected socket with no timeout set.
+
+    Raises:
+        TimeoutError: The TCP connect exceeded its budget.
+        OSError: The TCP connect failed.
+    """
+    family, socktype, proto, _canonical, address = info
+    sock = socket.socket(family, socktype, proto)
+    try:
+        sock.settimeout(timeout)
+        sock.connect(address)
+    except BaseException:
+        _close_quietly(sock)
+        raise
+    sock.settimeout(None)
+    return sock
+
+
 def _open_transport_socket(ha_url: str, timeout: float) -> socket.socket:
     """Open the TCP socket the WebSocket handshake will run on.
 
+    Name resolution and the TCP connect each finish, or are abandoned, within
+    ``timeout``. A stalled resolver is left on its own daemon thread and never
+    holds the calling worker.
+
     Args:
         ha_url: Configured Home Assistant base URL.
-        timeout: TCP connect budget in seconds.
+        timeout: Budget in seconds for name resolution and for the TCP connect.
 
     Returns:
         A connected socket. For ``http`` it is pinned to a validated private
@@ -127,30 +172,44 @@ def _open_transport_socket(ha_url: str, timeout: float) -> socket.socket:
 
     Raises:
         WebSocketInsecureTransportError: A cleartext destination did not
-            resolve exclusively to private addresses.
-        WebSocketDeadlineError: The TCP connect exceeded its budget.
-        WebSocketTransportError: The TCP connect failed.
+            resolve, or did not resolve exclusively to private addresses.
+        WebSocketDeadlineError: Name resolution or the TCP connect exceeded the
+            budget.
+        WebSocketTransportError: The name could not be resolved, or the TCP
+            connect failed.
     """
     parsed = urlparse(ha_url)
-    if parsed.scheme == "http":
-        validated = _validated_cleartext_target(ha_url)
-        if validated is None:
-            raise WebSocketInsecureTransportError(
-                "refusing to send the access token over a cleartext WebSocket to a "
-                "non-local destination; use HTTPS or a local address"
-            )
-        target = urlparse(validated[0])
-        host, port = target.hostname or "", target.port or 80
-    else:
-        host, port = parsed.hostname or "", parsed.port or 443
+    secure = parsed.scheme == "https"
+    host, port = parsed.hostname or "", parsed.port or (443 if secure else 80)
     try:
         # socket.getaddrinfo does not apply IDNA itself; keep non-ASCII hosts resolvable.
         ascii_host = host.encode("idna").decode("ascii") if not host.isascii() else host
-        return socket.create_connection((ascii_host, port), timeout)
-    except TimeoutError as exc:
-        raise WebSocketDeadlineError(f"connect exceeded its budget: {exc}") from exc
+        infos = resolve_addresses(ascii_host, port, timeout)
+    except HostnameResolutionTimeout as exc:
+        raise WebSocketDeadlineError(f"hostname resolution exceeded its budget: {exc}") from exc
     except (OSError, UnicodeError) as exc:
+        if not secure:
+            raise WebSocketInsecureTransportError(_REFUSED_MESSAGE) from exc
         raise WebSocketTransportError(f"connect failed: {type(exc).__name__}") from exc
+
+    if secure:
+        candidates = infos
+    else:
+        target = _private_target(infos)
+        if target is None:
+            raise WebSocketInsecureTransportError(_REFUSED_MESSAGE)
+        candidates = [target]
+
+    failure: Exception | None = None
+    for info in candidates:
+        try:
+            return _connect_tcp(info, timeout)
+        except TimeoutError as exc:
+            raise WebSocketDeadlineError(f"connect exceeded its budget: {exc}") from exc
+        except (OSError, UnicodeError) as exc:
+            failure = exc
+    kind = type(failure).__name__ if failure is not None else "no address"
+    raise WebSocketTransportError(f"connect failed: {kind}") from failure
 
 
 def _close_quietly(closable: Any) -> None:
@@ -162,17 +221,23 @@ def _close_quietly(closable: Any) -> None:
 
 
 def _closed_because_frame_too_large(exc: Exception) -> bool:
-    """Report whether the real client closed the connection over an oversized frame.
+    """Report whether the connection was closed over a frame above ``max_size``.
+
+    The close frame can sit on either side: the peer rejects a frame it
+    received, or the client itself fails the connection and discards incoming
+    frames.
 
     Args:
         exc: The exception raised by the underlying ``recv``.
 
     Returns:
-        True when the received close frame carries the ``message too big`` code.
+        True when either close frame carries the ``message too big`` code.
     """
-    received = getattr(exc, "rcvd", None)
-    code = getattr(received, "code", None)
-    return isinstance(code, int) and code == _MESSAGE_TOO_BIG_CLOSE_CODE
+    for side in ("rcvd", "sent"):
+        code = getattr(getattr(exc, side, None), "code", None)
+        if isinstance(code, int) and code == _MESSAGE_TOO_BIG_CLOSE_CODE:
+            return True
+    return False
 
 
 @dataclass(frozen=True)

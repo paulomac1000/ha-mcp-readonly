@@ -2,8 +2,11 @@
 
 import json
 import socket
+import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Any
-from unittest.mock import ANY, MagicMock, patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 from websockets.exceptions import ConnectionClosedError
@@ -273,9 +276,16 @@ class TestLifecycle:
             session.request("trace/list")
 
 
-def _addrinfo(*addresses: str) -> list[tuple[int, int, int, str, tuple[str, int]]]:
+def _addrinfo(*addresses: str, port: int = 0) -> list[tuple[int, int, int, str, tuple]]:
     """Build a ``getaddrinfo``-shaped answer for the given literal addresses."""
-    return [(10 if ":" in address else 2, 1, 6, "", (address, 0)) for address in addresses]
+    return [(10 if ":" in address else 2, 1, 6, "", (address, port)) for address in addresses]
+
+
+def _fake_socket() -> MagicMock:
+    """A TCP socket double that records how the transport configures it."""
+    sock = MagicMock()
+    sock.family = socket.AF_INET
+    return sock
 
 
 def _refused(ha_url: str) -> None:
@@ -297,9 +307,11 @@ class TestConnectDestination:
         ws_connect = MagicMock()
         with (
             patch("tools.utils.socket.getaddrinfo", return_value=_addrinfo("93.184.216.34")),
+            patch("tools.ws_transport.socket.socket") as socket_factory,
             patch("websockets.sync.client.connect", ws_connect),
         ):
             _refused(ha_url)
+        socket_factory.assert_not_called()
         ws_connect.assert_not_called()
 
     def test_mixed_public_and_private_answers_are_refused(self) -> None:
@@ -307,23 +319,27 @@ class TestConnectDestination:
         with (
             patch(
                 "tools.utils.socket.getaddrinfo",
-                return_value=_addrinfo("10.0.0.5", "93.184.216.34"),
+                return_value=_addrinfo("10.0.0.5", "93.184.216.34", port=8123),
             ),
+            patch("tools.ws_transport.socket.socket") as socket_factory,
             patch("websockets.sync.client.connect", ws_connect),
         ):
             _refused("http://ha.local:8123")
+        socket_factory.assert_not_called()
         ws_connect.assert_not_called()
 
     def test_unresolvable_cleartext_host_is_refused(self) -> None:
         with (
             patch("tools.utils.socket.getaddrinfo", side_effect=socket.gaierror("not resolvable")),
+            patch("tools.ws_transport.socket.socket") as socket_factory,
             patch("websockets.sync.client.connect") as ws_connect,
         ):
             _refused("http://ha.local:8123")
+        socket_factory.assert_not_called()
         ws_connect.assert_not_called()
 
     @pytest.mark.parametrize(
-        ("ha_url", "pinned"),
+        ("ha_url", "address"),
         [
             ("http://10.0.0.9", ("10.0.0.9", 80)),
             ("http://127.0.0.1:8123", ("127.0.0.1", 8123)),
@@ -331,31 +347,39 @@ class TestConnectDestination:
         ],
     )
     def test_literal_private_cleartext_hosts_are_pinned(
-        self, ha_url: str, pinned: tuple[str, int]
+        self, ha_url: str, address: tuple[str, int]
     ) -> None:
         connection = FakeConnection(list(AUTH_OK_SESSION))
-        sock = MagicMock()
+        sock = _fake_socket()
         with (
-            patch("tools.ws_transport.socket.create_connection", return_value=sock) as create,
+            patch("tools.ws_transport.socket.socket", return_value=sock),
             patch("websockets.sync.client.connect", return_value=connection) as ws_connect,
         ):
-            session = HaWebSocketSession.connect(ha_url, "synthetic-admin-token")
-        create.assert_called_once_with(pinned, ANY)
+            HaWebSocketSession.connect(ha_url, "synthetic-admin-token").close()
+        # Literal addresses resolve locally, so the real resolver is used here; only the
+        # socket is a double, and nothing is dialled.
+        assert tuple(sock.connect.call_args.args[0])[:2] == address
         assert ws_connect.call_args.kwargs["sock"] is sock
         assert ws_connect.call_args.kwargs["proxy"] is None
-        session.close()
 
     def test_private_cleartext_host_keeps_original_authority_on_a_pinned_socket(self) -> None:
         connection = FakeConnection(list(AUTH_OK_SESSION))
-        sock = MagicMock()
+        sock = _fake_socket()
         with (
-            patch("tools.utils.socket.getaddrinfo", return_value=_addrinfo("10.0.0.5", "10.0.0.6")),
-            patch("tools.ws_transport.socket.create_connection", return_value=sock) as create,
+            patch(
+                "tools.utils.socket.getaddrinfo",
+                return_value=_addrinfo("10.0.0.5", "10.0.0.6", port=8123),
+            ),
+            patch("tools.ws_transport.socket.socket", return_value=sock) as socket_factory,
             patch("websockets.sync.client.connect", return_value=connection) as ws_connect,
         ):
-            session = HaWebSocketSession.connect("http://ha.local:8123", "synthetic-admin-token")
-            session.close()
-        create.assert_called_once_with(("10.0.0.5", 8123), ANY)
+            HaWebSocketSession.connect("http://ha.local:8123", "synthetic-admin-token").close()
+        # Only the first validated address is dialled.
+        assert sock.connect.call_args.args[0] == ("10.0.0.5", 8123)
+        assert socket_factory.call_args.args[:3] == (socket.AF_INET, socket.SOCK_STREAM, 6)
+        # websockets leaves the timeout of a caller-provided cleartext socket in place, so
+        # its receive thread would otherwise turn a quiet period into a lost session.
+        assert sock.settimeout.call_args.args[0] is None
         # The URI keeps the configured hostname, so Host and TLS identity are never rewritten.
         assert ws_connect.call_args.args[0] == "ws://ha.local:8123/api/websocket"
         assert ws_connect.call_args.kwargs["sock"] is sock
@@ -363,37 +387,32 @@ class TestConnectDestination:
 
     def test_cleartext_port_defaults_to_80(self) -> None:
         connection = FakeConnection(list(AUTH_OK_SESSION))
+        sock = _fake_socket()
         with (
-            patch("tools.utils.socket.getaddrinfo", return_value=_addrinfo("10.0.0.5")),
-            patch(
-                "tools.ws_transport.socket.create_connection", return_value=MagicMock()
-            ) as create,
+            patch("tools.utils.socket.getaddrinfo", return_value=_addrinfo("10.0.0.5", port=80)),
+            patch("tools.ws_transport.socket.socket", return_value=sock),
             patch("websockets.sync.client.connect", return_value=connection),
         ):
             HaWebSocketSession.connect("http://ha.local", "synthetic-admin-token").close()
-        create.assert_called_once_with(("10.0.0.5", 80), ANY)
+        assert sock.connect.call_args.args[0] == ("10.0.0.5", 80)
 
-    @pytest.mark.parametrize(
-        ("ha_url", "target"),
-        [
-            ("https://ha.example.com", ("ha.example.com", 443)),
-            ("https://10.0.0.5:8123", ("10.0.0.5", 8123)),
-        ],
-    )
-    def test_https_socket_uses_normal_resolution_and_proxy_is_disabled(
-        self, ha_url: str, target: tuple[str, int]
-    ) -> None:
+    @pytest.mark.parametrize("ha_url", ["https://ha.example.com", "https://10.0.0.5:8123"])
+    def test_https_socket_uses_normal_resolution_and_proxy_is_disabled(self, ha_url: str) -> None:
         connection = FakeConnection(list(AUTH_OK_SESSION))
-        sock = MagicMock()
+        sock = _fake_socket()
         with (
-            patch("tools.utils.socket.getaddrinfo") as getaddrinfo,
-            patch("tools.ws_transport.socket.create_connection", return_value=sock) as create,
+            patch(
+                "tools.utils.socket.getaddrinfo",
+                return_value=_addrinfo("93.184.216.34", port=443),
+            ) as getaddrinfo,
+            patch("tools.ws_transport.socket.socket", return_value=sock),
             patch("websockets.sync.client.connect", return_value=connection) as ws_connect,
         ):
             HaWebSocketSession.connect(ha_url, "synthetic-admin-token").close()
         # HTTPS is never subject to the private-address rule: TLS authenticates the hostname.
-        getaddrinfo.assert_not_called()
-        create.assert_called_once_with(target, ANY)
+        assert getaddrinfo.call_args.args[0] == ha_url[len("https://") :].split(":")[0]
+        assert sock.connect.call_args.args[0] == ("93.184.216.34", 443)
+        assert sock.settimeout.call_args.args[0] is None
         assert ws_connect.call_args.args[0] == f"wss://{ha_url[len('https://') :]}/api/websocket"
         # A caller-provided socket keeps Host/TLS identity on the configured hostname and
         # makes the client refuse every redirect instead of carrying the auth frame elsewhere.
@@ -401,21 +420,54 @@ class TestConnectDestination:
         assert ws_connect.call_args.kwargs["proxy"] is None
 
     def test_pinned_socket_is_closed_when_the_handshake_fails(self) -> None:
-        sock = MagicMock()
+        sock = _fake_socket()
         with (
-            patch("tools.utils.socket.getaddrinfo", return_value=_addrinfo("10.0.0.5")),
-            patch("tools.ws_transport.socket.create_connection", return_value=sock),
+            patch("tools.utils.socket.getaddrinfo", return_value=_addrinfo("10.0.0.5", port=8123)),
+            patch("tools.ws_transport.socket.socket", return_value=sock),
             patch("websockets.sync.client.connect", side_effect=OSError("refused")),
             pytest.raises(WebSocketTransportError),
         ):
             HaWebSocketSession.connect("http://ha.local:8123", "synthetic-admin-token")
         sock.close.assert_called_once_with()
 
+    def test_failed_tcp_connect_is_a_transport_error_and_closes_the_socket(self) -> None:
+        sock = _fake_socket()
+        sock.connect.side_effect = OSError("connection refused")
+        with (
+            patch("tools.utils.socket.getaddrinfo", return_value=_addrinfo("10.0.0.5", port=8123)),
+            patch("tools.ws_transport.socket.socket", return_value=sock),
+            pytest.raises(WebSocketTransportError),
+        ):
+            HaWebSocketSession.connect("http://ha.local:8123", "synthetic-admin-token")
+        sock.close.assert_called_once_with()
+
+    @pytest.mark.parametrize("ha_url", ["http://ha.local:8123", "https://ha.local:8123"])
+    def test_stalled_resolver_releases_the_caller_within_the_connect_budget(
+        self, ha_url: str
+    ) -> None:
+        def stalled(*_args: Any, **_kwargs: Any) -> list[Any]:
+            time.sleep(1.0)
+            return _addrinfo("10.0.0.5", port=8123)
+
+        with (
+            patch("tools.utils.socket.getaddrinfo", stalled),
+            patch("tools.ws_transport.socket.socket") as socket_factory,
+            pytest.raises(WebSocketDeadlineError),
+        ):
+            HaWebSocketSession.connect(
+                ha_url,
+                "synthetic-admin-token",
+                limits=TransportLimits(connect_timeout_s=0.15),
+            )
+        # The caller got its deadline back; nothing was dialled with a late answer.
+        socket_factory.assert_not_called()
+
 
 class TestConnectFailureCleanup:
     def _connect_expecting(self, connection: FakeConnection, error: type[Exception]) -> None:
         with (
-            patch("tools.ws_transport.socket.create_connection", return_value=MagicMock()),
+            patch("tools.utils.socket.getaddrinfo", return_value=_addrinfo("10.0.0.5", port=8123)),
+            patch("tools.ws_transport.socket.socket", return_value=_fake_socket()),
             patch("websockets.sync.client.connect", return_value=connection),
             pytest.raises(error),
         ):
@@ -450,8 +502,8 @@ class FakeClock:
 class ClockedConnection(FakeConnection):
     """``recv()`` advances the fake clock by its whole wait, like a blocking socket.
 
-    ``lag`` adds time between the wait elapsing and the frame being handed
-    over, which models a frame that lands after the deadline.
+    ``lag`` adds time between the wait elapsing and the frame being handed over,
+    which models a frame that lands after the deadline.
     """
 
     def __init__(
@@ -480,28 +532,26 @@ class ClockedConnection(FakeConnection):
         return super().recv(timeout)
 
 
+@contextmanager
 def _clocked_session(
     connection: ClockedConnection, limits: TransportLimits
-) -> tuple[HaWebSocketSession, patch]:
-    running = patch("tools.ws_transport.time.monotonic", connection.clock.monotonic)
-    running.start()
-    session = HaWebSocketSession(connection, access_token="token-value", limits=limits)
-    connection.advance = True
-    return session, running
+) -> Iterator[HaWebSocketSession]:
+    """Run a session on the fake clock and always restore ``time.monotonic`` afterwards."""
+    with patch("tools.ws_transport.time.monotonic", connection.clock.monotonic):
+        session = HaWebSocketSession(connection, access_token="token-value", limits=limits)
+        connection.advance = True
+        yield session
 
 
 class TestCommandDeadlines:
     def test_expired_session_deadline_raises_before_the_request_is_sent(self) -> None:
         connection = ClockedConnection(FakeClock(), list(AUTH_OK_SESSION))
-        session, running = _clocked_session(
+        with _clocked_session(
             connection, TransportLimits(command_timeout_s=5.0, session_deadline_s=0.05)
-        )
-        try:
+        ) as session:
             connection.clock.now += 0.1
             with pytest.raises(WebSocketDeadlineError, match="before the next frame"):
                 session.request("trace/list")
-        finally:
-            running.stop()
         # Only the auth frame was sent; the request never left after the deadline.
         assert connection.sent == [{"type": "auth", "access_token": "token-value"}]
 
@@ -509,15 +559,12 @@ class TestCommandDeadlines:
         stray = json.dumps({"type": "event", "event": "noise"})
         late = json.dumps({"id": 1, "type": "result", "success": True, "result": "late"})
         connection = ClockedConnection(FakeClock(), [*AUTH_OK_SESSION, stray, stray, late])
-        session, running = _clocked_session(
+        with _clocked_session(
             connection, TransportLimits(command_timeout_s=0.12, session_deadline_s=5.0)
-        )
-        try:
+        ) as session:
             started = connection.clock.now
             with pytest.raises(WebSocketDeadlineError, match="before the next frame"):
                 session.request("trace/list")
-        finally:
-            running.stop()
         # The command stopped at its own 0.12 s budget, not at the 5 s session deadline.
         assert connection.clock.now - started == pytest.approx(0.12)
         assert connection.waits == pytest.approx([0.12])
@@ -525,57 +572,54 @@ class TestCommandDeadlines:
     def test_result_received_after_the_session_deadline_is_not_returned(self) -> None:
         late = json.dumps({"id": 1, "type": "result", "success": True, "result": "late"})
         connection = ClockedConnection(FakeClock(), [*AUTH_OK_SESSION, late], lag=0.001)
-        session, running = _clocked_session(
+        with _clocked_session(
             connection, TransportLimits(command_timeout_s=1.0, session_deadline_s=0.3)
-        )
-        try:
+        ) as session:
             with pytest.raises(WebSocketDeadlineError, match="after its wait budget"):
                 session.request("trace/list")
-        finally:
-            running.stop()
         assert connection.waits == pytest.approx([0.3])
 
     def test_result_received_after_the_command_deadline_is_not_returned(self) -> None:
         late = json.dumps({"id": 1, "type": "result", "success": True, "result": "late"})
         connection = ClockedConnection(FakeClock(), [*AUTH_OK_SESSION, late], lag=0.001)
-        session, running = _clocked_session(
+        with _clocked_session(
             connection, TransportLimits(command_timeout_s=1.0, session_deadline_s=5.0)
-        )
-        try:
+        ) as session:
             # The wait is capped at 1.0 s by the command budget; the frame lands just after it.
             with pytest.raises(WebSocketDeadlineError, match="after its wait budget"):
                 session.request("trace/list")
-        finally:
-            running.stop()
         assert connection.waits == pytest.approx([1.0])
 
     def test_result_received_inside_the_budget_is_returned(self) -> None:
         result = json.dumps({"id": 1, "type": "result", "success": True, "result": "on time"})
         connection = ClockedConnection(FakeClock(), [*AUTH_OK_SESSION, result])
-        session, running = _clocked_session(
+        with _clocked_session(
             connection, TransportLimits(command_timeout_s=1.0, session_deadline_s=5.0)
-        )
-        try:
+        ) as session:
             assert session.request("trace/list") == "on time"
-        finally:
-            running.stop()
 
     def test_each_wait_is_bounded_by_the_smallest_remaining_budget(self) -> None:
         stray = json.dumps({"type": "event", "event": "noise"})
         result = json.dumps({"id": 1, "type": "result", "success": True, "result": "ok"})
         connection = ClockedConnection(FakeClock(), [*AUTH_OK_SESSION, stray, result], step=0.1)
-        session, running = _clocked_session(
+        with _clocked_session(
             connection, TransportLimits(command_timeout_s=0.5, session_deadline_s=0.4)
-        )
-        try:
+        ) as session:
             assert session.request("trace/list") == "ok"
-        finally:
-            running.stop()
         assert connection.waits == pytest.approx([0.4, 0.3])
+
+    def test_a_failed_handshake_still_restores_the_real_clock(self) -> None:
+        connection = ClockedConnection(FakeClock(), [json.dumps({"type": "result"})])
+        with pytest.raises(WebSocketProtocolError), _clocked_session(connection, TransportLimits()):
+            pass  # pragma: no cover - construction itself raises
+        from tools.ws_transport import time as transport_time
+
+        assert transport_time.monotonic is time.monotonic
 
 
 class TestOversizedClassification:
-    def test_client_message_too_big_close_is_oversized_error(self) -> None:
+    def test_peer_message_too_big_close_is_oversized_error(self) -> None:
+        # The peer rejected a frame of ours and closed the connection with 1009.
         too_big = ConnectionClosedError(
             Close(CloseCode.MESSAGE_TOO_BIG, "message too big"), None, None
         )
@@ -583,9 +627,26 @@ class TestOversizedClassification:
         with pytest.raises(WebSocketOversizedError):
             session.request("trace/list")
 
-    def test_other_close_codes_stay_transport_errors(self) -> None:
+    def test_local_size_limit_failure_is_oversized_error(self) -> None:
+        # When the client itself rejects an oversized frame it fails the connection with
+        # 1009 and discards incoming frames: the close frame is sent, not received.
+        too_big = ConnectionClosedError(
+            None, Close(CloseCode.MESSAGE_TOO_BIG, "message too big"), None
+        )
+        session = _session(FakeConnection(list(AUTH_OK_SESSION), recv_error=too_big))
+        with pytest.raises(WebSocketOversizedError):
+            session.request("trace/list")
+
+    def test_peer_close_with_another_code_stays_a_transport_error(self) -> None:
         abnormal = ConnectionClosedError(Close(1006, "abnormal closure"), None, None)
         session = _session(FakeConnection(list(AUTH_OK_SESSION), recv_error=abnormal))
+        with pytest.raises(WebSocketTransportError) as caught:
+            session.request("trace/list")
+        assert not isinstance(caught.value, WebSocketOversizedError)
+
+    def test_local_close_with_another_code_stays_a_transport_error(self) -> None:
+        protocol_error = ConnectionClosedError(None, Close(1002, "protocol error"), None)
+        session = _session(FakeConnection(list(AUTH_OK_SESSION), recv_error=protocol_error))
         with pytest.raises(WebSocketTransportError) as caught:
             session.request("trace/list")
         assert not isinstance(caught.value, WebSocketOversizedError)
