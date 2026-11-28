@@ -2779,6 +2779,84 @@ class TestAuditCoverageHelpers:
         assert "light.living_room" in found
         assert CountingDict.visits == 1
 
+    def test_include_resolution_keeps_shared_nodes_shared(self):
+        from tools.composite import _resolve_package_data
+
+        resolved, complete = _resolve_package_data(
+            self._shared_alias_bomb({"entity_id": "light.living_room"}),
+            Path("."),
+            Path("."),
+            set(),
+            0,
+        )
+
+        assert complete is True
+        # Every alias reference would otherwise be rebuilt as its own container.
+        node: object = resolved["root"]
+        for _ in range(14):
+            assert isinstance(node, dict)
+            assert node["left"] is node["right"]
+            node = node["left"]
+        assert node == {"entity_id": "light.living_room"}
+
+    def test_template_include_does_not_expand_shared_aliases(self, tmp_path):
+        from tools.composite import _collect_template_records
+
+        lines = ["- &level0", "  entity_id: light.living_room"]
+        for level in range(1, 15):
+            lines += [
+                f"- &level{level}",
+                f"  left: *level{level - 1}",
+                f"  right: *level{level - 1}",
+            ]
+        (tmp_path / "templates.yaml").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+        records, coverage = _collect_template_records(
+            str(tmp_path), {"template": HomeAssistantTag("include", "templates.yaml")}
+        )
+
+        assert coverage == "SCANNED"
+        assert len(records) == 15
+        node: object = records[-1]
+        for _ in range(14):
+            assert isinstance(node, dict)
+            assert node["left"] is node["right"]
+            node = node["left"]
+        assert node == {"entity_id": "light.living_room"}
+
+    def test_include_resolution_reports_incomplete_coverage_when_the_budget_runs_out(
+        self, monkeypatch
+    ):
+        from tools import composite
+
+        monkeypatch.setattr(composite, "_RESOLVE_CONTAINER_BUDGET", 20)
+        wide = [{"entity_id": f"light.area_{index}"} for index in range(100)]
+
+        resolved, complete = composite._resolve_package_data(
+            {"items": wide}, Path("."), Path("."), set(), 0
+        )
+
+        assert complete is False
+
+    def test_cycle_marker_stays_path_dependent_with_memoization(self):
+        from tools.composite import _resolve_package_data
+
+        # "shared" refers back to "outer"; it is reached once inside "outer" (a
+        # cycle) and once from the top level (no cycle on that path).
+        outer: dict[str, object] = {}
+        shared: dict[str, object] = {"back": outer, "entity_id": "light.living_room"}
+        outer["shared"] = shared
+        top = {"outer": outer, "alias": shared}
+
+        resolved, complete = _resolve_package_data(top, Path("."), Path("."), set(), 0)
+
+        assert complete is False
+        # Inside "outer" the back reference is a cycle, so it is dropped.
+        assert resolved["outer"]["shared"] == {"entity_id": "light.living_room"}
+        # From the top level the back reference reaches "outer", whose own reference to
+        # "shared" is now the cycle: the result is recomputed for this path, not reused.
+        assert resolved["alias"] == {"entity_id": "light.living_room"}
+
     def test_entity_extraction_visits_each_shared_node_once(self):
         from tools.automations import _extract_entities_recursive
 

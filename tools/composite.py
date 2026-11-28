@@ -795,6 +795,27 @@ def _resolve_package_include_path(
 
 _CYCLIC_COLLECTION = object()
 
+# Upper bound on containers built while resolving the includes of one source.
+_RESOLVE_CONTAINER_BUDGET = 100_000
+
+
+class _ResolveBudget:
+    """Per-call state that keeps include resolution bounded.
+
+    ``memo`` maps a source container to its resolved form. The source object is
+    stored with the entry so it stays alive and its ``id`` cannot be recycled.
+    Only path-independent results are memoized: a result is stored when no
+    cycle was met anywhere below the node, because a cycle marker depends on
+    the path being walked. ``remaining`` bounds the containers built in all.
+    """
+
+    __slots__ = ("remaining", "memo", "cycle_hits")
+
+    def __init__(self) -> None:
+        self.remaining = _RESOLVE_CONTAINER_BUDGET
+        self.memo: dict[int, tuple[Any, Any, bool]] = {}
+        self.cycle_hits = 0
+
 
 def _resolve_package_data(
     value: Any,
@@ -803,8 +824,15 @@ def _resolve_package_data(
     seen: set[Path],
     depth: int,
     active_collections: frozenset[int] = frozenset(),
+    budget: _ResolveBudget | None = None,
 ) -> tuple[Any, bool]:
-    """Resolve Home Assistant include directives while preserving coverage gaps."""
+    """Resolve Home Assistant include directives while preserving coverage gaps.
+
+    A node that many YAML aliases point at is resolved once and stays shared in
+    the result instead of being rebuilt once per reference.
+    """
+    if budget is None:
+        budget = _ResolveBudget()
     if depth >= _MAX_PACKAGE_INCLUDE_DEPTH:
         if isinstance(value, (dict, list)):
             return _CYCLIC_COLLECTION, False
@@ -836,7 +864,7 @@ def _resolve_package_data(
             if data is None:
                 data = {}
             return _resolve_package_data(
-                data, root, lexical.parent, next_seen, depth + 1, active_collections
+                data, root, lexical.parent, next_seen, depth + 1, active_collections, budget
             )
         try:
             target_is_dir = target.is_dir()
@@ -879,6 +907,7 @@ def _resolve_package_data(
                         next_seen | {resolved_path},
                         depth + 1,
                         active_collections,
+                        budget,
                     )
                     complete = complete and item_complete
                     if resolved_data is _CYCLIC_COLLECTION:
@@ -920,6 +949,7 @@ def _resolve_package_data(
                     next_seen | {resolved_path},
                     depth + 1,
                     active_collections,
+                    budget,
                 )
                 complete = complete and item_complete
                 if resolved_data is _CYCLIC_COLLECTION:
@@ -948,7 +978,15 @@ def _resolve_package_data(
     if isinstance(value, (dict, list)):
         identity = id(value)
         if identity in active_collections:
+            budget.cycle_hits += 1
             return _CYCLIC_COLLECTION, False
+        cached = budget.memo.get(identity)
+        if cached is not None and cached[0] is value:
+            return cached[1], cached[2]
+        if budget.remaining <= 0:
+            return _CYCLIC_COLLECTION, False
+        budget.remaining -= 1
+        hits_before = budget.cycle_hits
         next_active = active_collections | {identity}
         if isinstance(value, dict):
             resolved_mapping: dict[Any, Any] = {}
@@ -956,7 +994,7 @@ def _resolve_package_data(
             cyclic = False
             for key, item in value.items():
                 resolved_item, item_complete = _resolve_package_data(
-                    item, root, base_dir, seen, depth, next_active
+                    item, root, base_dir, seen, depth, next_active, budget
                 )
                 complete = complete and item_complete
                 if resolved_item is _CYCLIC_COLLECTION:
@@ -965,13 +1003,15 @@ def _resolve_package_data(
                 resolved_mapping[key] = resolved_item
             if cyclic and not resolved_mapping:
                 return _CYCLIC_COLLECTION, False
+            if budget.cycle_hits == hits_before:
+                budget.memo[identity] = (value, resolved_mapping, complete)
             return resolved_mapping, complete
         resolved_items: list[Any] = []
         complete = True
         cyclic = False
         for item in value:
             resolved_item, item_complete = _resolve_package_data(
-                item, root, base_dir, seen, depth, next_active
+                item, root, base_dir, seen, depth, next_active, budget
             )
             complete = complete and item_complete
             if resolved_item is _CYCLIC_COLLECTION:
@@ -980,6 +1020,8 @@ def _resolve_package_data(
             resolved_items.append(resolved_item)
         if cyclic and not resolved_items:
             return _CYCLIC_COLLECTION, False
+        if budget.cycle_hits == hits_before:
+            budget.memo[identity] = (value, resolved_items, complete)
         return resolved_items, complete
     return value, True
 
