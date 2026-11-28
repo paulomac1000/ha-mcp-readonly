@@ -60,8 +60,20 @@ def _get_automation_by_id_or_alias(data: list[dict], identifier: str) -> dict | 
     return None
 
 
-def _extract_entities_recursive(data: Any, found: set[str]):  # type: ignore[no-untyped-def]
-    """Recursively extracts entities from dictionary/list structures."""
+def _extract_entities_recursive(data: Any, found: set[str], _visited: set[int] | None = None):  # type: ignore[no-untyped-def]
+    """Recursively extracts entities from dictionary/list structures.
+
+    A container is visited once per object identity, so one YAML alias node
+    referenced many times costs one visit instead of one per reference, and a
+    reference cycle stops at the node that is already being visited.
+    """
+    if not isinstance(data, (dict, list)):
+        return
+    visited = set() if _visited is None else _visited
+    node_id = id(data)
+    if node_id in visited:
+        return
+    visited.add(node_id)
     pattern = re.compile(
         r"\b(?:sensor|binary_sensor|light|switch|climate|cover|input_\w+|automation|script|person|device_tracker|"
         r"media_player|camera|lock|fan|vacuum|weather|sun|zone|timer|counter|number|select|button|scene)\.[a-z0-9_]+\b"
@@ -80,11 +92,11 @@ def _extract_entities_recursive(data: Any, found: set[str]):  # type: ignore[no-
             if isinstance(value, str) and ("{{" in value or "{%" in value):
                 found.update(pattern.findall(value))
 
-            _extract_entities_recursive(value, found)
+            _extract_entities_recursive(value, found, visited)
 
     elif isinstance(data, list):
         for item in data:
-            _extract_entities_recursive(item, found)
+            _extract_entities_recursive(item, found, visited)
 
 
 def _extract_templates(data: Any, path: str = "") -> list[dict[str, str]]:
