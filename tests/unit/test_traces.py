@@ -293,17 +293,18 @@ class TestSessionLifecycle:
             session.request("trace/get")
 
     @pytest.mark.asyncio
-    async def test_open_session_uses_remaining_invocation_budget(self, mock_mcp):
+    async def test_open_session_preserves_original_invocation_deadline(self, mock_mcp):
         from tools import traces as traces_module
 
         with (
-            patch("tools.traces.remaining_budget_seconds", return_value=7.5),
+            patch("tools.traces.current_deadline_monotonic", return_value=105.0),
+            patch("tools.traces.time.monotonic", return_value=103.0),
             patch("tools.traces.HaWebSocketSession.connect") as connect,
         ):
             traces_module._open_session("http://127.0.0.1:8123", "token")
 
-        assert connect.call_args.kwargs["deadline_monotonic"] is not None
-        assert connect.call_args.kwargs["limits"].session_deadline_s <= 7.5
+        assert connect.call_args.kwargs["deadline_monotonic"] == 105.0
+        assert connect.call_args.kwargs["limits"].session_deadline_s == pytest.approx(2.0)
 
     @pytest.mark.asyncio
     async def test_real_transport_reads_list_then_detail_then_closes(self, mock_mcp):
@@ -757,6 +758,26 @@ class TestErrorClassification:
         )
         assert data["success"] is False
         assert data["error"]["code"] == "TRACE_MALFORMED"
+
+    @pytest.mark.asyncio
+    async def test_recent_read_stops_after_first_success_when_deadline_expires(self, mock_mcp):
+        calls = 0
+
+        def detail_for(payload):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return _detail(str(payload["run_id"]))
+            raise WebSocketDeadlineError("invocation deadline expired")
+
+        session = _ok_session(trace_get=detail_for)
+        with patch("tools.traces._open_session", return_value=session):
+            tool = _register(mock_mcp)
+            data = await _call(tool, domain="automation", item_id=ITEM_ID, limit=3)
+
+        assert data["success"] is False
+        assert data["error"]["code"] == "DEADLINE_EXCEEDED"
+        assert calls == 2
 
     @pytest.mark.asyncio
     async def test_all_multi_run_get_deadlines_are_deadline_exceeded(self, mock_mcp):

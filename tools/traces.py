@@ -25,7 +25,7 @@ import time
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from tools.invocation import remaining_budget_seconds
+from tools.invocation import current_deadline_monotonic
 from tools.redaction import sanitize_response_data
 from tools.utils import _error_response, _success_response
 from tools.ws_transport import (
@@ -85,8 +85,8 @@ def _open_session(ha_url: str, ha_token: str) -> HaWebSocketSession:
     Returns:
         The authenticated session.
     """
-    remaining = remaining_budget_seconds()
-    deadline = None if remaining is None else time.monotonic() + remaining
+    deadline = current_deadline_monotonic()
+    remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
     session_deadline = (
         SESSION_DEADLINE_S if remaining is None else min(SESSION_DEADLINE_S, remaining)
     )
@@ -511,7 +511,7 @@ def _read_details(
         else:
             returned_in_window += int(in_window)
             continue
-        if run_id is not None or identity_conflict:
+        if run_id is not None or identity_conflict or failure.code == "DEADLINE_EXCEEDED":
             raise failure
         skipped += 1
         if first_failure is None:
