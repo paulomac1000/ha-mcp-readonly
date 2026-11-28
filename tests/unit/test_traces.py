@@ -1,43 +1,69 @@
 """Tests for the authorized execution-evidence trace reader (tools/traces.py)."""
 
+import asyncio
+import inspect
 import json
-from datetime import UTC, datetime
+import time
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from unittest.mock import patch
 
 import pytest
 
 from tools.traces import (
+    MAX_ACTIONS,
     MAX_CHANGED_VARIABLE_ENTRIES,
     MAX_ERRORS,
+    MAX_TRIGGER_CHARS,
+    MAX_VARIABLE_NAME_CHARS,
     register_traces_tools,
 )
 from tools.ws_transport import (
+    HaWebSocketSession,
+    TransportLimits,
     WebSocketAuthError,
     WebSocketDeadlineError,
     WebSocketOversizedError,
+    WebSocketProtocolError,
     WebSocketRemoteError,
 )
 
 NOW = datetime(2026, 11, 27, 12, 0, 0, tzinfo=UTC)
 HA_VERSION = "2026.9.1"
 ITEM_ID = "evening_lights"
+CANARY = "CANARY-7f3a9c-never-return-me"
 
 
-def _summary(run_id: str, timestamp: str, state: str = "stopped") -> dict[str, Any]:
+def _ts(*, day: int = 27, hour: int = 10, minute: int = 0) -> dict[str, str]:
+    """Official timestamp object: HA's JSON encoder renders datetimes with isoformat()."""
+    start = datetime(2026, 11, day, hour, minute, 0, 123456, tzinfo=UTC)
+    return {"start": start.isoformat(), "finish": (start + timedelta(seconds=1)).isoformat()}
+
+
+def _summary(run_id: str, timestamp: Any, state: str = "stopped", **extra: Any) -> dict[str, Any]:
+    """Official ``trace/list`` summary shape from Home Assistant 2026.9.1."""
     return {
+        "last_step": "action/0",
         "run_id": run_id,
-        "item_id": ITEM_ID,
-        "domain": "automation",
         "state": state,
         "script_execution": None,
         "timestamp": timestamp,
-        "trigger": "time",
-        "last_step": "action/0",
+        "domain": "automation",
+        "item_id": ITEM_ID,
+        "trigger": "time pattern",
+        **extra,
     }
 
 
-def _detail(run_id: str, variables: int = 2) -> dict[str, Any]:
+def _detail(
+    run_id: str,
+    variables: int = 2,
+    *,
+    domain: str = "automation",
+    item_id: str = ITEM_ID,
+    **extra: Any,
+) -> dict[str, Any]:
+    """Official ``trace/get`` shape from Home Assistant 2026.9.1."""
     trace_nodes: dict[str, Any] = {
         "trigger/0": [
             {"changed_variables": {"trigger": "time"}, "error": None},
@@ -55,41 +81,42 @@ def _detail(run_id: str, variables: int = 2) -> dict[str, Any]:
         ],
     }
     return {
-        "blueprint_inputs": {"secret_field": "should-not-leak"},
-        "config": {"alias": "Evening lights", "trigger": []},
-        "context": {"id": f"ctx-{run_id}", "parent_id": None, "user_id": None},
-        "domain": "automation",
-        "item_id": ITEM_ID,
         "last_step": "action/1",
         "run_id": run_id,
-        "script_execution": "finished",
         "state": "stopped",
-        "timestamp": {
-            "start": "2026-11-27T10:00:00+00:00",
-            "finish": "2026-11-27T10:00:01+00:00",
-        },
+        "script_execution": "finished",
+        "timestamp": _ts(),
+        "domain": domain,
+        "item_id": item_id,
+        "trigger": "time pattern",
         "trace": trace_nodes,
-        "trigger": "time",
+        "config": {"alias": "Evening lights", "trigger": []},
+        "blueprint_inputs": {"secret_field": "should-not-leak"},
+        "context": {"id": f"ctx-{run_id}", "parent_id": None, "user_id": None},
+        **extra,
     }
 
 
 def _list_payload() -> list[dict[str, Any]]:
     return [
-        _summary("run1", "2026-11-27T08:00:00+00:00"),
-        _summary("run2", "2026-11-27T10:00:00+00:00"),
-        _summary("run3", "2026-11-27T11:00:00+00:00"),
+        _summary("run1", _ts(hour=8)),
+        _summary("run2", _ts()),
+        _summary("run3", _ts(hour=11)),
     ]
 
 
 class FakeSession:
-    """Deterministic WebSocket session fake scripted per command."""
+    """Deterministic WebSocket session fake with the real transport's lifecycle rule."""
 
     def __init__(self, outcomes: dict[str, Any]):
         self._outcomes = dict(outcomes)
         self.calls: list[tuple[str, dict[str, Any] | None]] = []
         self.closed = False
+        self.calls_at_close: int | None = None
 
     def request(self, command: str, payload: dict[str, Any] | None = None) -> Any:
+        if self.closed:
+            raise WebSocketProtocolError("session is closed")
         self.calls.append((command, payload))
         outcome = self._outcomes.get(command)
         if isinstance(outcome, Exception):
@@ -97,6 +124,36 @@ class FakeSession:
         if callable(outcome):
             return outcome(payload)
         return outcome
+
+    def close(self) -> None:
+        if not self.closed:
+            self.calls_at_close = len(self.calls)
+        self.closed = True
+
+
+class SlowFakeSession(FakeSession):
+    """A backend whose every command blocks, like a real WebSocket round trip."""
+
+    def request(self, command: str, payload: dict[str, Any] | None = None) -> Any:
+        time.sleep(0.3)
+        return super().request(command, payload)
+
+
+class FrameConnection:
+    """Scripted connection exposing the ``websockets.sync.client`` surface."""
+
+    def __init__(self, frames: list[dict[str, Any]]):
+        self._frames = [json.dumps(frame) for frame in frames]
+        self.sent: list[dict[str, Any]] = []
+        self.closed = False
+
+    def send(self, raw: str) -> None:
+        self.sent.append(json.loads(raw))
+
+    def recv(self, timeout: float | None = None) -> str:
+        if self._frames:
+            return self._frames.pop(0)
+        raise TimeoutError("no scripted frame left")
 
     def close(self) -> None:
         self.closed = True
@@ -114,7 +171,20 @@ def _register(mock_mcp, ha_url="http://localhost:8123", ha_token="token"):
 
 
 async def _call(tool, **kwargs):
-    return json.loads(await tool(**kwargs))
+    result = tool(**kwargs)
+    if inspect.isawaitable(result):
+        result = await result
+    return json.loads(result)
+
+
+def _ok_session(trace_get=lambda payload: _detail(str(payload["run_id"])), **overrides):
+    outcomes: dict[str, Any] = {
+        "config/get": {"version": HA_VERSION},
+        "trace/list": _list_payload(),
+        "trace/get": trace_get,
+    }
+    outcomes.update(overrides)
+    return FakeSession(outcomes)
 
 
 class TestValidation:
@@ -171,16 +241,100 @@ class TestValidation:
         assert data["error"]["code"] == "INVALID_ARGUMENTS"
 
 
+class TestSessionLifecycle:
+    @pytest.mark.asyncio
+    async def test_session_stays_open_until_every_selected_trace_is_read(self, mock_mcp):
+        session = _ok_session()
+        with patch("tools.traces._open_session", return_value=session):
+            tool = _register(mock_mcp)
+            data = await _call(tool, domain="automation", item_id=ITEM_ID, limit=2)
+
+        assert data["success"] is True
+        assert [command for command, _payload in session.calls] == [
+            "config/get",
+            "trace/list",
+            "trace/get",
+            "trace/get",
+        ]
+        assert session.calls_at_close == 4
+        assert session.closed is True
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("failure", "code"),
+        [
+            (WebSocketDeadlineError("slow"), "TRACE_UNAVAILABLE"),
+            (WebSocketAuthError("rejected"), "TRACE_UNAUTHORIZED"),
+            (WebSocketOversizedError("huge"), "TRACE_OVERSIZED"),
+        ],
+    )
+    async def test_list_failure_closes_the_session(self, mock_mcp, failure, code):
+        session = _ok_session(**{"trace/list": failure})
+        with patch("tools.traces._open_session", return_value=session):
+            tool = _register(mock_mcp)
+            data = await _call(tool, domain="automation", item_id=ITEM_ID)
+        assert data["error"]["code"] == code
+        assert session.closed is True
+
+    @pytest.mark.asyncio
+    async def test_failed_explicit_detail_closes_the_session(self, mock_mcp):
+        session = _ok_session(trace_get=["not", "a", "dict"])
+        with patch("tools.traces._open_session", return_value=session):
+            tool = _register(mock_mcp)
+            data = await _call(tool, domain="automation", item_id=ITEM_ID, run_id="run2")
+        assert data["error"]["code"] == "TRACE_MALFORMED"
+        assert session.closed is True
+
+    def test_fake_session_refuses_requests_after_close_like_the_real_transport(self):
+        session = FakeSession({"config/get": {}})
+        session.close()
+        with pytest.raises(WebSocketProtocolError, match="closed"):
+            session.request("trace/get")
+
+    @pytest.mark.asyncio
+    async def test_real_transport_reads_list_then_detail_then_closes(self, mock_mcp):
+        frames = [
+            {"type": "auth_required", "ha_version": HA_VERSION},
+            {"type": "auth_ok", "ha_version": HA_VERSION},
+            {"id": 1, "type": "result", "success": True, "result": {"version": HA_VERSION}},
+            {
+                "id": 2,
+                "type": "result",
+                "success": True,
+                "result": [_summary("run1", _ts(hour=11))],
+            },
+            {"id": 3, "type": "result", "success": True, "result": _detail("run1")},
+        ]
+        connection = FrameConnection(frames)
+        real = HaWebSocketSession(
+            connection,
+            access_token="token",
+            limits=TransportLimits(command_timeout_s=1.0, session_deadline_s=5.0),
+        )
+        with patch("tools.traces.HaWebSocketSession.connect", return_value=real):
+            tool = _register(mock_mcp)
+            data = await _call(tool, domain="automation", item_id=ITEM_ID)
+
+        assert data["success"] is True
+        assert data["selected_run_ids"] == ["run1"]
+        assert connection.closed is True
+        assert [frame["type"] for frame in connection.sent[1:]] == [
+            "config/get",
+            "trace/list",
+            "trace/get",
+        ]
+        assert connection.sent[2] == {
+            "id": 2,
+            "type": "trace/list",
+            "domain": "automation",
+            "item_id": ITEM_ID,
+        }
+
+
 class TestSelectionAndProjection:
     @pytest.mark.asyncio
     async def test_happy_path_projects_bounded_evidence(self, mock_mcp):
-        session = FakeSession(
-            {
-                "config/get": {"version": HA_VERSION},
-                "trace/list": _list_payload(),
-                "trace/get": lambda payload: _detail(str(payload["run_id"])),
-            }
-        )
+        session = _ok_session()
         with patch("tools.traces._open_session", return_value=session):
             tool = _register(mock_mcp)
             data = await _call(tool, domain="automation", item_id=ITEM_ID, limit=2)
@@ -206,25 +360,25 @@ class TestSelectionAndProjection:
         assert newest["state"] == "stopped"
         assert newest["script_execution"] == "finished"
         assert newest["last_step"] == "action/1"
-        assert newest["timestamp"]["start"] == "2026-11-27T10:00:00+00:00"
-        assert newest["timestamp"]["finish"] == "2026-11-27T10:00:01+00:00"
+        assert newest["timestamp"]["start"] == "2026-11-27T10:00:00.123456+00:00"
+        assert newest["timestamp"]["finish"] == "2026-11-27T10:00:01.123456+00:00"
         assert newest["context"]["id"] == "ctx-run3"
-        assert newest["trigger"] == "time"
-
-        session.close()
-        assert session.closed
+        assert newest["trigger"] == "time pattern"
+        assert newest["not_triggered"] is False
+        assert newest["run_error_type"] is None
+        assert session.calls_at_close == 4
+        assert session.closed is True
 
     @pytest.mark.asyncio
     async def test_window_filters_out_older_runs(self, mock_mcp):
-        session = FakeSession(
-            {
-                "config/get": {"version": HA_VERSION},
+        session = _ok_session(
+            trace_get=_detail("new"),
+            **{
                 "trace/list": [
-                    _summary("old", "2026-11-01T08:00:00+00:00"),
-                    _summary("new", "2026-11-27T11:00:00+00:00"),
-                ],
-                "trace/get": _detail("new"),
-            }
+                    _summary("old", _ts(day=1, hour=8)),
+                    _summary("new", _ts(hour=11)),
+                ]
+            },
         )
         with patch("tools.traces._open_session", return_value=session):
             tool = _register(mock_mcp)
@@ -235,13 +389,7 @@ class TestSelectionAndProjection:
 
     @pytest.mark.asyncio
     async def test_explicit_run_id_returns_single_evidence(self, mock_mcp):
-        session = FakeSession(
-            {
-                "config/get": {"version": HA_VERSION},
-                "trace/list": _list_payload(),
-                "trace/get": _detail("run2"),
-            }
-        )
+        session = _ok_session(trace_get=_detail("run2"))
         with patch("tools.traces._open_session", return_value=session):
             tool = _register(mock_mcp)
             data = await _call(tool, domain="automation", item_id=ITEM_ID, run_id="run2")
@@ -258,13 +406,7 @@ class TestSelectionAndProjection:
 
     @pytest.mark.asyncio
     async def test_unknown_explicit_run_id_is_not_retained(self, mock_mcp):
-        session = FakeSession(
-            {
-                "config/get": {"version": HA_VERSION},
-                "trace/list": _list_payload(),
-                "trace/get": _detail("run3"),
-            }
-        )
+        session = _ok_session(trace_get=_detail("run3"))
         with patch("tools.traces._open_session", return_value=session):
             tool = _register(mock_mcp)
             data = await _call(tool, domain="automation", item_id=ITEM_ID, run_id="missing")
@@ -274,13 +416,7 @@ class TestSelectionAndProjection:
 
     @pytest.mark.asyncio
     async def test_no_matching_runs_is_not_retained(self, mock_mcp):
-        session = FakeSession(
-            {
-                "config/get": {"version": HA_VERSION},
-                "trace/list": [],
-                "trace/get": _detail("run3"),
-            }
-        )
+        session = _ok_session(trace_get=_detail("run3"), **{"trace/list": []})
         with patch("tools.traces._open_session", return_value=session):
             tool = _register(mock_mcp)
             data = await _call(tool, domain="automation", item_id=ITEM_ID)
@@ -290,15 +426,9 @@ class TestSelectionAndProjection:
 
     @pytest.mark.asyncio
     async def test_other_item_ids_are_filtered_out(self, mock_mcp):
-        summary = _summary("run9", "2026-11-27T11:00:00+00:00")
+        summary = _summary("run9", _ts(hour=11))
         summary["item_id"] = "other_automation"
-        session = FakeSession(
-            {
-                "config/get": {"version": HA_VERSION},
-                "trace/list": [summary],
-                "trace/get": _detail("run9"),
-            }
-        )
+        session = _ok_session(trace_get=_detail("run9"), **{"trace/list": [summary]})
         with patch("tools.traces._open_session", return_value=session):
             tool = _register(mock_mcp)
             data = await _call(tool, domain="automation", item_id=ITEM_ID)
@@ -308,15 +438,9 @@ class TestSelectionAndProjection:
 
     @pytest.mark.asyncio
     async def test_non_matching_domain_entries_are_filtered_out(self, mock_mcp):
-        summary = _summary("run9", "2026-11-27T11:00:00+00:00")
+        summary = _summary("run9", _ts(hour=11))
         summary["domain"] = "script"
-        session = FakeSession(
-            {
-                "config/get": {"version": HA_VERSION},
-                "trace/list": [summary],
-                "trace/get": _detail("run9"),
-            }
-        )
+        session = _ok_session(trace_get=_detail("run9"), **{"trace/list": [summary]})
         with patch("tools.traces._open_session", return_value=session):
             tool = _register(mock_mcp)
             data = await _call(tool, domain="automation", item_id=ITEM_ID)
@@ -324,19 +448,48 @@ class TestSelectionAndProjection:
         assert data["success"] is False
         assert data["error"]["code"] == "TRACE_NOT_RETAINED"
 
+    @pytest.mark.asyncio
+    async def test_not_triggered_run_is_labeled(self, mock_mcp):
+        session = _ok_session(
+            trace_get=_detail("run3", not_triggered=True),
+            **{"trace/list": [_summary("run3", _ts(hour=11), not_triggered=True)]},
+        )
+        with patch("tools.traces._open_session", return_value=session):
+            tool = _register(mock_mcp)
+            data = await _call(tool, domain="automation", item_id=ITEM_ID)
+
+        assert data["success"] is True
+        assert data["evidence"][0]["not_triggered"] is True
+
+    @pytest.mark.asyncio
+    async def test_detail_for_another_item_is_malformed_for_an_explicit_run(self, mock_mcp):
+        session = _ok_session(trace_get=_detail("run2", item_id="other_automation"))
+        with patch("tools.traces._open_session", return_value=session):
+            tool = _register(mock_mcp)
+            data = await _call(tool, domain="automation", item_id=ITEM_ID, run_id="run2")
+
+        assert data["success"] is False
+        assert data["error"]["code"] == "TRACE_MALFORMED"
+
+
+class TestItemScoping:
+    @pytest.mark.asyncio
+    async def test_trace_list_is_scoped_to_the_requested_item(self, mock_mcp):
+        session = _ok_session()
+        with patch("tools.traces._open_session", return_value=session):
+            tool = _register(mock_mcp)
+            await _call(tool, domain="automation", item_id=ITEM_ID)
+        list_call = [call for call in session.calls if call[0] == "trace/list"]
+        assert list_call[0][1] == {"domain": "automation", "item_id": ITEM_ID}
+
 
 class TestScriptDomain:
     @pytest.mark.asyncio
     async def test_script_domain_lists_script_traces(self, mock_mcp):
-        script_summary = _summary("srun1", "2026-11-27T11:00:00+00:00")
-        script_summary["domain"] = "script"
-        script_summary["item_id"] = "cleanup_job"
-        session = FakeSession(
-            {
-                "config/get": {"version": HA_VERSION},
-                "trace/list": [script_summary],
-                "trace/get": _detail("srun1"),
-            }
+        script_summary = _summary("srun1", _ts(hour=11), domain="script", item_id="cleanup_job")
+        session = _ok_session(
+            trace_get=_detail("srun1", domain="script", item_id="cleanup_job"),
+            **{"trace/list": [script_summary]},
         )
         with patch("tools.traces._open_session", return_value=session):
             tool = _register(mock_mcp)
@@ -344,7 +497,74 @@ class TestScriptDomain:
 
         assert data["success"] is True
         list_call = [call for call in session.calls if call[0] == "trace/list"]
-        assert list_call[0][1] == {"domain": "script"}
+        assert list_call[0][1] == {"domain": "script", "item_id": "cleanup_job"}
+
+
+class TestOfficialTimestampShape:
+    async def _response(self, mock_mcp, summaries, run_id=None):
+        session = _ok_session(trace_get=_detail(str(run_id or "run3")), **{"trace/list": summaries})
+        with patch("tools.traces._open_session", return_value=session):
+            tool = _register(mock_mcp)
+            return await _call(tool, domain="automation", item_id=ITEM_ID, run_id=run_id)
+
+    @pytest.mark.asyncio
+    async def test_summary_timestamp_object_selects_recent_runs(self, mock_mcp):
+        data = await self._response(mock_mcp, [_summary("run3", _ts(hour=11))])
+        assert data["success"] is True
+        assert data["selected_run_ids"] == ["run3"]
+
+    @pytest.mark.asyncio
+    async def test_running_trace_without_finish_is_accepted(self, mock_mcp):
+        running = {"start": _ts(hour=11)["start"], "finish": None}
+        session = _ok_session(
+            trace_get=_detail("run3", state="running", timestamp=running),
+            **{"trace/list": [_summary("run3", running, state="running")]},
+        )
+        with patch("tools.traces._open_session", return_value=session):
+            tool = _register(mock_mcp)
+            data = await _call(tool, domain="automation", item_id=ITEM_ID)
+        assert data["success"] is True
+        assert data["evidence"][0]["timestamp"]["finish"] is None
+
+    @pytest.mark.asyncio
+    async def test_offsets_are_normalized_to_utc(self, mock_mcp):
+        offset = {"start": "2026-11-27T13:00:00.123456+02:00", "finish": None}
+        session = _ok_session(
+            trace_get=_detail("run3", timestamp=offset),
+            **{"trace/list": [_summary("run3", offset)]},
+        )
+        with patch("tools.traces._open_session", return_value=session):
+            tool = _register(mock_mcp)
+            data = await _call(tool, domain="automation", item_id=ITEM_ID)
+        assert data["evidence"][0]["timestamp"]["start"] == "2026-11-27T11:00:00.123456+00:00"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "timestamp",
+        [
+            {"start": "not-a-date", "finish": None},
+            {"start": 1764237600.0, "finish": None},
+            {"start": "2026-11-27T11:00:00", "finish": None},
+            {"finish": "2026-11-27T11:00:01.000000+00:00"},
+            "2026-11-27T11:00:00+00:00",
+            None,
+        ],
+    )
+    async def test_summary_without_an_official_start_is_malformed(self, mock_mcp, timestamp):
+        data = await self._response(mock_mcp, [_summary("run3", timestamp)])
+        assert data["success"] is False
+        assert data["error"]["code"] == "TRACE_MALFORMED"
+
+    @pytest.mark.asyncio
+    async def test_detail_without_an_official_start_is_malformed_for_an_explicit_run(
+        self, mock_mcp
+    ):
+        session = _ok_session(trace_get=_detail("run2", timestamp={"start": 1764237600.0}))
+        with patch("tools.traces._open_session", return_value=session):
+            tool = _register(mock_mcp)
+            data = await _call(tool, domain="automation", item_id=ITEM_ID, run_id="run2")
+        assert data["success"] is False
+        assert data["error"]["code"] == "TRACE_MALFORMED"
 
 
 class TestErrorClassification:
@@ -480,13 +700,7 @@ class TestErrorClassification:
 
 class TestRedactionBounds:
     async def _response(self, mock_mcp, detail, **kwargs):
-        session = FakeSession(
-            {
-                "config/get": {"version": HA_VERSION},
-                "trace/list": [_summary("run9", "2026-11-27T11:00:00+00:00")],
-                "trace/get": detail,
-            }
-        )
+        session = _ok_session(trace_get=detail, **{"trace/list": [_summary("run9", _ts(hour=11))]})
         with patch("tools.traces._open_session", return_value=session):
             tool = _register(mock_mcp)
             return await _call(tool, domain="automation", item_id=ITEM_ID, **kwargs)
@@ -518,6 +732,38 @@ class TestRedactionBounds:
         assert variables[-1]["truncated"] is True
 
     @pytest.mark.asyncio
+    async def test_changed_variable_values_are_never_returned(self, mock_mcp):
+        detail = _detail("run9", variables=0)
+        detail["trace"]["action/1"] = [
+            {
+                "changed_variables": {
+                    "password": CANARY,
+                    "nested": {"token": CANARY},
+                    "trigger": {"to_state": {"attributes": {"pin": CANARY}}},
+                },
+                "error": None,
+            }
+        ]
+        data = await self._response(mock_mcp, detail)
+        evidence = data["evidence"][0]
+        names = [entry["variable"] for entry in evidence["changed_variables"]]
+        # Names are kept (they identify what changed at which node); values never are.
+        assert {"password", "nested", "trigger"} <= set(names)
+        assert all(set(entry) == {"node", "variable"} for entry in evidence["changed_variables"])
+        assert CANARY not in json.dumps(data)
+
+    @pytest.mark.asyncio
+    async def test_variable_names_are_bounded(self, mock_mcp):
+        long_name = "v" * (MAX_VARIABLE_NAME_CHARS + 200) + CANARY
+        detail = _detail("run9", variables=0)
+        detail["trace"]["action/1"] = [{"changed_variables": {long_name: "x"}, "error": None}]
+        data = await self._response(mock_mcp, detail)
+        entry = data["evidence"][0]["changed_variables"][0]
+        assert entry["variable"] == "v" * MAX_VARIABLE_NAME_CHARS
+        assert entry["name_truncated"] is True
+        assert CANARY not in json.dumps(data)
+
+    @pytest.mark.asyncio
     async def test_error_summaries_are_bounded(self, mock_mcp):
         detail = _detail("run9", variables=0)
         detail["trace"] = {
@@ -530,16 +776,102 @@ class TestRedactionBounds:
         assert evidence["errors_truncated"] is True
 
     @pytest.mark.asyncio
+    async def test_error_text_is_reduced_to_its_exception_type(self, mock_mcp):
+        detail = _detail("run9", variables=0)
+        detail["trace"]["action/1"][0]["error"] = f"ValueError: {CANARY} for light.kitchen"
+        detail["error"] = f"HomeAssistantError: {CANARY}"
+        data = await self._response(mock_mcp, detail)
+        evidence = data["evidence"][0]
+        assert evidence["errors"] == [{"node": "action/1", "error_type": "ValueError"}]
+        assert evidence["run_error_type"] == "HomeAssistantError"
+        assert evidence["errors_truncated"] is False
+        assert CANARY not in json.dumps(data)
+
+    @pytest.mark.asyncio
+    async def test_unclassified_error_text_is_not_returned(self, mock_mcp):
+        detail = _detail("run9", variables=0)
+        detail["trace"]["action/1"][0]["error"] = f"something broke for {CANARY}"
+        data = await self._response(mock_mcp, detail)
+        evidence = data["evidence"][0]
+        assert evidence["errors"] == [{"node": "action/1", "error_type": "UNCLASSIFIED"}]
+        assert CANARY not in json.dumps(data)
+
+    @pytest.mark.asyncio
     async def test_trigger_summary_is_bounded(self, mock_mcp):
         detail = _detail("run9")
-        detail["trigger"] = {"blob": "x" * 5000}
+        detail["trigger"] = {"blob": "x" * 5000, "to_state": {"pin": CANARY}}
         data = await self._response(mock_mcp, detail)
         evidence = data["evidence"][0]
         assert evidence["trigger"]["truncated"] is True
+        assert CANARY not in json.dumps(data)
+
+    @pytest.mark.asyncio
+    async def test_long_string_trigger_is_bounded(self, mock_mcp):
+        detail = _detail("run9")
+        detail["trigger"] = "x" * 5000
+        data = await self._response(mock_mcp, detail)
+        assert data["evidence"][0]["trigger"] == {
+            "summary": "x" * MAX_TRIGGER_CHARS,
+            "truncated": True,
+        }
+
+    @pytest.mark.asyncio
+    async def test_short_string_trigger_is_returned_unchanged(self, mock_mcp):
+        data = await self._response(mock_mcp, _detail("run9"))
+        assert data["evidence"][0]["trigger"] == "time pattern"
+
+
+class TestIndependentLimits:
+    async def _response(self, mock_mcp, detail):
+        session = _ok_session(trace_get=detail, **{"trace/list": [_summary("run9", _ts(hour=11))]})
+        with patch("tools.traces._open_session", return_value=session):
+            tool = _register(mock_mcp)
+            return await _call(tool, domain="automation", item_id=ITEM_ID)
+
+    @pytest.mark.asyncio
+    async def test_variable_quota_does_not_stop_action_and_error_collection(self, mock_mcp):
+        detail = _detail("run9", variables=0)
+        detail["trace"] = {
+            "action/0": [
+                {
+                    "changed_variables": {
+                        f"var_{index}": f"value-{index}"
+                        for index in range(MAX_CHANGED_VARIABLE_ENTRIES + 1)
+                    },
+                    "error": None,
+                }
+            ],
+            "action/1": [{"changed_variables": {}, "error": "ValueError: first"}],
+            "action/2": [{"changed_variables": {}, "error": "TypeError: second"}],
+        }
+        data = await self._response(mock_mcp, detail)
+        assert data["success"] is True
+        evidence = data["evidence"][0]
+        assert len(evidence["changed_variables"]) == MAX_CHANGED_VARIABLE_ENTRIES
+        assert evidence["variables_truncated"] is True
+        assert evidence["actions"] == ["action/0", "action/1", "action/2"]
+        assert evidence["actions_truncated"] is False
+        assert evidence["errors"] == [
+            {"node": "action/1", "error_type": "ValueError"},
+            {"node": "action/2", "error_type": "TypeError"},
+        ]
+        assert evidence["errors_truncated"] is False
+
+    @pytest.mark.asyncio
+    async def test_actions_are_bounded(self, mock_mcp):
+        detail = _detail("run9", variables=0)
+        detail["trace"] = {
+            f"action/{index}": [{"changed_variables": {}, "error": None}]
+            for index in range(MAX_ACTIONS + 5)
+        }
+        data = await self._response(mock_mcp, detail)
+        evidence = data["evidence"][0]
+        assert len(evidence["actions"]) == MAX_ACTIONS
+        assert evidence["actions_truncated"] is True
 
 
 class TestEvidenceDigest:
-    async def _digest(self, mock_mcp, detail_state=None):
+    async def _digest(self, mock_mcp, detail_state=None, now=NOW):
         outcomes: dict[str, Any] = {
             "config/get": {"version": HA_VERSION},
             "trace/list": _list_payload(),
@@ -551,7 +883,10 @@ class TestEvidenceDigest:
                 "state": detail_state,
             }
         session = FakeSession(outcomes)
-        with patch("tools.traces._open_session", return_value=session):
+        with (
+            patch("tools.traces._now_utc", return_value=now),
+            patch("tools.traces._open_session", return_value=session),
+        ):
             tool = _register(mock_mcp)
             data = await _call(tool, domain="automation", item_id=ITEM_ID, limit=2)
         return data["evidence_digest"], data
@@ -569,8 +904,18 @@ class TestEvidenceDigest:
         second_digest, _ = await self._digest(mock_mcp, detail_state="running")
         assert first_digest != second_digest
 
+    @pytest.mark.asyncio
+    async def test_digest_ignores_the_request_time(self, mock_mcp):
+        # Two real reads of the same retained runs at different wall-clock times.
+        first_digest, first = await self._digest(mock_mcp, now=NOW)
+        second_digest, second = await self._digest(mock_mcp, now=NOW + timedelta(minutes=5))
+        assert first["requested_utc_window"] != second["requested_utc_window"]
+        assert [run["run_id"] for run in first["evidence"]] == ["run3", "run2"]
+        assert [run["run_id"] for run in second["evidence"]] == ["run3", "run2"]
+        assert first_digest == second_digest
 
-class TestToolWrapper:
+
+class TestToolExecution:
     @pytest.mark.asyncio
     async def test_unexpected_exception_fails_closed(self, mock_mcp):
         with patch(
@@ -578,7 +923,9 @@ class TestToolWrapper:
             side_effect=RuntimeError("boom"),
         ):
             tool = _register(mock_mcp)
-            result = await tool(domain="automation", item_id=ITEM_ID)
+            result = tool(domain="automation", item_id=ITEM_ID)
+            if inspect.isawaitable(result):
+                result = await result
         data = json.loads(result)
         assert data["success"] is False
         assert "boom" in data["error"]
@@ -587,3 +934,51 @@ class TestToolWrapper:
     async def test_registration_exposes_the_tool(self, mock_mcp):
         register_traces_tools(mock_mcp, "http://localhost:8123", "token")
         assert "get_automation_execution_evidence" in mock_mcp._tools
+
+    @pytest.mark.asyncio
+    async def test_tool_callback_is_synchronous_so_collection_runs_off_the_event_loop(
+        self, mock_mcp
+    ):
+        # A synchronous callback is what routes the blocking WebSocket work through the
+        # bounded worker path in tools/operations.py.
+        assert not inspect.iscoroutinefunction(_register(mock_mcp))
+
+    @pytest.mark.asyncio
+    async def test_slow_backend_does_not_stall_the_shared_event_loop(self, mock_mcp):
+        from tools.manifests import get_all_manifests, set_active_tools
+        from tools.operations import OperationRegistry
+
+        name = "get_automation_execution_evidence"
+        raw_tool = _register(mock_mcp)
+        set_active_tools(set(get_all_manifests(active_only=True)) | {name})
+        session = SlowFakeSession(
+            {
+                "config/get": {"version": HA_VERSION},
+                "trace/list": [_summary("run3", _ts(hour=11))],
+                "trace/get": _detail("run3"),
+            }
+        )
+        loop = asyncio.get_running_loop()
+        stalls: list[float] = []
+
+        async def measure() -> None:
+            while True:
+                started = loop.time()
+                await asyncio.sleep(0.01)
+                stalls.append(loop.time() - started - 0.01)
+
+        with patch("tools.traces._open_session", return_value=session):
+            operation = OperationRegistry().register(name, raw_tool)
+            ticker = asyncio.create_task(measure())
+            try:
+                if inspect.iscoroutinefunction(operation.fn):
+                    raw = await operation.fn(domain="automation", item_id=ITEM_ID)
+                else:
+                    raw = await asyncio.to_thread(
+                        operation.fn, domain="automation", item_id=ITEM_ID
+                    )
+            finally:
+                ticker.cancel()
+        assert json.loads(raw)["success"] is True
+        assert len(stalls) > 5
+        assert max(stalls) < 0.2, "trace collection blocked the shared event loop"

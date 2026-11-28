@@ -5,8 +5,15 @@ talks exclusively to the official authenticated Home Assistant WebSocket
 trace API (``trace/list`` and ``trace/get``) plus ``config/get`` for
 instance identity. An administrator long-lived access token is required;
 non-administrative authority fails closed with ``TRACE_UNAUTHORIZED``.
-The response is a small redacted projection: the full raw trace,
-automation/script configuration, and private variables are never returned.
+
+The response is a bounded projection, not a copy: the raw trace, the
+automation/script configuration, blueprint inputs, changed-variable values
+and free-form error text are never returned. Payload shapes follow the
+Home Assistant ``components/trace`` contract (verified against 2026.9.1):
+``trace/list`` accepts ``item_id``, summary timestamps are
+``{"start": ..., "finish": ...}`` objects whose values Home Assistant's JSON
+encoder renders as ISO 8601 strings, and an automation's ``trigger`` is a
+description string.
 """
 
 from __future__ import annotations
@@ -14,6 +21,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import re
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -41,8 +49,26 @@ MAX_CHANGED_VARIABLE_ENTRIES = 10
 MAX_ACTIONS = 20
 MAX_ERRORS = 10
 MAX_TRIGGER_CHARS = 1024
+MAX_VARIABLE_NAME_CHARS = 128
 SESSION_DEADLINE_S = 20.0
 COMMAND_TIMEOUT_S = 10.0
+# Binds the hashed evidence payload to one projection layout so a consumer can
+# tell whether two digests are even comparable.
+EVIDENCE_IDENTITY_SCHEMA = "ha-trace-evidence/v1"
+# Only the exception class is kept from Home Assistant error text.
+_ERROR_TYPE = re.compile(
+    r"\b([A-Z][A-Za-z0-9_]*(?:Error|Exception|NotFound|Unauthorized|NotAllowed|Unavailable))\b"
+)
+
+
+class _TraceFailure(Exception):
+    """A classified trace-collection failure awaiting serialization."""
+
+    def __init__(self, code: str, message: str, suggestion: str | None = None) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.suggestion = suggestion
 
 
 def _now_utc() -> datetime:
@@ -91,15 +117,43 @@ def _classify_transport_error(exc: WebSocketTransportError) -> str:
     return "TRACE_UNAVAILABLE"
 
 
-def _parse_ts(value: Any) -> datetime | None:
-    """Parse a timezone-aware ISO timestamp, or return None."""
-    if not isinstance(value, str) or not value:
+def _transport_failure(exc: WebSocketTransportError) -> _TraceFailure:
+    """Classify a transport failure that ended the whole collection."""
+    code = _classify_transport_error(exc)
+    return _TraceFailure(
+        code,
+        "Home Assistant rejected the trace request",
+        suggestion=(
+            "verify the token belongs to an administrator user"
+            if code == "TRACE_UNAUTHORIZED"
+            else "verify Home Assistant connectivity and retry"
+        ),
+    )
+
+
+def _parse_start(value: Any) -> datetime | None:
+    """Parse the official ``timestamp.start`` value, or return None when it is not one.
+
+    Home Assistant's JSON encoder renders the ``datetime`` inside a trace
+    timestamp object with ``isoformat()``, so the official wire shape is a
+    timezone-aware ISO 8601 string. Numbers, naive strings and missing values
+    are not that shape and are never guessed into an instant.
+
+    Args:
+        value: The ``start`` (or ``finish``) field of a trace timestamp object.
+
+    Returns:
+        The instant normalized to UTC, or None.
+    """
+    if isinstance(value, bool) or not isinstance(value, str) or not value:
         return None
     try:
         parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
     except ValueError:
         return None
-    return parsed if parsed.tzinfo is not None else None
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        return None
+    return parsed.astimezone(UTC)
 
 
 def _validate(
@@ -148,20 +202,48 @@ def _validate(
 
 
 def _bounded_trigger(trigger: Any) -> Any:
-    """Bound the trigger summary to a small serialized projection."""
+    """Bound the official trigger description string and never echo a structured payload.
+
+    Args:
+        trigger: The ``trigger`` field of a trace payload.
+
+    Returns:
+        The unchanged description when it is a short string, a marked
+        truncation for a long string, None when absent, and a content-free
+        marker for any other shape.
+    """
+    if trigger is None:
+        return None
     if isinstance(trigger, str):
-        return trigger
-    try:
-        serialized = json.dumps(trigger, ensure_ascii=False, sort_keys=True)
-    except (TypeError, ValueError):
-        return {"summary": "<unserializable>", "truncated": True}
-    if len(serialized) <= MAX_TRIGGER_CHARS:
-        return trigger
-    return {"summary": serialized[:MAX_TRIGGER_CHARS], "truncated": True}
+        if len(trigger) <= MAX_TRIGGER_CHARS:
+            return trigger
+        return {"summary": trigger[:MAX_TRIGGER_CHARS], "truncated": True}
+    return {"summary": "<non-string trigger descriptor omitted>", "truncated": True}
+
+
+def _error_type(error: Any) -> str:
+    """Reduce an error to its exception class name; free-form text is never returned."""
+    if isinstance(error, str):
+        match = _ERROR_TYPE.search(error)
+        if match:
+            return match.group(1)
+    return "UNCLASSIFIED"
+
+
+def _text_field(detail: dict[str, Any], key: str) -> str | None:
+    """Return a string field of a trace payload, or None when it is absent."""
+    value = detail.get(key)
+    if value is not None and not isinstance(value, str):
+        raise _TraceFailure("TRACE_MALFORMED", f"trace/get returned a non-string {key!r}")
+    return value
 
 
 def _summarize_trace_nodes(detail: dict[str, Any], evidence: dict[str, Any]) -> None:
     """Extract bounded changed-variable, action, and error summaries.
+
+    Each class of evidence keeps its own limit: reaching one quota never stops
+    the scan for the other classes. Variable values are never copied, so only
+    names reach the client.
 
     Args:
         detail: The ``trace/get`` result payload.
@@ -173,11 +255,16 @@ def _summarize_trace_nodes(detail: dict[str, Any], evidence: dict[str, Any]) -> 
     changed: list[dict[str, Any]] = []
     errors: list[dict[str, Any]] = []
     actions: list[str] = []
-    truncated_variables = False
-    for node in sorted(nodes):
-        entries = nodes[node]
+    variables_truncated = False
+    actions_truncated = False
+    error_count = 0
+    for node in sorted(nodes, key=str):
         if isinstance(node, str) and node.startswith("action/"):
-            actions.append(node)
+            if len(actions) < MAX_ACTIONS:
+                actions.append(node)
+            else:
+                actions_truncated = True
+        entries = nodes[node]
         if not isinstance(entries, list):
             continue
         for entry in entries:
@@ -185,30 +272,36 @@ def _summarize_trace_nodes(detail: dict[str, Any], evidence: dict[str, Any]) -> 
                 continue
             error = entry.get("error")
             if error is not None:
-                errors.append({"node": node, "error": str(error)})
+                error_count += 1
+                if len(errors) < MAX_ERRORS:
+                    errors.append({"node": node, "error_type": _error_type(error)})
             variables = entry.get("changed_variables")
-            if isinstance(variables, dict):
-                for name in sorted(variables):
-                    if len(changed) >= MAX_CHANGED_VARIABLE_ENTRIES:
-                        truncated_variables = True
-                        break
-                    changed.append({"node": node, "variable": name, "value": variables[name]})
-                if truncated_variables:
+            if not isinstance(variables, dict):
+                continue
+            for name in sorted(variables, key=str):
+                if len(changed) >= MAX_CHANGED_VARIABLE_ENTRIES:
+                    variables_truncated = True
                     break
-        if truncated_variables:
-            break
-    if truncated_variables and changed:
+                item: dict[str, Any] = {
+                    "node": node,
+                    "variable": str(name)[:MAX_VARIABLE_NAME_CHARS],
+                }
+                if len(str(name)) > MAX_VARIABLE_NAME_CHARS:
+                    item["name_truncated"] = True
+                changed.append(item)
+    if variables_truncated and changed:
         changed[-1]["truncated"] = True
 
     evidence["changed_variables"] = changed
-    evidence["actions"] = actions[:MAX_ACTIONS]
-    evidence["actions_truncated"] = len(actions) > MAX_ACTIONS
-    evidence["errors"] = errors[:MAX_ERRORS]
-    evidence["errors_truncated"] = len(errors) > MAX_ERRORS
+    evidence["variables_truncated"] = variables_truncated
+    evidence["actions"] = actions
+    evidence["actions_truncated"] = actions_truncated
+    evidence["errors"] = errors
+    evidence["errors_truncated"] = error_count > MAX_ERRORS
 
 
 def _project_evidence(domain: str, item_id: str, detail: dict[str, Any]) -> dict[str, Any]:
-    """Build the redacted per-run projection from one ``trace/get`` result.
+    """Build the value-free per-run projection from one ``trace/get`` result.
 
     Args:
         domain: Canonical trace domain.
@@ -216,17 +309,22 @@ def _project_evidence(domain: str, item_id: str, detail: dict[str, Any]) -> dict
         detail: The ``trace/get`` result payload.
 
     Returns:
-        A bounded projection without raw trace, config, or variable dumps.
+        A bounded projection without raw trace, config, variable values, or
+        error text.
+
+    Raises:
+        _TraceFailure: The payload does not have the official shape.
     """
     timestamp = detail.get("timestamp")
-    if isinstance(timestamp, dict):
-        start = timestamp.get("start")
-        finish = timestamp.get("finish")
-    else:
-        start = timestamp if isinstance(timestamp, str) else None
-        finish = start
+    if not isinstance(timestamp, dict):
+        raise _TraceFailure("TRACE_MALFORMED", "returned an unexpected timestamp shape")
+    start = _parse_start(timestamp.get("start"))
+    finish_value = timestamp.get("finish")
+    if start is None or (finish_value is not None and _parse_start(finish_value) is None):
+        raise _TraceFailure("TRACE_MALFORMED", "returned an unexpected timestamp shape")
+    finish = _parse_start(finish_value)
     context = detail.get("context")
-    context_ids = (
+    context_ids: dict[str, Any] = (
         {
             "id": context.get("id"),
             "parent_id": context.get("parent_id"),
@@ -235,19 +333,247 @@ def _project_evidence(domain: str, item_id: str, detail: dict[str, Any]) -> dict
         if isinstance(context, dict)
         else {"id": None, "parent_id": None, "user_id": None}
     )
+    run_error = detail.get("error")
     evidence: dict[str, Any] = {
         "domain": domain,
         "item_id": item_id,
-        "run_id": detail.get("run_id"),
-        "state": detail.get("state"),
-        "script_execution": detail.get("script_execution"),
-        "last_step": detail.get("last_step"),
-        "timestamp": {"start": start, "finish": finish},
+        "run_id": _text_field(detail, "run_id"),
+        "state": _text_field(detail, "state"),
+        "script_execution": _text_field(detail, "script_execution"),
+        "last_step": _text_field(detail, "last_step"),
+        "timestamp": {
+            "start": start.isoformat(),
+            "finish": finish.isoformat() if finish is not None else None,
+        },
         "context": context_ids,
+        "not_triggered": detail.get("not_triggered") is True,
         "trigger": _bounded_trigger(detail.get("trigger")),
+        "run_error_type": _error_type(run_error) if run_error is not None else None,
     }
     _summarize_trace_nodes(detail, evidence)
     return evidence
+
+
+def _matching_summaries(trace_list: Any, domain: str, item_id: str) -> list[dict[str, Any]]:
+    """Validate ``trace/list`` entries and keep the ones that name the requested item."""
+    if not isinstance(trace_list, list):
+        raise _TraceFailure("TRACE_MALFORMED", "trace/list returned an unexpected shape")
+    if len(trace_list) > MAX_TRACE_LIST_ENTRIES:
+        raise _TraceFailure(
+            "TRACE_OVERSIZED",
+            f"trace/list exceeds the {MAX_TRACE_LIST_ENTRIES}-entry bound",
+        )
+    matching: list[dict[str, Any]] = []
+    for entry in trace_list:
+        if not isinstance(entry, dict):
+            raise _TraceFailure("TRACE_MALFORMED", "trace/list entry is not an object")
+        entry_run_id = entry.get("run_id")
+        entry_item_id = entry.get("item_id")
+        entry_domain = entry.get("domain")
+        if not isinstance(entry_run_id, str) or not entry_run_id:
+            raise _TraceFailure("TRACE_MALFORMED", "trace/list entry lacks a run_id")
+        if not isinstance(entry_item_id, str) or not isinstance(entry_domain, str):
+            raise _TraceFailure("TRACE_MALFORMED", "trace/list entry lacks identity fields")
+        if entry_item_id != item_id or entry_domain != domain:
+            continue
+        matching.append(entry)
+    return matching
+
+
+def _select_runs(
+    matching: list[dict[str, Any]],
+    run_id: str | None,
+    domain: str,
+    item_id: str,
+    hours: int,
+    limit: int,
+    window_start: datetime,
+) -> tuple[list[dict[str, Any]], int]:
+    """Select the runs to read.
+
+    Returns:
+        The selected summaries and the number of runs retained in the window.
+    """
+    if run_id is not None:
+        selected = [entry for entry in matching if entry["run_id"] == run_id]
+        if not selected:
+            raise _TraceFailure(
+                "TRACE_NOT_RETAINED",
+                f"run {run_id!r} is not retained for {domain}.{item_id}",
+                suggestion="omit run_id to list recently retained runs",
+            )
+        return selected, len(matching)
+
+    in_window: list[tuple[datetime, str, dict[str, Any]]] = []
+    for entry in matching:
+        timestamp = entry.get("timestamp")
+        parsed = _parse_start(timestamp.get("start")) if isinstance(timestamp, dict) else None
+        if parsed is None:
+            raise _TraceFailure(
+                "TRACE_MALFORMED", "trace/list entry has no official start timestamp"
+            )
+        if parsed >= window_start:
+            in_window.append((parsed, str(entry["run_id"]), entry))
+    in_window.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    selected = [entry for _ts, _rid, entry in in_window[:limit]]
+    if not selected:
+        raise _TraceFailure(
+            "TRACE_NOT_RETAINED",
+            f"no {domain} runs for {item_id!r} are retained in the last {hours} hours",
+            suggestion=(
+                "traces are retained only for recent executions; widen "
+                "the window or trigger the automation once"
+            ),
+        )
+    return selected, len(in_window)
+
+
+def _read_details(
+    session: HaWebSocketSession,
+    domain: str,
+    item_id: str,
+    run_id: str | None,
+    selected: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], int]:
+    """Read and project every selected run inside the still-open session.
+
+    Args:
+        session: The authenticated session; it stays open for every request.
+        domain: Canonical trace domain.
+        item_id: Exact configuration identifier.
+        run_id: The explicit run identifier when one was requested.
+        selected: Summaries chosen by :func:`_select_runs`.
+
+    Returns:
+        The evidence items and the number of runs that could not be read.
+
+    Raises:
+        _TraceFailure: An explicit run failed, or no selected run could be read.
+    """
+    evidence_items: list[dict[str, Any]] = []
+    skipped = 0
+    first_failure: str | None = None
+    for entry in selected:
+        run_id_value = str(entry["run_id"])
+        try:
+            detail_raw = session.request(
+                "trace/get", {"domain": domain, "item_id": item_id, "run_id": run_id_value}
+            )
+            if not isinstance(detail_raw, dict):
+                raise _TraceFailure("TRACE_MALFORMED", "returned an unexpected shape")
+            if (
+                detail_raw.get("domain") != domain
+                or detail_raw.get("item_id") != item_id
+                or detail_raw.get("run_id") != run_id_value
+            ):
+                raise _TraceFailure("TRACE_MALFORMED", "returned an unexpected shape")
+            evidence_items.append(_project_evidence(domain, item_id, detail_raw))
+        except WebSocketTransportError as exc:
+            failure = _transport_failure(exc)
+            failure.message = f"trace/get for run {run_id_value!r} failed"
+        except _TraceFailure as exc:
+            failure = exc
+            failure.message = f"trace/get for run {run_id_value!r} {failure.message}"
+        else:
+            continue
+        if run_id is not None:
+            raise failure
+        skipped += 1
+        if first_failure is None:
+            first_failure = failure.code
+    if not evidence_items and first_failure is not None:
+        raise _TraceFailure(
+            first_failure,
+            "no selected trace could be retrieved",
+            suggestion=(
+                "verify the token belongs to an administrator user"
+                if first_failure == "TRACE_UNAUTHORIZED"
+                else "verify Home Assistant connectivity and retry"
+            ),
+        )
+    return evidence_items, skipped
+
+
+def _build_response(
+    *,
+    domain: str,
+    item_id: str,
+    run_id: str | None,
+    hours: int,
+    now: datetime,
+    window_start: datetime,
+    ha_version: str,
+    runs_in_window: int,
+    evidence_items: list[dict[str, Any]],
+    skipped: int,
+) -> dict[str, Any]:
+    """Assemble the public response and the stable evidence identity.
+
+    Request-time metadata (the requested window and the retention counts that
+    depend on it) is reported but kept out of the digest, so two reads of the
+    same retained runs at different times share one ``evidence_digest``.
+    """
+    observed_windows = [
+        evidence["timestamp"]["start"]
+        for evidence in evidence_items
+        if evidence["timestamp"]["start"]
+    ]
+    response: dict[str, Any] = {
+        "source": {
+            "kind": "HA_WEBSOCKET_TRACE_API",
+            "endpoints": ["config/get", "trace/list", "trace/get"],
+        },
+        "authority": {
+            "required_scope": "administrator",
+            "llat_authenticated": True,
+            "note": (
+                "requires an administrator long-lived access token; "
+                "non-administrative authority fails closed"
+            ),
+        },
+        "domain": domain,
+        "item_id": item_id,
+        "selected_run_ids": [evidence["run_id"] for evidence in evidence_items],
+        "requested_utc_window": {
+            "start_utc": window_start.isoformat(),
+            "end_utc": now.isoformat(),
+            "hours": hours,
+        },
+        "covered_utc_window": {
+            "start_utc": min(observed_windows) if observed_windows else None,
+            "end_utc": max(observed_windows) if observed_windows else None,
+            "observed_runs": len(evidence_items),
+            "completeness": "RETAINED_TRACES_ONLY",
+        },
+        "ha_version": ha_version,
+        "retention": {
+            "source": "HA_TRACE_STORAGE",
+            "completeness": "RETAINED_TRACES_ONLY",
+            "matching_runs_in_window": runs_in_window,
+            "omitted_runs": max(0, runs_in_window - len(evidence_items)),
+            "skipped_unavailable_runs": skipped,
+        },
+        "evidence": evidence_items,
+    }
+    if run_id is not None:
+        response["run_id"] = run_id
+    identity: dict[str, Any] = {
+        "schema": EVIDENCE_IDENTITY_SCHEMA,
+        "domain": domain,
+        "item_id": item_id,
+        "requested_run_id": run_id,
+        "ha_version": ha_version,
+        "evidence": evidence_items,
+    }
+    response["evidence_digest"] = (
+        "sha256:"
+        + hashlib.sha256(
+            json.dumps(identity, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode(
+                "utf-8"
+            )
+        ).hexdigest()
+    )
+    return response
 
 
 def _do_get_automation_execution_evidence(
@@ -261,6 +587,9 @@ def _do_get_automation_execution_evidence(
 ) -> str:
     """Collect bounded execution evidence for one automation or script item.
 
+    One WebSocket session stays open from authentication through the last
+    ``trace/get`` and is closed on every terminal path.
+
     Args:
         domain: Trace domain, 'automation' or 'script'.
         item_id: Exact configuration identifier.
@@ -271,7 +600,7 @@ def _do_get_automation_execution_evidence(
         ha_token: Administrator long-lived access token.
 
     Returns:
-        JSON string with a success flag, the redacted projection, and a
+        JSON string with a success flag, the value-free projection, and a
         stable evidence digest, or a structured classified error.
     """
     if not ha_url or not ha_token:
@@ -289,211 +618,47 @@ def _do_get_automation_execution_evidence(
     window_start = now - timedelta(hours=hours)
     session: HaWebSocketSession | None = None
     try:
-        try:
-            session = _open_session(ha_url, ha_token)
-            config_result = session.request("config/get")
-            trace_list = session.request("trace/list", {"domain": domain})
-        except WebSocketTransportError as exc:
-            code = _classify_transport_error(exc)
-            return _error(
-                code,
-                "Home Assistant rejected the trace request",
-                suggestion=(
-                    "verify the token belongs to an administrator user"
-                    if code == "TRACE_UNAUTHORIZED"
-                    else "verify Home Assistant connectivity and retry"
-                ),
-            )
-        finally:
-            if session is not None:
-                session.close()
-
+        session = _open_session(ha_url, ha_token)
+        config_result = session.request("config/get")
         if (
             not isinstance(config_result, dict)
             or not isinstance(config_result.get("version"), str)
-            or not config_result.get("version")
+            or not config_result["version"]
         ):
-            return _error("TRACE_MALFORMED", "config/get returned an unexpected shape")
-        ha_version = str(config_result["version"])
-
-        if not isinstance(trace_list, list):
-            return _error("TRACE_MALFORMED", "trace/list returned an unexpected shape")
-        if len(trace_list) > MAX_TRACE_LIST_ENTRIES:
-            return _error(
-                "TRACE_OVERSIZED",
-                f"trace/list exceeds the {MAX_TRACE_LIST_ENTRIES}-entry bound",
-            )
-        matching: list[dict[str, Any]] = []
-        for entry in trace_list:
-            if not isinstance(entry, dict):
-                return _error("TRACE_MALFORMED", "trace/list entry is not an object")
-            entry_run_id = entry.get("run_id")
-            entry_item_id = entry.get("item_id")
-            entry_domain = entry.get("domain")
-            if not isinstance(entry_run_id, str) or not entry_run_id:
-                return _error("TRACE_MALFORMED", "trace/list entry lacks a run_id")
-            if not isinstance(entry_item_id, str) or not isinstance(entry_domain, str):
-                return _error("TRACE_MALFORMED", "trace/list entry lacks identity fields")
-            if entry_item_id != item_id or entry_domain != domain:
-                continue
-            matching.append(entry)
-
-        selected: list[dict[str, Any]]
-        if run_id is not None:
-            selected = [entry for entry in matching if entry["run_id"] == run_id]
-            if not selected:
-                return _error(
-                    "TRACE_NOT_RETAINED",
-                    f"run {run_id!r} is not retained for {domain}.{item_id}",
-                    suggestion="omit run_id to list recently retained runs",
-                )
-        else:
-            in_window: list[tuple[datetime, str, dict[str, Any]]] = []
-            for entry in matching:
-                parsed = _parse_ts(entry.get("timestamp"))
-                if parsed is None or parsed < window_start:
-                    continue
-                in_window.append((parsed, entry["run_id"], entry))
-            in_window.sort(key=lambda item: (item[0], item[1]), reverse=True)
-            selected = [entry for _ts, _rid, entry in in_window[:limit]]
-            if not selected:
-                return _error(
-                    "TRACE_NOT_RETAINED",
-                    f"no {domain} runs for {item_id!r} are retained in the last {hours} hours",
-                    suggestion=(
-                        "traces are retained only for recent executions; widen "
-                        "the window or trigger the automation once"
-                    ),
-                )
-
-        evidence_items: list[dict[str, Any]] = []
-        skipped = 0
-        first_failure: str | None = None
-        if session is None:
-            return _error("TRACE_UNAVAILABLE", "Home Assistant session was closed")
-        for entry in selected:
-            run_id_value = entry["run_id"]
-            try:
-                detail_raw = session.request(
-                    "trace/get", {"domain": domain, "item_id": item_id, "run_id": run_id_value}
-                )
-            except WebSocketTransportError as exc:
-                code = _classify_transport_error(exc)
-                if run_id is not None:
-                    return _error(
-                        code,
-                        f"trace/get for run {run_id_value!r} failed",
-                        suggestion=(
-                            "verify the token belongs to an administrator user"
-                            if code == "TRACE_UNAUTHORIZED"
-                            else "verify Home Assistant connectivity and retry"
-                        ),
-                    )
-                skipped += 1
-                if first_failure is None:
-                    first_failure = code
-                continue
-            if not isinstance(detail_raw, dict) or detail_raw.get("run_id") != run_id_value:
-                code = "TRACE_MALFORMED"
-                if run_id is not None:
-                    return _error(
-                        code,
-                        f"trace/get for run {run_id_value!r} returned an unexpected shape",
-                    )
-                skipped += 1
-                if first_failure is None:
-                    first_failure = code
-                continue
-            evidence_items.append(_project_evidence(domain, item_id, detail_raw))
-
-        if not evidence_items:
-            code = first_failure or "TRACE_UNAVAILABLE"
-            return _error(
-                code,
-                "no selected trace could be retrieved",
-                suggestion=(
-                    "verify the token belongs to an administrator user"
-                    if code == "TRACE_UNAUTHORIZED"
-                    else "verify Home Assistant connectivity and retry"
-                ),
-            )
-
-        observed_windows = [
-            evidence["timestamp"]["start"]
-            for evidence in evidence_items
-            if evidence["timestamp"]["start"]
-        ]
-        response: dict[str, Any] = {
-            "source": {
-                "kind": "HA_WEBSOCKET_TRACE_API",
-                "endpoints": ["config/get", "trace/list", "trace/get"],
-            },
-            "authority": {
-                "required_scope": "administrator",
-                "llat_authenticated": True,
-                "note": (
-                    "requires an administrator long-lived access token; "
-                    "non-administrative authority fails closed"
-                ),
-            },
-            "domain": domain,
-            "item_id": item_id,
-            "selected_run_ids": [evidence["run_id"] for evidence in evidence_items],
-            "requested_utc_window": {
-                "start_utc": window_start.isoformat(),
-                "end_utc": now.isoformat(),
-                "hours": hours,
-            },
-            "covered_utc_window": {
-                "start_utc": min(observed_windows) if observed_windows else None,
-                "end_utc": max(observed_windows) if observed_windows else None,
-                "observed_runs": len(evidence_items),
-                "completeness": "RETAINED_TRACES_ONLY",
-            },
-            "ha_version": ha_version,
-            "retention": {
-                "source": "HA_TRACE_STORAGE",
-                "completeness": "RETAINED_TRACES_ONLY",
-                "matching_runs_in_window": len(matching)
-                if run_id is not None
-                else sum(
-                    1
-                    for entry in matching
-                    if (_ts := _parse_ts(entry.get("timestamp"))) is not None
-                    and _ts >= window_start
-                ),
-                "omitted_runs": max(
-                    0,
-                    (
-                        len(matching)
-                        if run_id is not None
-                        else sum(
-                            1
-                            for entry in matching
-                            if (_ts := _parse_ts(entry.get("timestamp"))) is not None
-                            and _ts >= window_start
-                        )
-                    )
-                    - len(evidence_items),
-                ),
-                "skipped_unavailable_runs": skipped,
-            },
-            "evidence": evidence_items,
-        }
-        if run_id is not None:
-            response["run_id"] = run_id
-        response["evidence_digest"] = (
-            "sha256:"
-            + hashlib.sha256(
-                json.dumps(
-                    response, sort_keys=True, separators=(",", ":"), ensure_ascii=False
-                ).encode("utf-8")
-            ).hexdigest()
+            raise _TraceFailure("TRACE_MALFORMED", "config/get returned an unexpected shape")
+        # Home Assistant scopes trace/list to one item; a domain-wide list would let
+        # unrelated automations push the response past the entry bound.
+        trace_list = session.request("trace/list", {"domain": domain, "item_id": item_id})
+        matching = _matching_summaries(trace_list, domain, item_id)
+        selected, runs_in_window = _select_runs(
+            matching, run_id, domain, item_id, hours, limit, window_start
         )
-        return _success_response(response)
+        evidence_items, skipped = _read_details(session, domain, item_id, run_id, selected)
+        return _success_response(
+            _build_response(
+                domain=domain,
+                item_id=item_id,
+                run_id=run_id,
+                hours=hours,
+                now=now,
+                window_start=window_start,
+                ha_version=str(config_result["version"]),
+                runs_in_window=runs_in_window,
+                evidence_items=evidence_items,
+                skipped=skipped,
+            )
+        )
+    except WebSocketTransportError as exc:
+        failure = _transport_failure(exc)
+        return _error(failure.code, failure.message, suggestion=failure.suggestion)
+    except _TraceFailure as failure:
+        return _error(failure.code, failure.message, suggestion=failure.suggestion)
     except Exception as exc:
         _logger.warning("trace evidence collection failed: %s", type(exc).__name__)
         return _error("TRACE_UNAVAILABLE", f"trace collection failed: {type(exc).__name__}")
+    finally:
+        if session is not None:
+            session.close()
 
 
 def register_traces_tools(mcp: Any, ha_url: str, ha_token: str) -> None:
@@ -506,7 +671,7 @@ def register_traces_tools(mcp: Any, ha_url: str, ha_token: str) -> None:
     """
 
     @mcp.tool()
-    async def get_automation_execution_evidence(
+    def get_automation_execution_evidence(
         domain: str,
         item_id: str,
         run_id: str | None = None,
@@ -518,10 +683,14 @@ def register_traces_tools(mcp: Any, ha_url: str, ha_token: str) -> None:
         Uses only the official authenticated Home Assistant WebSocket trace
         API. Requires an administrator long-lived access token; lower
         authority fails closed. Returns a small redacted projection per
-        retained run (state, timestamps, context IDs, trigger, bounded
-        changed-variable/action/error summaries) plus a stable evidence
-        digest. The raw trace, automation/script configuration, and private
-        variables are never returned.
+        retained run (state, timestamps, context IDs, trigger description,
+        changed-variable names, action nodes, and error types) plus a stable
+        evidence digest. The raw trace, automation/script configuration,
+        changed-variable values, and error text are never returned.
+
+        The callback is synchronous on purpose: the operation registry runs
+        it on the bounded worker path, so WebSocket round trips never block
+        the server event loop.
 
         Args:
             domain: Trace domain, 'automation' or 'script'.
