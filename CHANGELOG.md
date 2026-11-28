@@ -16,6 +16,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+- Hostname resolution releases the same bounded semaphore it acquired, preventing resolver work that outlives its caller from corrupting another request's capacity accounting.
+
 ## [2.4.0] - 2026-11-27
 
 ### Added
