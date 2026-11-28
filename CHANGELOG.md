@@ -16,6 +16,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- Log analysis (`analyze_log_errors`, `get_log_insights`, `get_log_timeline`) shares one bounded evidence contract: raw ERROR/WARNING counts and pattern counts are comparable across the three tools, every result carries a stable evidence digest, and an unchanged source replays the same receipt. `boot_generation` is the digest of the startup marker, so another record of the same boot leaves it unchanged while `excerpt_sha256` tracks the content revision. Each result reports two distinct windows: `covered_utc_window`, the UTC interval spanned by the dated source lines, and `sighting_utc_span`, the interval between the first and last ERROR/WARNING sighting.
+
+### Fixed
+- Rolling-hour windows are computed from elapsed UTC time, so a window that crosses a daylight-saving transition keeps its requested length, and an open-ended window is no longer reported as complete when the log starts after the requested bound.
+- A local time that is skipped or occurs twice in the source timezone no longer receives a silently chosen UTC instant: a requested window or sighting span that depends on it is reported as unverified.
+
 ## [2.4.0] - 2026-11-27
 
 ### Added
