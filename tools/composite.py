@@ -852,6 +852,57 @@ def _read_root_audit_yaml(
     return records, "SCANNED" if complete else "PARTIAL"
 
 
+def _blueprint_inputs_with_defaults(declared: Any, supplied: dict[str, Any]) -> dict[str, Any]:
+    """Resolve the inputs a blueprint instance effectively uses.
+
+    Mirrors Home Assistant: a value under ``blueprint.input`` that is a section
+    contributes the inputs of its own ``input`` mapping, and an input the
+    instance does not supply takes its declared ``default``.
+
+    Args:
+        declared: The ``blueprint.input`` mapping of the blueprint.
+        supplied: The ``input`` mapping of the instance.
+
+    Returns:
+        The supplied inputs extended with the declared defaults.
+    """
+    effective: dict[str, Any] = dict(supplied)
+    if not isinstance(declared, dict):
+        return effective
+    flattened: dict[str, Any] = {}
+    for name, value in declared.items():
+        section = value.get("input") if isinstance(value, dict) and value else None
+        if isinstance(section, dict):
+            flattened.update(section)
+        else:
+            flattened[name] = value
+    for name, spec in flattened.items():
+        if name not in effective and isinstance(spec, dict) and "default" in spec:
+            effective[name] = spec["default"]
+    return effective
+
+
+def _has_unresolved_input(value: Any) -> bool:
+    """Return whether a resolved blueprint still contains ``!input`` placeholders.
+
+    Args:
+        value: A blueprint record after its inputs were substituted.
+
+    Returns:
+        True when at least one placeholder was not substituted.
+    """
+    if isinstance(value, str):
+        return value.startswith("!input ")
+    if isinstance(value, dict):
+        return any(
+            (isinstance(key, str) and key.startswith("!input ")) or _has_unresolved_input(item)
+            for key, item in value.items()
+        )
+    if isinstance(value, list):
+        return any(_has_unresolved_input(item) for item in value)
+    return False
+
+
 def _collect_blueprint_references(
     config_path: str,
     instances: list[dict[str, Any]],
@@ -892,22 +943,22 @@ def _collect_blueprint_references(
         if not isinstance(blueprint, dict):
             complete = False
             continue
-        inputs = use_blueprint.get("input", {})
-        if not isinstance(inputs, dict):
-            inputs = {}
+        supplied = use_blueprint.get("input", {})
+        if not isinstance(supplied, dict):
+            supplied = {}
         metadata = blueprint.get("blueprint", {})
-        if isinstance(metadata, dict):
-            input_specs = metadata.get("inputs", {})
-            if isinstance(input_specs, dict):
-                for input_name, spec in input_specs.items():
-                    if input_name in inputs or not isinstance(spec, dict) or "default" not in spec:
-                        continue
-                    inputs = {**inputs, input_name: spec["default"]}
+        inputs = _blueprint_inputs_with_defaults(
+            metadata.get("input") if isinstance(metadata, dict) else None, supplied
+        )
         resolved_blueprint = {
             key: _deep_substitute_inputs(value, inputs)
             for key, value in blueprint.items()
             if key != "blueprint"
         }
+        if _has_unresolved_input(resolved_blueprint):
+            # An input the instance does not supply and the blueprint does not
+            # default leaves the references of this instance unknown.
+            complete = False
         records.append(resolved_blueprint)
     return records, "SCANNED" if complete else "PARTIAL"
 
@@ -1509,16 +1560,31 @@ def _without_dynamic_strings(data: Any, memo: dict[int, Any] | None = None) -> A
 
 
 def _collect_dynamic_references(
-    data: Any, found: set[str], visited: set[int] | None = None
+    data: Any,
+    found: set[str],
+    visited: set[int] | None = None,
+    unresolved: list[str] | None = None,
 ) -> None:
     """Collect references that require runtime Jinja evaluation.
 
     Each container is visited once per object identity, so a shared alias node
     is scanned once and a reference cycle stops where it started.
+
+    Args:
+        data: Parsed configuration value.
+        found: Set receiving every literal entity id read from a template.
+        visited: Identities of the containers already visited.
+        unresolved: List receiving each template expression from which no
+            literal entity id could be read, such as one that computes it.
     """
     if isinstance(data, str):
         if "{{" in data or "{%" in data:
-            _extract_entities_recursive({"entity_id": data}, found)
+            literals: set[str] = set()
+            _extract_entities_recursive({"entity_id": data}, literals)
+            if literals:
+                found.update(literals)
+            elif unresolved is not None:
+                unresolved.append(data)
     elif isinstance(data, (list, dict)):
         known = set() if visited is None else visited
         node_id = id(data)
@@ -1527,7 +1593,52 @@ def _collect_dynamic_references(
         known.add(node_id)
         children = data if isinstance(data, list) else data.values()
         for child in children:
-            _collect_dynamic_references(child, found, known)
+            _collect_dynamic_references(child, found, known, unresolved)
+
+
+def _extract_entities_key_references(data: Any, found: set[str]) -> None:
+    """Collect entity ids listed under an ``entities`` key.
+
+    Home Assistant names the targets of a scene, and of a group defined inside a
+    package, under ``entities`` rather than ``entity_id``, so the shared static
+    extractor does not see them. The caller passes template strings blanked.
+
+    Args:
+        data: Parsed configuration value.
+        found: Set receiving every listed entity id.
+    """
+    pattern = re.compile(r"\b[a-z][a-z0-9_]*\.[a-z0-9_]+\b")
+    visited: set[int] = set()
+
+    def read(value: Any) -> None:
+        entries = value if isinstance(value, list) else [value]
+        for entry in entries:
+            if isinstance(entry, str):
+                found.update(pattern.findall(entry))
+            elif isinstance(entry, dict):
+                named = entry.get("entity")
+                if isinstance(named, str):
+                    found.update(pattern.findall(named))
+                else:
+                    found.update(pattern.findall(" ".join(str(k) for k in entry)))
+
+    def walk(node: Any) -> None:
+        if not isinstance(node, (dict, list)):
+            return
+        identity = id(node)
+        if identity in visited:
+            return
+        visited.add(identity)
+        if isinstance(node, dict):
+            for key, value in node.items():
+                if key == "entities":
+                    read(value)
+                walk(value)
+        else:
+            for item in node:
+                walk(item)
+
+    walk(data)
 
 
 def _extract_dashboard_entities(data: Any, found: set[str]) -> None:
@@ -1618,6 +1729,21 @@ def _owner_evidence_sources(reasons: list[str]) -> list[str]:
     return sorted(sources)
 
 
+def _configured_source_coverage(base: str, complete: bool) -> str:
+    """Merge the coverage of a root file with the same key in configuration.yaml.
+
+    Args:
+        base: Coverage status of the conventional root file.
+        complete: Whether the value under the configuration key resolved completely.
+
+    Returns:
+        The worse of the two statuses; a root file that could not be read keeps it.
+    """
+    if base not in {"SCANNED", "NOT_PRESENT"}:
+        return base
+    return "SCANNED" if complete else "PARTIAL"
+
+
 def _do_audit_config_orphans(
     config_path: str,
     ha_url: str,
@@ -1646,24 +1772,55 @@ def _do_audit_config_orphans(
         scripts, scripts_coverage = _read_root_audit_yaml(config_path, "scripts.yaml", mapping=True)
         scenes, scenes_coverage = _read_root_audit_yaml(config_path, "scenes.yaml", mapping=False)
         configuration, configuration_coverage = _read_configuration_root(config_path)
+        root = Path(config_path).resolve()
         if isinstance(configuration, dict) and "automation" in configuration:
-            root = Path(config_path).resolve()
-            configured_automations, configured_complete = _resolve_package_data(
+            configured, configured_complete = _resolve_package_data(
                 configuration["automation"],
                 root,
                 root,
                 {(root / "configuration.yaml").resolve()},
                 0,
             )
-            if isinstance(configured_automations, list):
-                automations.extend(configured_automations)
-            elif configured_automations is not None:
+            if isinstance(configured, list):
+                automations.extend(configured)
+            elif configured is not None:
                 configured_complete = False
-            automations_coverage = (
-                "SCANNED"
-                if automations_coverage == "SCANNED" and configured_complete
-                else "PARTIAL"
+            automations_coverage = _configured_source_coverage(
+                automations_coverage, configured_complete
             )
+
+        configured_script_ids: frozenset[str] = frozenset()
+        if isinstance(configuration, dict) and "script" in configuration:
+            # Scripts can be defined inline or included from any file, so the
+            # conventional scripts.yaml alone does not cover this source class.
+            configured, configured_complete = _resolve_package_data(
+                configuration["script"],
+                root,
+                root,
+                {(root / "configuration.yaml").resolve()},
+                0,
+            )
+            if isinstance(configured, dict):
+                scripts.extend(configured.values())
+                configured_script_ids = _collect_definition_ids([configured], by_key=True)
+            elif configured is not None:
+                configured_complete = False
+            scripts_coverage = _configured_source_coverage(scripts_coverage, configured_complete)
+
+        if isinstance(configuration, dict) and "scene" in configuration:
+            configured, configured_complete = _resolve_package_data(
+                configuration["scene"],
+                root,
+                root,
+                {(root / "configuration.yaml").resolve()},
+                0,
+            )
+            if isinstance(configured, list):
+                scenes.extend(configured)
+            elif configured is not None:
+                configured_complete = False
+            scenes_coverage = _configured_source_coverage(scenes_coverage, configured_complete)
+
         packages, packages_coverage = _collect_package_records(config_path, configuration)
         templates, templates_coverage = _collect_template_records(config_path, configuration)
         dashboards, dashboards_coverage = _collect_dashboard_records(config_path, configuration)
@@ -1710,6 +1867,7 @@ def _do_audit_config_orphans(
 
         referenced: set[str] = set()
         dynamic_references: set[str] = set()
+        unresolved_templates: list[str] = []
         all_audit_sources = [
             automations,
             scripts,
@@ -1722,8 +1880,12 @@ def _do_audit_config_orphans(
         ]
         for source in all_audit_sources:
             for item in source:
-                _extract_entities_recursive(_without_dynamic_strings(item), referenced)
-                _collect_dynamic_references(item, dynamic_references)
+                static_item = _without_dynamic_strings(item)
+                _extract_entities_recursive(static_item, referenced)
+                _extract_entities_key_references(static_item, referenced)
+                _collect_dynamic_references(
+                    item, dynamic_references, unresolved=unresolved_templates
+                )
         _extract_dashboard_entities(dashboards, referenced)
 
         orphan_entities = sorted(entity_ids - referenced)
@@ -1800,8 +1962,12 @@ def _do_audit_config_orphans(
             # definition ids are read from the source itself.
             script_ids = _read_root_mapping_ids(config_path, "scripts.yaml")
             if script_ids is not None:
-                defined_ids["script"] = script_ids | _collect_definition_ids(
-                    [package.get("script") for package in packages], by_key=True
+                defined_ids["script"] = (
+                    configured_script_ids
+                    | script_ids
+                    | _collect_definition_ids(
+                        [package.get("script") for package in packages], by_key=True
+                    )
                 )
 
         entry_states: dict[str, str] | None = None
@@ -1817,7 +1983,9 @@ def _do_audit_config_orphans(
             "templates": templates_coverage,
             "dashboards_ui": dashboards_coverage,
             "blueprint_instances": blueprint_coverage,
-            "dynamic_references": "UNRESOLVED" if dynamic_references else "NONE",
+            "dynamic_references": (
+                "UNRESOLVED" if dynamic_references or unresolved_templates else "NONE"
+            ),
         }
         static_coverage = {
             key: status for key, status in reference_coverage.items() if key != "dynamic_references"
@@ -1825,13 +1993,24 @@ def _do_audit_config_orphans(
         source_scan_complete = all(
             status in {"SCANNED", "NOT_PRESENT"} for status in static_coverage.values()
         )
-        reference_coverage_complete = source_coverage_complete(
-            static_coverage, sorted(dynamic_references)
+        # A template that computes its entity id cannot be resolved, so it makes
+        # the scan incomplete like any other unresolved source.
+        reference_coverage_complete = (
+            source_coverage_complete(static_coverage, sorted(dynamic_references))
+            and not unresolved_templates
         )
+        classifier_coverage: dict[str, str] = dict(static_coverage)
+        if unresolved_templates:
+            classifier_coverage["dynamic_references"] = "UNRESOLVED"
         if not reference_coverage_complete:
             warnings.append(
                 "Reference scan is incomplete: candidates are not proven orphans "
                 "and MUST NOT authorize deletion or destructive cleanup"
+            )
+        if unresolved_templates:
+            warnings.append(
+                f"{len(unresolved_templates)} template expression(s) hold no literal entity "
+                "id and could not be resolved; no registry orphan is evidenced"
             )
         observed_at = datetime.now(UTC).isoformat()
         source_identity = str(Path(config_path).resolve())
@@ -1877,7 +2056,7 @@ def _do_audit_config_orphans(
                 devices_by_id,
                 referenced,
                 dynamic_unresolved,
-                static_coverage,
+                classifier_coverage,
                 entry_states,
                 RuntimeEvidence(
                     states=states_by_id if states_api_ok else None,
@@ -1983,6 +2162,28 @@ def _do_audit_config_orphans(
                     }
                 )
 
+        if unresolved_templates:
+            findings.append(
+                {
+                    "finding_id": stable_finding_id(
+                        INSUFFICIENT_COVERAGE, "dynamic_references", "source"
+                    ),
+                    "class": INSUFFICIENT_COVERAGE,
+                    "subject": "dynamic_references",
+                    "owner": {"kind": "source", "owner_id": "dynamic_references"},
+                    "checked_sources": checked_sources,
+                    "coverage": {
+                        "status": "INCOMPLETE",
+                        "sources": static_coverage,
+                        "reasons": ["TEMPLATE_WITHOUT_LITERAL_ENTITY_ID"],
+                    },
+                    "unresolved_template_count": len(unresolved_templates),
+                    "source_generation": generation,
+                    "registry_generation": registry_generation,
+                    "observed_at_utc": observed_at,
+                }
+            )
+
         return {
             "reference_evidence_class": (
                 REGISTRY_ORPHAN_EVIDENCED if evidenced_entities else REFERENCE_CANDIDATE
@@ -2004,6 +2205,7 @@ def _do_audit_config_orphans(
             "findings_truncated": len(findings) > 500,
             "dynamic_unresolved_references": dynamic_unresolved[:100],
             "dynamic_unresolved_count": len(dynamic_references),
+            "unresolved_template_count": len(unresolved_templates),
             "no_consumers_proven": bool(evidenced_entities),
             "reference_source_coverage": reference_coverage,
             "source_scan_complete": source_scan_complete,
@@ -2213,6 +2415,8 @@ def register_composite_tools(  # type: ignore[no-untyped-def]
               incomplete, or contradicted by a live entity
             - reference_coverage_complete: False when any required source or dynamic reference
               is unresolved; no entity is then evidenced
+            - unresolved_template_count: template expressions from which no literal entity id
+              could be read; any such expression keeps the whole scan incomplete
             - runtime_evidence: freshness of the states and config-entry reads behind the owner
               evidence; re-read both before acting on a finding
             - never_triggered_automations: automations with no last_triggered

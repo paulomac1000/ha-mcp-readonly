@@ -208,6 +208,13 @@ def test_dynamic_reference_blocks_complete_coverage():
     assert source_coverage_complete(COVERAGE, []) is True
 
 
+def test_unresolved_dynamic_source_blocks_complete_coverage():
+    # The audit reports an unresolved dynamic-reference source class when a
+    # template computes its entity id; that class blocks every stronger verdict.
+    assert source_coverage_complete({**COVERAGE, "dynamic_references": "UNRESOLVED"}, []) is False
+    assert source_coverage_complete({**COVERAGE, "dynamic_references": "SCANNED"}, []) is True
+
+
 def test_finding_identity_is_scoped_to_owner_not_config_path():
     first = stable_finding_id(REGISTRY_ORPHAN_EVIDENCED, "sensor.shared", "entry_a")
     second = stable_finding_id(REGISTRY_ORPHAN_EVIDENCED, "sensor.shared", "entry_b")

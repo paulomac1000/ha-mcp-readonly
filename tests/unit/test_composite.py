@@ -2956,6 +2956,370 @@ class TestAuditConfigOrphans:
         assert result["deletion_authorization"]["status"] == "DENIED"
 
     @pytest.mark.asyncio
+    async def test_configured_script_sources_are_scanned(self):
+        Path(self.config_path, "automations.yaml").write_text("[]\n", encoding="utf-8")
+        Path(self.config_path, "configuration.yaml").write_text(
+            "script:\n"
+            "  living_room_lights:\n"
+            "    sequence:\n"
+            "      - service: light.turn_on\n"
+            "        target:\n"
+            "          entity_id: light.living_room\n",
+            encoding="utf-8",
+        )
+        registry = self._registry(
+            {"entity_id": "light.living_room", "config_entry_id": "entry_removed"}
+        )
+
+        result = await self._audit(registry)
+
+        assert result["reference_source_coverage"]["scripts_yaml"] == "SCANNED"
+        assert "light.living_room" in result["reference_candidates"]
+        assert result["registry_orphan_evidenced"] == []
+
+    @pytest.mark.asyncio
+    async def test_configured_script_definition_backs_its_registry_entity(self):
+        Path(self.config_path, "automations.yaml").write_text("[]\n", encoding="utf-8")
+        Path(self.config_path, "scripts").mkdir(exist_ok=True)
+        Path(self.config_path, "scripts", "office_scripts.yaml").write_text(
+            "office_lights:\n"
+            "  sequence:\n"
+            "    - service: light.turn_on\n"
+            "      target:\n"
+            "        entity_id: light.office\n",
+            encoding="utf-8",
+        )
+        Path(self.config_path, "configuration.yaml").write_text(
+            "script: !include scripts/office_scripts.yaml\n", encoding="utf-8"
+        )
+        registry = self._registry(
+            {
+                "entity_id": "script.office_lights",
+                "platform": "script",
+                "unique_id": "office_lights",
+            },
+            {"entity_id": "script.ghost", "platform": "script", "unique_id": "ghost_script"},
+        )
+
+        result = await self._audit(registry)
+
+        assert result["reference_source_coverage"]["scripts_yaml"] == "SCANNED"
+        defined = self._finding(result, "script.office_lights")
+        assert defined["class"] == "REGISTRY_ORPHAN_CANDIDATE"
+        assert defined["coverage"]["reasons"] == ["SOURCE_DEFINITION_PRESENT"]
+        assert result["registry_orphan_evidenced"] == ["script.ghost"]
+
+    @pytest.mark.asyncio
+    async def test_unreadable_configured_script_source_downgrades_coverage(self):
+        Path(self.config_path, "automations.yaml").write_text("[]\n", encoding="utf-8")
+        Path(self.config_path, "configuration.yaml").write_text(
+            "script: !include missing_scripts.yaml\n", encoding="utf-8"
+        )
+        registry = self._registry(
+            {"entity_id": "sensor.registry_zombie", "config_entry_id": "entry_removed"}
+        )
+
+        result = await self._audit(registry)
+
+        assert result["reference_source_coverage"]["scripts_yaml"] == "PARTIAL"
+        assert result["reference_coverage_complete"] is False
+        assert result["registry_orphan_evidenced"] == []
+
+    @pytest.mark.asyncio
+    async def test_unreadable_root_script_file_is_not_upgraded_by_configured_scripts(self):
+        Path(self.config_path, "automations.yaml").write_text("[]\n", encoding="utf-8")
+        Path(self.config_path, "scripts.yaml").write_text("-[\n", encoding="utf-8")
+        Path(self.config_path, "configuration.yaml").write_text(
+            "script:\n  hall_lights:\n    sequence: []\n", encoding="utf-8"
+        )
+
+        result = await self._audit(self._registry())
+
+        assert result["reference_source_coverage"]["scripts_yaml"] == "FAILED"
+
+    @pytest.mark.asyncio
+    async def test_root_scene_entities_are_references(self):
+        Path(self.config_path, "automations.yaml").write_text("[]\n", encoding="utf-8")
+        Path(self.config_path, "scenes.yaml").write_text(
+            "- name: Evening\n  entities:\n    - light.living_room\n", encoding="utf-8"
+        )
+        registry = self._registry(
+            {"entity_id": "light.living_room", "config_entry_id": "entry_removed"}
+        )
+
+        result = await self._audit(registry)
+
+        assert result["reference_source_coverage"]["scenes_yaml"] == "SCANNED"
+        assert "light.living_room" in result["reference_candidates"]
+        assert result["registry_orphan_evidenced"] == []
+
+    @pytest.mark.asyncio
+    async def test_configured_scene_sources_are_scanned(self):
+        Path(self.config_path, "automations.yaml").write_text("[]\n", encoding="utf-8")
+        Path(self.config_path, "configuration.yaml").write_text(
+            "scene:\n  - name: Evening\n    entities:\n      - light.living_room\n",
+            encoding="utf-8",
+        )
+        registry = self._registry(
+            {"entity_id": "light.living_room", "config_entry_id": "entry_removed"}
+        )
+
+        result = await self._audit(registry)
+
+        assert result["reference_source_coverage"]["scenes_yaml"] == "SCANNED"
+        assert "light.living_room" in result["reference_candidates"]
+        assert result["registry_orphan_evidenced"] == []
+
+    @pytest.mark.asyncio
+    async def test_template_without_literal_entity_id_blocks_owner_evidence(self):
+        Path(self.config_path, "automations.yaml").write_text(
+            "- id: computed\n"
+            "  trigger:\n"
+            "    platform: state\n"
+            "    entity_id: binary_sensor.motion\n"
+            "  action:\n"
+            "    - service: light.turn_on\n"
+            "      target:\n"
+            "        entity_id: \"{{ 'light.' ~ room }}\"\n",
+            encoding="utf-8",
+        )
+        registry = self._registry(
+            {"entity_id": "light.hallway", "config_entry_id": "entry_removed"},
+            {"entity_id": "binary_sensor.motion", "config_entry_id": "entry_motion"},
+        )
+
+        result = await self._audit(registry)
+
+        assert result["reference_source_coverage"]["dynamic_references"] == "UNRESOLVED"
+        assert result["unresolved_template_count"] == 1
+        assert result["reference_coverage_complete"] is False
+        assert result["registry_orphan_evidenced"] == []
+        assert self._finding(result, "light.hallway")["coverage"]["reasons"] == [
+            "INCOMPLETE_SOURCE_COVERAGE"
+        ]
+        coverage = next(
+            item for item in result["findings"] if item.get("subject") == "dynamic_references"
+        )
+        assert coverage["class"] == "INSUFFICIENT_COVERAGE"
+        assert coverage["unresolved_template_count"] == 1
+
+    @pytest.mark.asyncio
+    async def test_trigger_template_without_entity_id_is_unresolved(self):
+        Path(self.config_path, "automations.yaml").write_text(
+            "- id: notify\n"
+            "  trigger:\n"
+            "    platform: state\n"
+            "    entity_id: binary_sensor.motion\n"
+            "  action:\n"
+            "    - service: notify.notify\n"
+            "      data:\n"
+            '        message: "{{ trigger.entity_id }} opened"\n',
+            encoding="utf-8",
+        )
+        registry = self._registry(
+            {"entity_id": "sensor.registry_zombie", "config_entry_id": "entry_removed"}
+        )
+
+        result = await self._audit(registry)
+
+        assert result["unresolved_template_count"] == 1
+        assert result["dynamic_unresolved_references"] == []
+        assert result["registry_orphan_evidenced"] == []
+
+    @pytest.mark.asyncio
+    async def test_dashboard_entity_template_without_literal_id_is_unresolved(self):
+        Path(self.config_path, "automations.yaml").write_text("[]\n", encoding="utf-8")
+        office = {
+            "version": 1,
+            "key": "lovelace.office",
+            "data": {
+                "config": {
+                    "views": [{"cards": [{"type": "entity", "entity": "{{ 'light.' ~ room }}"}]}]
+                }
+            },
+        }
+        self._write_storage_file("lovelace.office", office)
+        registry = self._registry(
+            {"entity_id": "sensor.registry_zombie", "config_entry_id": "entry_removed"}
+        )
+        registry["lovelace.office"] = office
+
+        result = await self._audit(registry)
+
+        assert result["unresolved_template_count"] == 1
+        assert result["reference_coverage_complete"] is False
+        assert result["registry_orphan_evidenced"] == []
+
+    @pytest.mark.asyncio
+    async def test_blueprint_input_defaults_are_substituted(self):
+        Path(self.config_path, "automations.yaml").write_text(
+            yaml.dump(
+                [
+                    {
+                        "id": "motion_light",
+                        "use_blueprint": {
+                            "path": "automation/motion_light.yaml",
+                            "input": {"motion_entity": "binary_sensor.motion"},
+                        },
+                    }
+                ]
+            ),
+            encoding="utf-8",
+        )
+        blueprint = Path(self.config_path, "blueprints", "automation", "motion_light.yaml")
+        blueprint.parent.mkdir(parents=True, exist_ok=True)
+        blueprint.write_text(
+            "blueprint:\n"
+            "  name: Motion light\n"
+            "  domain: automation\n"
+            "  input:\n"
+            "    motion_entity:\n"
+            "      name: Motion sensor\n"
+            "    light_target:\n"
+            "      name: Light\n"
+            "      default: light.hallway\n"
+            "trigger:\n"
+            "  - platform: state\n"
+            "    entity_id: !input motion_entity\n"
+            "action:\n"
+            "  - service: light.turn_on\n"
+            "    target:\n"
+            "      entity_id: !input light_target\n",
+            encoding="utf-8",
+        )
+        registry = self._registry(
+            {"entity_id": "binary_sensor.motion", "config_entry_id": "entry_motion"},
+            {"entity_id": "light.hallway", "config_entry_id": "entry_light"},
+        )
+
+        result = await self._audit(registry)
+
+        assert result["reference_source_coverage"]["blueprint_instances"] == "SCANNED"
+        assert "light.hallway" in result["reference_candidates"]
+        assert "binary_sensor.motion" in result["reference_candidates"]
+        assert result["registry_orphan_evidenced"] == []
+
+    @pytest.mark.asyncio
+    async def test_blueprint_section_input_default_is_flattened(self):
+        Path(self.config_path, "automations.yaml").write_text(
+            yaml.dump(
+                [
+                    {
+                        "id": "motion_light",
+                        "use_blueprint": {
+                            "path": "automation/motion_light.yaml",
+                            "input": {"motion_entity": "binary_sensor.motion"},
+                        },
+                    }
+                ]
+            ),
+            encoding="utf-8",
+        )
+        blueprint = Path(self.config_path, "blueprints", "automation", "motion_light.yaml")
+        blueprint.parent.mkdir(parents=True, exist_ok=True)
+        blueprint.write_text(
+            "blueprint:\n"
+            "  name: Motion light\n"
+            "  domain: automation\n"
+            "  input:\n"
+            "    motion_entity:\n"
+            "      name: Motion sensor\n"
+            "    evening:\n"
+            "      name: Evening\n"
+            "      input:\n"
+            "        evening_light:\n"
+            "          name: Evening light\n"
+            "          default: light.office\n"
+            "trigger:\n"
+            "  - platform: state\n"
+            "    entity_id: !input motion_entity\n"
+            "action:\n"
+            "  - service: light.turn_on\n"
+            "    target:\n"
+            "      entity_id: !input evening_light\n",
+            encoding="utf-8",
+        )
+        registry = self._registry({"entity_id": "light.office", "config_entry_id": "entry_light"})
+
+        result = await self._audit(registry)
+
+        assert result["reference_source_coverage"]["blueprint_instances"] == "SCANNED"
+        assert "light.office" in result["reference_candidates"]
+        assert result["registry_orphan_evidenced"] == []
+
+    @pytest.mark.asyncio
+    async def test_blueprint_instance_with_undefined_input_downgrades_coverage(self):
+        Path(self.config_path, "automations.yaml").write_text(
+            yaml.dump(
+                [
+                    {
+                        "id": "motion_light",
+                        "use_blueprint": {
+                            "path": "automation/motion_light.yaml",
+                            "input": {"motion_entity": "binary_sensor.motion"},
+                        },
+                    }
+                ]
+            ),
+            encoding="utf-8",
+        )
+        blueprint = Path(self.config_path, "blueprints", "automation", "motion_light.yaml")
+        blueprint.parent.mkdir(parents=True, exist_ok=True)
+        blueprint.write_text(
+            "blueprint:\n"
+            "  name: Motion light\n"
+            "  domain: automation\n"
+            "  input:\n"
+            "    motion_entity:\n"
+            "      name: Motion sensor\n"
+            "    light_target:\n"
+            "      name: Light\n"
+            "trigger:\n"
+            "  - platform: state\n"
+            "    entity_id: !input motion_entity\n"
+            "action:\n"
+            "  - service: light.turn_on\n"
+            "    target:\n"
+            "      entity_id: !input light_target\n",
+            encoding="utf-8",
+        )
+        registry = self._registry(
+            {"entity_id": "binary_sensor.motion", "config_entry_id": "entry_motion"},
+            {"entity_id": "sensor.registry_zombie", "config_entry_id": "entry_removed"},
+        )
+
+        result = await self._audit(registry)
+
+        assert result["reference_source_coverage"]["blueprint_instances"] == "PARTIAL"
+        assert "binary_sensor.motion" in result["reference_candidates"]
+        assert result["registry_orphan_evidenced"] == []
+
+    @pytest.mark.asyncio
+    async def test_configured_automation_directory_is_complete_without_a_root_file(self):
+        Path(self.config_path, "automations").mkdir(exist_ok=True)
+        Path(self.config_path, "automations", "evening.yaml").write_text(
+            "- id: evening\n"
+            "  trigger:\n"
+            "    platform: state\n"
+            "    entity_id: binary_sensor.motion\n"
+            "  action: []\n",
+            encoding="utf-8",
+        )
+        Path(self.config_path, "configuration.yaml").write_text(
+            "automation: !include_dir_merge_list automations\n", encoding="utf-8"
+        )
+        registry = self._registry(
+            {"entity_id": "binary_sensor.motion", "config_entry_id": "entry_removed"}
+        )
+
+        result = await self._audit(registry)
+
+        assert result["reference_source_coverage"]["automations_yaml"] == "SCANNED"
+        assert "binary_sensor.motion" in result["reference_candidates"]
+        assert result["reference_coverage_complete"] is True
+        assert result["registry_orphan_evidenced"] == []
+
+    @pytest.mark.asyncio
     async def test_exception_handler(self):
         with patch("tools.composite._do_audit_config_orphans") as mock_do:
             mock_do.side_effect = RuntimeError("audit failed")
@@ -3642,6 +4006,115 @@ class TestAuditCoverageHelpers:
             assert node["left"] is node["right"]
             node = node["left"]
         assert node == {"service": "", "entity_id": "light.living_room"}
+
+    def test_template_without_literal_entity_id_is_unresolved(self):
+        from tools.composite import _collect_dynamic_references
+
+        found: set[str] = set()
+        unresolved: list[str] = []
+        shared = {
+            "entity_id": "{{ 'light.' ~ room }}",
+            "message": "{{ trigger.entity_id }} opened",
+            "value": "{{ states('sensor.temperature_living_room') }}",
+            "plain": "light.living_room",
+        }
+
+        _collect_dynamic_references([shared, shared], found, unresolved=unresolved)
+
+        assert found == {"sensor.temperature_living_room"}
+        assert unresolved == ["{{ 'light.' ~ room }}", "{{ trigger.entity_id }} opened"]
+
+    def test_dashboard_templates_are_covered_by_the_generic_collector(self):
+        from tools.composite import _collect_dynamic_references
+
+        # Dashboards are one of the audit sources, so a dashboard template that
+        # computes its entity id is reported by the same collector as the rest.
+        found: set[str] = set()
+        unresolved: list[str] = []
+        dashboard = {
+            "views": [
+                {
+                    "cards": [
+                        {"type": "entity", "entity": "{{ 'light.' ~ room }}"},
+                        {"type": "entity", "entity": "light.living_room"},
+                    ]
+                }
+            ]
+        }
+
+        _collect_dynamic_references(dashboard, found, unresolved=unresolved)
+
+        assert found == set()
+        assert unresolved == ["{{ 'light.' ~ room }}"]
+
+    def test_entities_key_references_are_collected_once_per_shared_node(self):
+        from tools.composite import _extract_entities_key_references
+
+        found: set[str] = set()
+        scene = {"name": "Evening", "entities": ["light.living_room", {"entity": "light.hallway"}]}
+        sources = [
+            scene,
+            scene,
+            {"entities": {"switch.desk": "on"}},
+            {"entities": "fan.ceiling, cover.garage"},
+            {"entity_id": "sensor.ignored"},
+        ]
+
+        _extract_entities_key_references(sources, found)
+
+        assert found == {
+            "light.living_room",
+            "light.hallway",
+            "switch.desk",
+            "fan.ceiling",
+            "cover.garage",
+        }
+
+    def test_blueprint_inputs_with_defaults_mirrors_home_assistant(self):
+        from tools.composite import _blueprint_inputs_with_defaults
+
+        declared = {
+            "motion_entity": {"name": "Motion sensor"},
+            "light_target": {"name": "Light", "default": "light.hallway"},
+            "unset_target": {"name": "Optional", "default": None},
+            "evening": {
+                "name": "Evening",
+                "input": {"evening_light": {"name": "Evening light", "default": "light.office"}},
+            },
+        }
+
+        effective = _blueprint_inputs_with_defaults(
+            declared, {"motion_entity": "binary_sensor.motion", "light_target": "light.kitchen"}
+        )
+
+        assert effective == {
+            "motion_entity": "binary_sensor.motion",
+            "light_target": "light.kitchen",
+            "unset_target": None,
+            "evening_light": "light.office",
+        }
+        assert _blueprint_inputs_with_defaults(None, {"motion_entity": "binary_sensor.motion"}) == {
+            "motion_entity": "binary_sensor.motion"
+        }
+
+    def test_unresolved_blueprint_input_is_detected(self):
+        from tools.composite import _has_unresolved_input
+
+        unresolved = {"action": [{"target": {"entity_id": "!input light_target"}}]}
+        resolved = {"action": [{"target": {"entity_id": "light.kitchen"}}]}
+
+        assert _has_unresolved_input(unresolved) is True
+        assert _has_unresolved_input(["!input motion_entity", resolved]) is True
+        assert _has_unresolved_input(resolved) is False
+
+    def test_configured_source_coverage_never_upgrades_a_failed_root_file(self):
+        from tools.composite import _configured_source_coverage
+
+        assert _configured_source_coverage("NOT_PRESENT", True) == "SCANNED"
+        assert _configured_source_coverage("SCANNED", True) == "SCANNED"
+        assert _configured_source_coverage("SCANNED", False) == "PARTIAL"
+        assert _configured_source_coverage("FAILED", True) == "FAILED"
+        assert _configured_source_coverage("INSUFFICIENT_COVERAGE", True) == "INSUFFICIENT_COVERAGE"
 
     def test_collect_dynamic_references_visits_each_shared_node_once(self):
         from tools.composite import _collect_dynamic_references
