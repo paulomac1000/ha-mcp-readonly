@@ -365,7 +365,7 @@ class TestSelectionAndProjection:
         assert newest["context"]["id"] == "ctx-run3"
         assert newest["trigger"] == "time pattern"
         assert newest["not_triggered"] is False
-        assert newest["run_error_type"] is None
+        assert newest["run_error"] is False
         assert session.calls_at_close == 4
         assert session.closed is True
 
@@ -470,6 +470,34 @@ class TestSelectionAndProjection:
 
         assert data["success"] is False
         assert data["error"]["code"] == "TRACE_MALFORMED"
+
+    @pytest.mark.asyncio
+    async def test_explicit_lookup_reports_retention_inside_the_window_only(self, mock_mcp):
+        session = _ok_session(
+            trace_get=_detail("old"),
+            **{"trace/list": [_summary("old", _ts(day=1, hour=8)), _summary("run2", _ts())]},
+        )
+        with patch("tools.traces._open_session", return_value=session):
+            tool = _register(mock_mcp)
+            data = await _call(tool, domain="automation", item_id=ITEM_ID, run_id="old")
+        assert data["success"] is True
+        assert data["selected_run_ids"] == ["old"]
+        # Only run2 lies inside the requested window. The explicit run is older than the
+        # window, so it is neither counted as retained in the window nor subtracted from it.
+        assert data["retention"]["matching_runs_in_window"] == 1
+        assert data["retention"]["omitted_runs"] == 1
+
+    @pytest.mark.asyncio
+    async def test_recent_runs_newer_than_the_reported_window_end_are_not_selected(self, mock_mcp):
+        session = _ok_session(
+            trace_get=_detail("future"),
+            **{"trace/list": [_summary("future", _ts(hour=12, minute=30))]},
+        )
+        with patch("tools.traces._open_session", return_value=session):
+            tool = _register(mock_mcp)
+            data = await _call(tool, domain="automation", item_id=ITEM_ID)
+        assert data["success"] is False
+        assert data["error"]["code"] == "TRACE_NOT_RETAINED"
 
 
 class TestItemScoping:
@@ -776,25 +804,21 @@ class TestRedactionBounds:
         assert evidence["errors_truncated"] is True
 
     @pytest.mark.asyncio
-    async def test_error_text_is_reduced_to_its_exception_type(self, mock_mcp):
+    async def test_error_text_is_never_inferred_or_returned(self, mock_mcp):
+        # Home Assistant serializes only the exception message. A class-looking token
+        # inside that message is not a reliable type, so nothing is inferred from it.
         detail = _detail("run9", variables=0)
         detail["trace"]["action/1"][0]["error"] = f"ValueError: {CANARY} for light.kitchen"
-        detail["error"] = f"HomeAssistantError: {CANARY}"
+        detail["trace"]["action/0"] = [{"changed_variables": {}, "error": " boom"}]
+        detail["error"] = f"Encountered BoilerOfflineError while reading {CANARY}"
         data = await self._response(mock_mcp, detail)
         evidence = data["evidence"][0]
-        assert evidence["errors"] == [{"node": "action/1", "error_type": "ValueError"}]
-        assert evidence["run_error_type"] == "HomeAssistantError"
+        assert evidence["errors"] == [{"node": "action/0"}, {"node": "action/1"}]
+        assert evidence["run_error"] is True
         assert evidence["errors_truncated"] is False
         assert CANARY not in json.dumps(data)
-
-    @pytest.mark.asyncio
-    async def test_unclassified_error_text_is_not_returned(self, mock_mcp):
-        detail = _detail("run9", variables=0)
-        detail["trace"]["action/1"][0]["error"] = f"something broke for {CANARY}"
-        data = await self._response(mock_mcp, detail)
-        evidence = data["evidence"][0]
-        assert evidence["errors"] == [{"node": "action/1", "error_type": "UNCLASSIFIED"}]
-        assert CANARY not in json.dumps(data)
+        assert "ValueError" not in json.dumps(data)
+        assert "BoilerOfflineError" not in json.dumps(data)
 
     @pytest.mark.asyncio
     async def test_trigger_summary_is_bounded(self, mock_mcp):
@@ -851,10 +875,7 @@ class TestIndependentLimits:
         assert evidence["variables_truncated"] is True
         assert evidence["actions"] == ["action/0", "action/1", "action/2"]
         assert evidence["actions_truncated"] is False
-        assert evidence["errors"] == [
-            {"node": "action/1", "error_type": "ValueError"},
-            {"node": "action/2", "error_type": "TypeError"},
-        ]
+        assert evidence["errors"] == [{"node": "action/1"}, {"node": "action/2"}]
         assert evidence["errors_truncated"] is False
 
     @pytest.mark.asyncio
@@ -871,7 +892,7 @@ class TestIndependentLimits:
 
 
 class TestEvidenceDigest:
-    async def _digest(self, mock_mcp, detail_state=None, now=NOW):
+    async def _digest(self, mock_mcp, detail_state=None, now=NOW, detail_getter=None):
         outcomes: dict[str, Any] = {
             "config/get": {"version": HA_VERSION},
             "trace/list": _list_payload(),
@@ -882,6 +903,8 @@ class TestEvidenceDigest:
                 **_detail(str(payload["run_id"])),
                 "state": detail_state,
             }
+        if detail_getter is not None:
+            outcomes["trace/get"] = detail_getter
         session = FakeSession(outcomes)
         with (
             patch("tools.traces._now_utc", return_value=now),
@@ -914,6 +937,39 @@ class TestEvidenceDigest:
         assert [run["run_id"] for run in second["evidence"]] == ["run3", "run2"]
         assert first_digest == second_digest
 
+    @pytest.mark.asyncio
+    async def test_digest_covers_the_evidence_the_client_receives(self, mock_mcp):
+
+        def projection(trigger: str):
+            return lambda payload: {**_detail(str(payload["run_id"])), "trigger": trigger}
+
+        first, first_data = await self._digest(
+            mock_mcp, detail_getter=projection(f"token=alpha {CANARY}")
+        )
+        second, second_data = await self._digest(
+            mock_mcp, detail_getter=projection(f"token=beta {CANARY}")
+        )
+        # The credential sanitizer makes both projections identical before they leave,
+        # so a digest of the unsanitized projection would claim a difference that the
+        # client cannot see.
+        assert first_data["evidence"] == second_data["evidence"]
+        assert "[REDACTED]" in first_data["evidence"][0]["trigger"]
+        assert first == second
+
+    @pytest.mark.asyncio
+    async def test_digest_scope_is_the_returned_evidence_not_the_request_kind(self, mock_mcp):
+        async def call(**kwargs):
+            session = _ok_session()
+            with patch("tools.traces._open_session", return_value=session):
+                tool = _register(mock_mcp)
+                return await _call(tool, domain="automation", item_id=ITEM_ID, **kwargs)
+
+        explicit = await call(run_id="run3")
+        recent = await call(limit=1)
+        assert [run["run_id"] for run in explicit["evidence"]] == ["run3"]
+        assert [run["run_id"] for run in recent["evidence"]] == ["run3"]
+        assert explicit["evidence_digest"] == recent["evidence_digest"]
+
 
 class TestToolExecution:
     @pytest.mark.asyncio
@@ -945,8 +1001,10 @@ class TestToolExecution:
 
     @pytest.mark.asyncio
     async def test_slow_backend_does_not_stall_the_shared_event_loop(self, mock_mcp):
+        from fastmcp import Client, FastMCP
+
         from tools.manifests import get_all_manifests, set_active_tools
-        from tools.operations import OperationRegistry
+        from tools.operations import OperationMCPAdapter, OperationRegistry
 
         name = "get_automation_execution_evidence"
         raw_tool = _register(mock_mcp)
@@ -967,18 +1025,19 @@ class TestToolExecution:
                 await asyncio.sleep(0.01)
                 stalls.append(loop.time() - started - 0.01)
 
+        # Dispatch through FastMCP exactly as a real client does; the registry wrapper is
+        # never called by the test itself.
+        server = FastMCP("trace-dispatch-test")
+        OperationMCPAdapter(server, OperationRegistry()).tool()(raw_tool)
         with patch("tools.traces._open_session", return_value=session):
-            operation = OperationRegistry().register(name, raw_tool)
-            ticker = asyncio.create_task(measure())
-            try:
-                if inspect.iscoroutinefunction(operation.fn):
-                    raw = await operation.fn(domain="automation", item_id=ITEM_ID)
-                else:
-                    raw = await asyncio.to_thread(
-                        operation.fn, domain="automation", item_id=ITEM_ID
+            async with Client(server) as client:
+                ticker = asyncio.create_task(measure())
+                try:
+                    result = await client.call_tool(
+                        name, {"domain": "automation", "item_id": ITEM_ID}
                     )
-            finally:
-                ticker.cancel()
-        assert json.loads(raw)["success"] is True
+                finally:
+                    ticker.cancel()
+        assert json.loads(result.content[0].text)["success"] is True
         assert len(stalls) > 5
         assert max(stalls) < 0.2, "trace collection blocked the shared event loop"

@@ -21,10 +21,10 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-import re
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+from tools.redaction import sanitize_response_data
 from tools.utils import _error_response, _success_response
 from tools.ws_transport import (
     HaWebSocketSession,
@@ -55,10 +55,6 @@ COMMAND_TIMEOUT_S = 10.0
 # Binds the hashed evidence payload to one projection layout so a consumer can
 # tell whether two digests are even comparable.
 EVIDENCE_IDENTITY_SCHEMA = "ha-trace-evidence/v1"
-# Only the exception class is kept from Home Assistant error text.
-_ERROR_TYPE = re.compile(
-    r"\b([A-Z][A-Za-z0-9_]*(?:Error|Exception|NotFound|Unauthorized|NotAllowed|Unavailable))\b"
-)
 
 
 class _TraceFailure(Exception):
@@ -221,15 +217,6 @@ def _bounded_trigger(trigger: Any) -> Any:
     return {"summary": "<non-string trigger descriptor omitted>", "truncated": True}
 
 
-def _error_type(error: Any) -> str:
-    """Reduce an error to its exception class name; free-form text is never returned."""
-    if isinstance(error, str):
-        match = _ERROR_TYPE.search(error)
-        if match:
-            return match.group(1)
-    return "UNCLASSIFIED"
-
-
 def _text_field(detail: dict[str, Any], key: str) -> str | None:
     """Return a string field of a trace payload, or None when it is absent."""
     value = detail.get(key)
@@ -243,7 +230,8 @@ def _summarize_trace_nodes(detail: dict[str, Any], evidence: dict[str, Any]) -> 
 
     Each class of evidence keeps its own limit: reaching one quota never stops
     the scan for the other classes. Variable values are never copied, so only
-    names reach the client.
+    names reach the client, and an error is reported by its node only because
+    Home Assistant serializes the exception message, never its type.
 
     Args:
         detail: The ``trace/get`` result payload.
@@ -274,7 +262,7 @@ def _summarize_trace_nodes(detail: dict[str, Any], evidence: dict[str, Any]) -> 
             if error is not None:
                 error_count += 1
                 if len(errors) < MAX_ERRORS:
-                    errors.append({"node": node, "error_type": _error_type(error)})
+                    errors.append({"node": node})
             variables = entry.get("changed_variables")
             if not isinstance(variables, dict):
                 continue
@@ -333,7 +321,6 @@ def _project_evidence(domain: str, item_id: str, detail: dict[str, Any]) -> dict
         if isinstance(context, dict)
         else {"id": None, "parent_id": None, "user_id": None}
     )
-    run_error = detail.get("error")
     evidence: dict[str, Any] = {
         "domain": domain,
         "item_id": item_id,
@@ -348,7 +335,7 @@ def _project_evidence(domain: str, item_id: str, detail: dict[str, Any]) -> dict
         "context": context_ids,
         "not_triggered": detail.get("not_triggered") is True,
         "trigger": _bounded_trigger(detail.get("trigger")),
-        "run_error_type": _error_type(run_error) if run_error is not None else None,
+        "run_error": detail.get("error") is not None,
     }
     _summarize_trace_nodes(detail, evidence)
     return evidence
@@ -388,23 +375,54 @@ def _select_runs(
     hours: int,
     limit: int,
     window_start: datetime,
-) -> tuple[list[dict[str, Any]], int]:
+    now: datetime,
+) -> tuple[list[tuple[dict[str, Any], bool]], int]:
     """Select the runs to read.
 
+    An explicit run identifier is honored regardless of the window. The recent
+    mode accepts only runs that started inside ``[window_start, now]``, where
+    ``now`` is the instant the response reports as the end of the requested
+    window, so no returned run is newer than the window it is reported against.
+
+    Args:
+        matching: Summaries that name the requested item.
+        run_id: The explicit run identifier when one was requested.
+        domain: Canonical trace domain.
+        item_id: Exact configuration identifier.
+        hours: Requested lookback window in hours.
+        limit: Maximum number of runs to return.
+        window_start: Lower bound of the requested window.
+        now: Upper bound of the requested window.
+
     Returns:
-        The selected summaries and the number of runs retained in the window.
+        Each selected summary paired with whether it lies inside the requested
+        window, plus the number of matching runs that lie inside the window.
+
+    Raises:
+        _TraceFailure: Nothing is retained, or a summary has no official
+            start timestamp.
     """
+
+    def starts_in_window(entry: dict[str, Any]) -> datetime | None:
+        timestamp = entry.get("timestamp")
+        parsed = _parse_start(timestamp.get("start")) if isinstance(timestamp, dict) else None
+        return parsed if parsed is not None and window_start <= parsed <= now else None
+
     if run_id is not None:
-        selected = [entry for entry in matching if entry["run_id"] == run_id]
+        selected = [
+            (entry, starts_in_window(entry) is not None)
+            for entry in matching
+            if entry["run_id"] == run_id
+        ]
         if not selected:
             raise _TraceFailure(
                 "TRACE_NOT_RETAINED",
                 f"run {run_id!r} is not retained for {domain}.{item_id}",
                 suggestion="omit run_id to list recently retained runs",
             )
-        return selected, len(matching)
+        return selected, sum(1 for entry in matching if starts_in_window(entry) is not None)
 
-    in_window: list[tuple[datetime, str, dict[str, Any]]] = []
+    ordered: list[tuple[datetime, str, dict[str, Any]]] = []
     for entry in matching:
         timestamp = entry.get("timestamp")
         parsed = _parse_start(timestamp.get("start")) if isinstance(timestamp, dict) else None
@@ -412,10 +430,10 @@ def _select_runs(
             raise _TraceFailure(
                 "TRACE_MALFORMED", "trace/list entry has no official start timestamp"
             )
-        if parsed >= window_start:
-            in_window.append((parsed, str(entry["run_id"]), entry))
-    in_window.sort(key=lambda item: (item[0], item[1]), reverse=True)
-    selected = [entry for _ts, _rid, entry in in_window[:limit]]
+        if window_start <= parsed <= now:
+            ordered.append((parsed, str(entry["run_id"]), entry))
+    ordered.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    selected = [(entry, True) for _ts, _rid, entry in ordered[:limit]]
     if not selected:
         raise _TraceFailure(
             "TRACE_NOT_RETAINED",
@@ -425,7 +443,7 @@ def _select_runs(
                 "the window or trigger the automation once"
             ),
         )
-    return selected, len(in_window)
+    return selected, len(ordered)
 
 
 def _read_details(
@@ -433,8 +451,8 @@ def _read_details(
     domain: str,
     item_id: str,
     run_id: str | None,
-    selected: list[dict[str, Any]],
-) -> tuple[list[dict[str, Any]], int]:
+    selected: list[tuple[dict[str, Any], bool]],
+) -> tuple[list[dict[str, Any]], int, int]:
     """Read and project every selected run inside the still-open session.
 
     Args:
@@ -442,18 +460,21 @@ def _read_details(
         domain: Canonical trace domain.
         item_id: Exact configuration identifier.
         run_id: The explicit run identifier when one was requested.
-        selected: Summaries chosen by :func:`_select_runs`.
+        selected: Summaries chosen by :func:`_select_runs`, each paired with
+            whether it lies inside the requested window.
 
     Returns:
-        The evidence items and the number of runs that could not be read.
+        The evidence items, the number of runs that could not be read, and the
+        number of returned runs that lie inside the requested window.
 
     Raises:
         _TraceFailure: An explicit run failed, or no selected run could be read.
     """
     evidence_items: list[dict[str, Any]] = []
     skipped = 0
+    returned_in_window = 0
     first_failure: str | None = None
-    for entry in selected:
+    for entry, in_window in selected:
         run_id_value = str(entry["run_id"])
         try:
             detail_raw = session.request(
@@ -475,6 +496,7 @@ def _read_details(
             failure = exc
             failure.message = f"trace/get for run {run_id_value!r} {failure.message}"
         else:
+            returned_in_window += int(in_window)
             continue
         if run_id is not None:
             raise failure
@@ -491,7 +513,7 @@ def _read_details(
                 else "verify Home Assistant connectivity and retry"
             ),
         )
-    return evidence_items, skipped
+    return evidence_items, skipped, returned_in_window
 
 
 def _build_response(
@@ -504,18 +526,22 @@ def _build_response(
     window_start: datetime,
     ha_version: str,
     runs_in_window: int,
+    returned_in_window: int,
     evidence_items: list[dict[str, Any]],
     skipped: int,
 ) -> dict[str, Any]:
     """Assemble the public response and the stable evidence identity.
 
-    Request-time metadata (the requested window and the retention counts that
-    depend on it) is reported but kept out of the digest, so two reads of the
-    same retained runs at different times share one ``evidence_digest``.
+    The response carries the credential-sanitized projection, and the digest
+    covers exactly that projection: two reads that differ only in text the
+    sanitizer removes are one piece of evidence to the client and share one
+    ``evidence_digest``. Request-time metadata (the requested window and the
+    retention counts that depend on it) is reported but kept out of the digest.
     """
+    sanitized_evidence = sanitize_response_data(evidence_items)
     observed_windows = [
         evidence["timestamp"]["start"]
-        for evidence in evidence_items
+        for evidence in sanitized_evidence
         if evidence["timestamp"]["start"]
     ]
     response: dict[str, Any] = {
@@ -533,7 +559,7 @@ def _build_response(
         },
         "domain": domain,
         "item_id": item_id,
-        "selected_run_ids": [evidence["run_id"] for evidence in evidence_items],
+        "selected_run_ids": [evidence["run_id"] for evidence in sanitized_evidence],
         "requested_utc_window": {
             "start_utc": window_start.isoformat(),
             "end_utc": now.isoformat(),
@@ -542,7 +568,7 @@ def _build_response(
         "covered_utc_window": {
             "start_utc": min(observed_windows) if observed_windows else None,
             "end_utc": max(observed_windows) if observed_windows else None,
-            "observed_runs": len(evidence_items),
+            "observed_runs": len(sanitized_evidence),
             "completeness": "RETAINED_TRACES_ONLY",
         },
         "ha_version": ha_version,
@@ -550,10 +576,10 @@ def _build_response(
             "source": "HA_TRACE_STORAGE",
             "completeness": "RETAINED_TRACES_ONLY",
             "matching_runs_in_window": runs_in_window,
-            "omitted_runs": max(0, runs_in_window - len(evidence_items)),
+            "omitted_runs": max(0, runs_in_window - returned_in_window),
             "skipped_unavailable_runs": skipped,
         },
-        "evidence": evidence_items,
+        "evidence": sanitized_evidence,
     }
     if run_id is not None:
         response["run_id"] = run_id
@@ -561,9 +587,8 @@ def _build_response(
         "schema": EVIDENCE_IDENTITY_SCHEMA,
         "domain": domain,
         "item_id": item_id,
-        "requested_run_id": run_id,
         "ha_version": ha_version,
-        "evidence": evidence_items,
+        "evidence": sanitized_evidence,
     }
     response["evidence_digest"] = (
         "sha256:"
@@ -631,9 +656,11 @@ def _do_get_automation_execution_evidence(
         trace_list = session.request("trace/list", {"domain": domain, "item_id": item_id})
         matching = _matching_summaries(trace_list, domain, item_id)
         selected, runs_in_window = _select_runs(
-            matching, run_id, domain, item_id, hours, limit, window_start
+            matching, run_id, domain, item_id, hours, limit, window_start, now
         )
-        evidence_items, skipped = _read_details(session, domain, item_id, run_id, selected)
+        evidence_items, skipped, returned_in_window = _read_details(
+            session, domain, item_id, run_id, selected
+        )
         return _success_response(
             _build_response(
                 domain=domain,
@@ -644,6 +671,7 @@ def _do_get_automation_execution_evidence(
                 window_start=window_start,
                 ha_version=str(config_result["version"]),
                 runs_in_window=runs_in_window,
+                returned_in_window=returned_in_window,
                 evidence_items=evidence_items,
                 skipped=skipped,
             )
@@ -684,9 +712,12 @@ def register_traces_tools(mcp: Any, ha_url: str, ha_token: str) -> None:
         API. Requires an administrator long-lived access token; lower
         authority fails closed. Returns a small redacted projection per
         retained run (state, timestamps, context IDs, trigger description,
-        changed-variable names, action nodes, and error types) plus a stable
-        evidence digest. The raw trace, automation/script configuration,
-        changed-variable values, and error text are never returned.
+        changed-variable names, action nodes, and the nodes where an error was
+        recorded) plus a stable evidence digest. The raw trace,
+        automation/script configuration, changed-variable values, and error text
+        are never returned. The digest covers the returned evidence for one item
+        on one Home Assistant version; it ignores the request time and the
+        request kind, so an explicit read and a recent read of the same run agree.
 
         The callback is synchronous on purpose: the operation registry runs
         it on the bounded worker path, so WebSocket round trips never block
