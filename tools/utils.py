@@ -28,7 +28,7 @@ import time
 from datetime import datetime
 from email.message import Message
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from urllib.parse import urlparse
 
 import requests
@@ -120,16 +120,93 @@ def get_registry_cache_stats() -> dict[str, Any]:
 # =============================================================================
 
 
+class HostnameResolutionTimeout(TimeoutError):
+    """The resolver did not answer within the caller's budget."""
+
+
+# ``socket.getaddrinfo`` cannot be interrupted. A stalled resolver would otherwise
+# hold the calling worker thread (and its bounded-executor permit) indefinitely.
+_HOSTNAME_RESOLUTION_TIMEOUT_S = 5.0
+
+_AddressInfo = tuple[int, int, int, str, tuple[str, int] | tuple[str, int, int, int]]
+
+
+def resolve_addresses(host: str, port: int | None, timeout: float) -> list[_AddressInfo]:
+    """Resolve a hostname with a deadline.
+
+    The lookup runs on a throwaway daemon thread. When the resolver stalls, the
+    caller gets its deadline back and the worker thread it occupies is released;
+    the abandoned lookup cannot keep an executor permit or block interpreter exit.
+
+    Args:
+        host: Hostname or literal address to resolve.
+        port: Service port, passed through to the resolver.
+        timeout: Maximum seconds to wait for an answer.
+
+    Returns:
+        The ``getaddrinfo`` entries for stream sockets.
+
+    Raises:
+        HostnameResolutionTimeout: No answer arrived within ``timeout``.
+        OSError: The resolver failed for the usual name-service reasons.
+    """
+    answers: list[list[_AddressInfo]] = []
+    failures: list[OSError | UnicodeError] = []
+
+    def lookup() -> None:
+        try:
+            answers.append(
+                cast(
+                    list[_AddressInfo],
+                    socket.getaddrinfo(host, port, type=socket.SOCK_STREAM),
+                )
+            )
+        except (OSError, UnicodeError) as exc:
+            failures.append(exc)
+
+    worker = threading.Thread(target=lookup, name="ha-hostname-resolver", daemon=True)
+    worker.start()
+    worker.join(timeout)
+    if worker.is_alive():
+        raise HostnameResolutionTimeout(f"hostname resolution did not finish within {timeout:g} s")
+    if failures:
+        raise failures[0]
+    return answers[0]
+
+
+def _private_target(infos: list[_AddressInfo]) -> _AddressInfo | None:
+    """Return the first entry of an answer whose addresses are all private, else None.
+
+    Args:
+        infos: ``getaddrinfo`` entries for one hostname.
+
+    Returns:
+        The entry carrying the first validated address, or ``None`` when any
+        resolved address is not private or cannot be parsed.
+    """
+    addresses: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = []
+    for info in infos:
+        try:
+            address = ipaddress.ip_address(info[4][0])
+        except ValueError:
+            return None
+        if address not in addresses:
+            addresses.append(address)
+    if not addresses or not all(address.is_private for address in addresses):
+        return None
+    return next(info for info in infos if ipaddress.ip_address(info[4][0]) == addresses[0])
+
+
 def _validated_cleartext_target(ha_url: str) -> tuple[str, dict[str, str]] | None:
     """Validate a cleartext HTTP destination and pin it to a vetted address.
 
     HTTPS passes through unchanged. Every hostname - single-label names,
     mDNS-style names, and fully qualified names alike - is resolved fresh on
-    every request and all returned addresses must be private; the request is
-    then rewritten to the validated address with the original authority
-    preserved in the Host header, so a later DNS or search-domain change
-    cannot reroute the token. Cleartext is allowed without resolution only
-    for literal private or loopback addresses.
+    every request, within a bounded wait, and all returned addresses must be
+    private; the request is then rewritten to the validated address with the
+    original authority preserved in the Host header, so a later DNS or
+    search-domain change cannot reroute the token. Cleartext is allowed without
+    resolution only for literal private or loopback addresses.
 
     Args:
         ha_url: The configured Home Assistant base URL.
@@ -137,6 +214,9 @@ def _validated_cleartext_target(ha_url: str) -> tuple[str, dict[str, str]] | Non
     Returns:
         Tuple of (pinned base URL, extra headers), or ``None`` when the
         destination is refused.
+
+    Raises:
+        HostnameResolutionTimeout: The resolver did not answer in time.
     """
     parsed = urlparse(ha_url)
     host = parsed.hostname or ""
@@ -151,22 +231,17 @@ def _validated_cleartext_target(ha_url: str) -> tuple[str, dict[str, str]] | Non
         return (ha_url, {}) if address.is_private else None
 
     hostname = host.lower().rstrip(".")
-
     try:
-        infos = socket.getaddrinfo(hostname, None)
+        infos = resolve_addresses(hostname, None, _HOSTNAME_RESOLUTION_TIMEOUT_S)
+    except HostnameResolutionTimeout:
+        raise
     except (OSError, UnicodeError):
         return None
-    addresses: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = []
-    seen: set[ipaddress.IPv4Address | ipaddress.IPv6Address] = set()
-    for info in infos:
-        addr = ipaddress.ip_address(info[4][0])
-        if addr not in seen:
-            seen.add(addr)
-            addresses.append(addr)
-    if not addresses or not all(addr.is_private for addr in addresses):
+    target = _private_target(infos)
+    if target is None:
         return None
 
-    validated = addresses[0]
+    validated = ipaddress.ip_address(target[4][0])
     pinned_host = f"[{validated}]" if validated.version == 6 else str(validated)
     pinned_netloc = f"{pinned_host}:{parsed.port}" if parsed.port else pinned_host
     pinned_url = f"http://{pinned_netloc}"
@@ -214,7 +289,16 @@ def make_ha_request(
 
     extra_headers: dict[str, str] = {}
     if urlparse(ha_url).scheme == "http":
-        validated_target = _validated_cleartext_target(ha_url)
+        try:
+            validated_target = _validated_cleartext_target(ha_url)
+        except HostnameResolutionTimeout as exc:
+            # A stalled resolver is a timeout, not an unsafe destination.
+            return {
+                "success": False,
+                "error": f"hostname resolution timed out: {exc}",
+                "error_code": "TIMEOUT",
+                "retryable": True,
+            }
         if validated_target is None:
             return {
                 "success": False,

@@ -790,6 +790,33 @@ class TestCleartextTransportGuard:
         assert result["success"] is False
         assert result["error_code"] == "INSECURE_TRANSPORT"
 
+    def test_stalled_resolver_is_a_timeout_not_an_unsafe_destination(self, monkeypatch):
+        import socket as socket_module
+        import time as time_module
+
+        def stalled(host, port, *args, **kwargs):
+            time_module.sleep(1.0)
+            return [
+                (
+                    socket_module.AF_INET,
+                    socket_module.SOCK_STREAM,
+                    6,
+                    "",
+                    ("10.0.0.5", 0),
+                )
+            ]
+
+        monkeypatch.setattr("tools.utils.socket.getaddrinfo", stalled)
+        monkeypatch.setattr("tools.utils._HOSTNAME_RESOLUTION_TIMEOUT_S", 0.15)
+        started = time_module.monotonic()
+        result = self._refused("http://slow.example.com:8123/api/states")
+
+        assert result["success"] is False
+        assert result["error_code"] == "TIMEOUT"
+        assert result["retryable"] is True
+        # The caller gets its deadline back long before the stalled lookup ends.
+        assert time_module.monotonic() - started < 0.8
+
     def test_private_ip_literal_allowed(self):
         result, _ = self._allowed("http://192.168.1.50:8123/api/states")
 
