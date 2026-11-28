@@ -214,3 +214,46 @@ def test_finding_identity_is_scoped_to_owner_not_config_path():
 
     assert first != second
     assert first == stable_finding_id(REGISTRY_ORPHAN_EVIDENCED, "sensor.shared", "entry_a")
+
+
+def test_disabled_entity_is_never_evidenced():
+    # A disabled entity has no state object by design, so its absence from the
+    # runtime and from the scanned definitions says nothing about its owner.
+    entity = {
+        "entity_id": "automation.paused",
+        "platform": "automation",
+        "unique_id": "paused",
+        "disabled_by": "user",
+    }
+    runtime = RuntimeEvidence(states={}, defined_ids={"automation": frozenset({"auto1"})})
+
+    finding, _owner, reasons = classify(entity, None, runtime)
+
+    assert finding == REGISTRY_ORPHAN_CANDIDATE
+    assert reasons == ["ENTITY_DISABLED"]
+
+
+def test_entity_of_a_disabled_config_entry_is_never_evidenced():
+    entity = {"entity_id": "sensor.dormant", "config_entry_id": "entry_off"}
+    runtime = RuntimeEvidence(
+        states={}, defined_ids={}, disabled_owner_ids=frozenset({"entry_off"})
+    )
+
+    finding, _owner, reasons = classify(entity, {"entry_off": "not_loaded"}, runtime)
+
+    assert finding == REGISTRY_ORPHAN_CANDIDATE
+    assert reasons == ["OWNER_CONFIG_ENTRY_DISABLED"]
+
+
+def test_disabled_owner_overrides_restored_evidence():
+    entity = {"entity_id": "sensor.dormant", "config_entry_id": "entry_off"}
+    runtime = RuntimeEvidence(
+        states={"sensor.dormant": {"state": "unavailable", "attributes": {"restored": True}}},
+        defined_ids={},
+        disabled_owner_ids=frozenset({"entry_off"}),
+    )
+
+    finding, _owner, reasons = classify(entity, {"entry_off": "not_loaded"}, runtime)
+
+    assert finding == REGISTRY_ORPHAN_CANDIDATE
+    assert reasons == ["OWNER_CONFIG_ENTRY_DISABLED"]

@@ -2313,7 +2313,13 @@ class TestAuditConfigOrphans:
             "        entity_id: light.living_room\n"
             "    - service: notify.notify\n"
             "      data:\n"
-            "        message: Motion detected\n",
+            "        message: Motion detected\n"
+            "    - service: input_boolean.turn_off\n"
+            "      target:\n"
+            "        entity_id: input_boolean.guest_mode\n"
+            "    - service: light.turn_\n"
+            "      target:\n"
+            "        entity_id: light.hallway\n",
             encoding="utf-8",
         )
         Path(self.config_path, "scripts.yaml").write_text(
@@ -2327,6 +2333,8 @@ class TestAuditConfigOrphans:
         registry = self._registry(
             {"entity_id": "light.living_room", "config_entry_id": "entry_lights"},
             {"entity_id": "sensor.temperature_living_room", "config_entry_id": "entry_sensor"},
+            {"entity_id": "input_boolean.guest_mode", "config_entry_id": "entry_mode"},
+            {"entity_id": "light.hallway", "config_entry_id": "entry_switch"},
             {"entity_id": "sun.sun", "config_entry_id": "entry_sun"},
         )
         responses = {
@@ -2334,14 +2342,26 @@ class TestAuditConfigOrphans:
                 "success": True,
                 "data": [
                     {"entry_id": entry, "state": "loaded"}
-                    for entry in ("entry_lights", "entry_sensor", "entry_sun")
+                    for entry in (
+                        "entry_lights",
+                        "entry_sensor",
+                        "entry_sun",
+                        "entry_mode",
+                        "entry_switch",
+                    )
                 ],
             }
         }
 
         result = await self._audit(registry, responses)
 
-        service_names = {"light.turn_on", "notify.notify", "light.turn_off"}
+        service_names = {
+            "light.turn_on",
+            "notify.notify",
+            "light.turn_off",
+            "input_boolean.turn_off",
+            "light.turn_",
+        }
         assert result["broken_references"] == []
         assert result["reference_coverage_complete"] is True
         assert "light.living_room" in result["reference_candidates"]
@@ -2869,6 +2889,71 @@ class TestAuditConfigOrphans:
         ]
         assert sorted(item["entity_id"] for item in dynamic_findings) == names
         assert result["registry_orphan_evidenced"] == []
+
+    @pytest.mark.asyncio
+    async def test_disabled_automation_is_not_evidenced_as_sourceless(self):
+        Path(self.config_path, "automations.yaml").write_text("[]\n", encoding="utf-8")
+        registry = self._registry(
+            {
+                "entity_id": "automation.paused",
+                "platform": "automation",
+                "unique_id": "paused",
+                "disabled_by": "user",
+            }
+        )
+
+        result = await self._audit(registry)
+
+        assert result["registry_orphan_evidenced"] == []
+        finding = self._finding(result, "automation.paused")
+        assert finding["class"] == "REGISTRY_ORPHAN_CANDIDATE"
+        assert finding["coverage"]["reasons"] == ["ENTITY_DISABLED"]
+
+    @pytest.mark.asyncio
+    async def test_entity_of_a_disabled_config_entry_is_not_evidenced(self):
+        Path(self.config_path, "automations.yaml").write_text("[]\n", encoding="utf-8")
+        registry = self._registry(
+            {"entity_id": "sensor.dormant_plug", "config_entry_id": "entry_off"}
+        )
+        registry["core.config_entries"] = {
+            "data": {
+                "entries": [
+                    {"entry_id": "entry_off", "domain": "mqtt", "disabled_by": "user"},
+                    {"entry_id": "entry_on", "domain": "mqtt", "disabled_by": None},
+                    "not-an-object",
+                ]
+            }
+        }
+        responses = {
+            "/api/config/config_entries/entry": {
+                "success": True,
+                "data": ["not-an-object", {"entry_id": "entry_off", "state": "not_loaded"}],
+            }
+        }
+
+        result = await self._audit(registry, responses)
+
+        assert result["registry_orphan_evidenced"] == []
+        finding = self._finding(result, "sensor.dormant_plug")
+        assert finding["class"] == "REGISTRY_ORPHAN_CANDIDATE"
+        assert finding["coverage"]["reasons"] == ["OWNER_CONFIG_ENTRY_DISABLED"]
+        assert result["runtime_evidence"]["config_entries_api"]["entry_count"] == 1
+
+    @pytest.mark.asyncio
+    async def test_readback_contract_is_explicit_even_when_a_finding_is_evidenced(self):
+        Path(self.config_path, "automations.yaml").write_text("[]\n", encoding="utf-8")
+        registry = self._registry(
+            {"entity_id": "sensor.registry_zombie", "config_entry_id": "entry_removed"}
+        )
+
+        result = await self._audit(registry)
+
+        assert result["registry_orphan_evidenced"] == ["sensor.registry_zombie"]
+        assert result["evidence_mode"] == "READ_EVIDENCE_ONLY"
+        assert result["needs_independent_current_readback"] is True
+        assert result["owner_policy_gate"] == "REQUIRED"
+        assert result["safe_to_delete"] is False
+        assert result["deletion_authorization"]["status"] == "DENIED"
 
     @pytest.mark.asyncio
     async def test_exception_handler(self):

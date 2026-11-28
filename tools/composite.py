@@ -34,6 +34,7 @@ from typing import Any
 import yaml
 
 from tools.automations import _deep_substitute_inputs, _extract_entities_recursive
+from tools.config_entry_lifecycle import fetch_entry_states
 from tools.orphan_evidence import (
     DYNAMIC_REFERENCE_UNRESOLVED,
     INSUFFICIENT_COVERAGE,
@@ -1575,6 +1576,28 @@ def _collect_definition_ids(sources: list[Any], *, by_key: bool) -> frozenset[st
     return frozenset(ids)
 
 
+def _disabled_config_entry_ids(config_entries_registry: dict[str, Any]) -> frozenset[str]:
+    """Collect the config entry ids the registry records as disabled.
+
+    Args:
+        config_entries_registry: Loaded ``core.config_entries`` registry.
+
+    Returns:
+        Entry ids that carry a truthy ``disabled_by`` value.
+    """
+    data = config_entries_registry.get("data")
+    entries = data.get("entries") if isinstance(data, dict) else None
+    if not isinstance(entries, list):
+        return frozenset()
+    return frozenset(
+        entry_id
+        for entry in entries
+        if isinstance(entry, dict)
+        and isinstance(entry_id := entry.get("entry_id"), str)
+        and entry.get("disabled_by")
+    )
+
+
 def _owner_evidence_sources(reasons: list[str]) -> list[str]:
     """Name the runtime sources a classification reason relied on.
 
@@ -1783,17 +1806,7 @@ def _do_audit_config_orphans(
 
         entry_states: dict[str, str] | None = None
         if ha_url and ha_token:
-            entry_result = make_ha_request(
-                ha_url, ha_token, "/api/config/config_entries/entry", timeout=30
-            )
-            if entry_result.get("success") and isinstance(entry_result.get("data"), list):
-                entry_states = {
-                    entry["entry_id"]: entry["state"]
-                    for entry in entry_result["data"]
-                    if isinstance(entry, dict)
-                    and isinstance(entry.get("entry_id"), str)
-                    and isinstance(entry.get("state"), str)
-                }
+            entry_states = fetch_entry_states(ha_url, ha_token, request_fn=make_ha_request)
 
         reference_coverage = {
             "configuration_yaml": configuration_coverage,
@@ -1845,6 +1858,7 @@ def _do_audit_config_orphans(
             },
         )
         dynamic_unresolved = sorted(dynamic_references)
+        disabled_owner_ids = _disabled_config_entry_ids(entry_reg)
         entity_by_id = {
             entity.get("entity_id"): entity
             for entity in entities
@@ -1868,6 +1882,7 @@ def _do_audit_config_orphans(
                 RuntimeEvidence(
                     states=states_by_id if states_api_ok else None,
                     defined_ids=defined_ids,
+                    disabled_owner_ids=disabled_owner_ids,
                 ),
             )
             if finding_class == REGISTRY_ORPHAN_EVIDENCED:
@@ -1978,6 +1993,9 @@ def _do_audit_config_orphans(
                 "generation": generation,
                 "registry_generation": registry_generation,
             },
+            "evidence_mode": "READ_EVIDENCE_ONLY",
+            "needs_independent_current_readback": True,
+            "owner_policy_gate": "REQUIRED",
             "deletion_authorization": {
                 "status": "DENIED",
                 "reason": "diagnostic evidence never grants deletion or remediation authority",
@@ -2201,6 +2219,9 @@ def register_composite_tools(  # type: ignore[no-untyped-def]
             - broken_references: entity references in configs but missing from registry
             - unused_blueprints: blueprint files not used by any automation or script
             - source_snapshot: config identity plus generation digest of scanned sources
+            - evidence_mode: always READ_EVIDENCE_ONLY; findings are evidence, never an action
+            - needs_independent_current_readback: always True; re-resolve ownership before acting
+            - owner_policy_gate: always REQUIRED; a separate owner policy must admit any cleanup
             - deletion_authorization: always DENIED; output never grants deletion
             - safe_to_delete: always False
             - summary: plain-text summary string
