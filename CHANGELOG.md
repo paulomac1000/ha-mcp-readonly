@@ -21,7 +21,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 - Template coverage resolves bounded nested `!include` and directory include forms, including `!include_dir_merge_list`, and reports inaccessible or unsupported required sources as insufficient coverage instead of a completed scan.
-- Source generation hashing handles cyclic and shared YAML aliases with bounded traversal rather than expanding alias trees.
+- Source generation hashing and every static reference walk handle cyclic and shared YAML aliases by visiting each node once rather than expanding alias trees. The source generation digest tags each node with its kind, so an empty mapping, an empty sequence, and an equal-looking scalar never share a digest.
 
 ## [2.4.0] - 2026-11-27
 
