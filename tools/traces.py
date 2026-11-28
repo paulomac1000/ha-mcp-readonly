@@ -21,15 +21,18 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import time
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+from tools.invocation import remaining_budget_seconds
 from tools.redaction import sanitize_response_data
 from tools.utils import _error_response, _success_response
 from tools.ws_transport import (
     HaWebSocketSession,
     TransportLimits,
     WebSocketAuthError,
+    WebSocketDeadlineError,
     WebSocketOversizedError,
     WebSocketRemoteError,
     WebSocketTransportError,
@@ -82,13 +85,19 @@ def _open_session(ha_url: str, ha_token: str) -> HaWebSocketSession:
     Returns:
         The authenticated session.
     """
+    remaining = remaining_budget_seconds()
+    deadline = None if remaining is None else time.monotonic() + remaining
+    session_deadline = (
+        SESSION_DEADLINE_S if remaining is None else min(SESSION_DEADLINE_S, remaining)
+    )
     return HaWebSocketSession.connect(
         ha_url,
         ha_token,
         limits=TransportLimits(
             command_timeout_s=COMMAND_TIMEOUT_S,
-            session_deadline_s=SESSION_DEADLINE_S,
+            session_deadline_s=session_deadline,
         ),
+        deadline_monotonic=deadline,
     )
 
 
@@ -104,6 +113,8 @@ def _classify_transport_error(exc: WebSocketTransportError) -> str:
     """Map a typed transport failure onto the trace error taxonomy."""
     if isinstance(exc, WebSocketAuthError):
         return "TRACE_UNAUTHORIZED"
+    if isinstance(exc, WebSocketDeadlineError):
+        return "DEADLINE_EXCEEDED"
     if isinstance(exc, WebSocketRemoteError):
         if exc.remote_code == "unauthorized":
             return "TRACE_UNAUTHORIZED"
@@ -145,11 +156,11 @@ def _parse_start(value: Any) -> datetime | None:
         return None
     try:
         parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError:
+        if parsed.tzinfo is None or parsed.utcoffset() is None:
+            return None
+        return parsed.astimezone(UTC)
+    except (ValueError, OverflowError):
         return None
-    if parsed.tzinfo is None or parsed.utcoffset() is None:
-        return None
-    return parsed.astimezone(UTC)
 
 
 def _validate(
@@ -168,7 +179,7 @@ def _validate(
         Tuple of canonical (domain, item_id, run_id, hours, limit) on success,
         or a serialized error string.
     """
-    if domain not in TRACE_DOMAINS:
+    if not isinstance(domain, str) or domain not in TRACE_DOMAINS:
         return _error(
             "INVALID_ARGUMENTS",
             "domain must be 'automation' or 'script'",
@@ -476,6 +487,7 @@ def _read_details(
     first_failure: str | None = None
     for entry, in_window in selected:
         run_id_value = str(entry["run_id"])
+        identity_conflict = False
         try:
             detail_raw = session.request(
                 "trace/get", {"domain": domain, "item_id": item_id, "run_id": run_id_value}
@@ -487,6 +499,7 @@ def _read_details(
                 or detail_raw.get("item_id") != item_id
                 or detail_raw.get("run_id") != run_id_value
             ):
+                identity_conflict = True
                 raise _TraceFailure("TRACE_MALFORMED", "returned an unexpected shape")
             evidence_items.append(_project_evidence(domain, item_id, detail_raw))
         except WebSocketTransportError as exc:
@@ -498,7 +511,7 @@ def _read_details(
         else:
             returned_in_window += int(in_window)
             continue
-        if run_id is not None:
+        if run_id is not None or identity_conflict:
             raise failure
         skipped += 1
         if first_failure is None:
@@ -551,7 +564,7 @@ def _build_response(
         },
         "authority": {
             "required_scope": "administrator",
-            "llat_authenticated": True,
+            "credential_authenticated": True,
             "note": (
                 "requires an administrator long-lived access token; "
                 "non-administrative authority fails closed"

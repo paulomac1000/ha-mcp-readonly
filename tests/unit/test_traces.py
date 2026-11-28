@@ -188,10 +188,11 @@ def _ok_session(trace_get=lambda payload: _detail(str(payload["run_id"])), **ove
 
 
 class TestValidation:
+    @pytest.mark.parametrize("domain", ["scene", [], {}, None, 7])
     @pytest.mark.asyncio
-    async def test_invalid_domain_is_rejected(self, mock_mcp):
+    async def test_invalid_domain_is_rejected(self, mock_mcp, domain):
         tool = _register(mock_mcp)
-        data = await _call(tool, domain="scene", item_id=ITEM_ID)
+        data = await _call(tool, domain=domain, item_id=ITEM_ID)
         assert data["success"] is False
         assert data["error"]["code"] == "INVALID_ARGUMENTS"
 
@@ -263,7 +264,7 @@ class TestSessionLifecycle:
     @pytest.mark.parametrize(
         ("failure", "code"),
         [
-            (WebSocketDeadlineError("slow"), "TRACE_UNAVAILABLE"),
+            (WebSocketDeadlineError("slow"), "DEADLINE_EXCEEDED"),
             (WebSocketAuthError("rejected"), "TRACE_UNAUTHORIZED"),
             (WebSocketOversizedError("huge"), "TRACE_OVERSIZED"),
         ],
@@ -290,6 +291,19 @@ class TestSessionLifecycle:
         session.close()
         with pytest.raises(WebSocketProtocolError, match="closed"):
             session.request("trace/get")
+
+    @pytest.mark.asyncio
+    async def test_open_session_uses_remaining_invocation_budget(self, mock_mcp):
+        from tools import traces as traces_module
+
+        with (
+            patch("tools.traces.remaining_budget_seconds", return_value=7.5),
+            patch("tools.traces.HaWebSocketSession.connect") as connect,
+        ):
+            traces_module._open_session("http://127.0.0.1:8123", "token")
+
+        assert connect.call_args.kwargs["deadline_monotonic"] is not None
+        assert connect.call_args.kwargs["limits"].session_deadline_s <= 7.5
 
     @pytest.mark.asyncio
     async def test_real_transport_reads_list_then_detail_then_closes(self, mock_mcp):
@@ -334,7 +348,19 @@ class TestSessionLifecycle:
 class TestSelectionAndProjection:
     @pytest.mark.asyncio
     async def test_happy_path_projects_bounded_evidence(self, mock_mcp):
-        session = _ok_session()
+        def detail_for(payload):
+            run_id = str(payload["run_id"])
+            return _detail(run_id, timestamp=_ts(hour=11 if run_id == "a-new" else 10))
+
+        session = _ok_session(
+            trace_get=detail_for,
+            **{
+                "trace/list": [
+                    _summary("z-old", _ts(hour=10)),
+                    _summary("a-new", _ts(hour=11)),
+                ]
+            },
+        )
         with patch("tools.traces._open_session", return_value=session):
             tool = _register(mock_mcp)
             data = await _call(tool, domain="automation", item_id=ITEM_ID, limit=2)
@@ -345,24 +371,25 @@ class TestSelectionAndProjection:
         assert data["ha_version"] == HA_VERSION
         assert data["source"]["kind"] == "HA_WEBSOCKET_TRACE_API"
         assert data["authority"]["required_scope"] == "administrator"
-        assert data["authority"]["llat_authenticated"] is True
+        assert data["authority"]["credential_authenticated"] is True
+        assert "llat_authenticated" not in data["authority"]
         assert data["requested_utc_window"]["end_utc"] == NOW.isoformat()
         assert data["requested_utc_window"]["hours"] == 24
 
-        # limit=2 with the run_id omitted selects the two most recent runs.
+        # The newer run sorts first by timestamp even though its ID sorts last.
         assert len(data["evidence"]) == 2
-        assert data["selected_run_ids"] == ["run3", "run2"]
+        assert data["selected_run_ids"] == ["a-new", "z-old"]
         assert data["retention"]["completeness"] == "RETAINED_TRACES_ONLY"
         assert data["covered_utc_window"]["observed_runs"] == 2
 
         newest = data["evidence"][0]
-        assert newest["run_id"] == "run3"
+        assert newest["run_id"] == "a-new"
         assert newest["state"] == "stopped"
         assert newest["script_execution"] == "finished"
         assert newest["last_step"] == "action/1"
-        assert newest["timestamp"]["start"] == "2026-11-27T10:00:00.123456+00:00"
-        assert newest["timestamp"]["finish"] == "2026-11-27T10:00:01.123456+00:00"
-        assert newest["context"]["id"] == "ctx-run3"
+        assert newest["timestamp"]["start"] == "2026-11-27T11:00:00.123456+00:00"
+        assert newest["timestamp"]["finish"] == "2026-11-27T11:00:01.123456+00:00"
+        assert newest["context"]["id"] == "ctx-a-new"
         assert newest["trigger"] == "time pattern"
         assert newest["not_triggered"] is False
         assert newest["run_error"] is False
@@ -472,6 +499,22 @@ class TestSelectionAndProjection:
         assert data["error"]["code"] == "TRACE_MALFORMED"
 
     @pytest.mark.asyncio
+    async def test_recent_detail_identity_conflict_is_malformed(self, mock_mcp):
+        def detail_for(payload):
+            run_id = str(payload["run_id"])
+            if run_id == "run3":
+                return _detail(run_id, item_id="other_automation")
+            return _detail(run_id)
+
+        session = _ok_session(trace_get=detail_for)
+        with patch("tools.traces._open_session", return_value=session):
+            tool = _register(mock_mcp)
+            data = await _call(tool, domain="automation", item_id=ITEM_ID, limit=2)
+
+        assert data["success"] is False
+        assert data["error"]["code"] == "TRACE_MALFORMED"
+
+    @pytest.mark.asyncio
     async def test_explicit_lookup_reports_retention_inside_the_window_only(self, mock_mcp):
         session = _ok_session(
             trace_get=_detail("old"),
@@ -573,6 +616,7 @@ class TestOfficialTimestampShape:
             {"start": "not-a-date", "finish": None},
             {"start": 1764237600.0, "finish": None},
             {"start": "2026-11-27T11:00:00", "finish": None},
+            {"start": "0001-01-01T00:00:00+01:00", "finish": None},
             {"finish": "2026-11-27T11:00:01.000000+00:00"},
             "2026-11-27T11:00:00+00:00",
             None,
@@ -627,7 +671,7 @@ class TestErrorClassification:
         assert data["error"]["code"] == "TRACE_UNAUTHORIZED"
 
     @pytest.mark.asyncio
-    async def test_deadline_is_unavailable(self, mock_mcp):
+    async def test_deadline_is_deadline_exceeded(self, mock_mcp):
         data = await self._call_with_session(
             mock_mcp,
             {
@@ -636,7 +680,7 @@ class TestErrorClassification:
             },
         )
         assert data["success"] is False
-        assert data["error"]["code"] == "TRACE_UNAVAILABLE"
+        assert data["error"]["code"] == "DEADLINE_EXCEEDED"
 
     @pytest.mark.asyncio
     async def test_oversized_frame_is_oversized(self, mock_mcp):
@@ -698,7 +742,7 @@ class TestErrorClassification:
             run_id="run2",
         )
         assert data["success"] is False
-        assert data["error"]["code"] == "TRACE_UNAVAILABLE"
+        assert data["error"]["code"] == "DEADLINE_EXCEEDED"
 
     @pytest.mark.asyncio
     async def test_malformed_detail_for_explicit_run_is_malformed(self, mock_mcp):
@@ -715,7 +759,7 @@ class TestErrorClassification:
         assert data["error"]["code"] == "TRACE_MALFORMED"
 
     @pytest.mark.asyncio
-    async def test_all_multi_run_get_failures_are_unavailable(self, mock_mcp):
+    async def test_all_multi_run_get_deadlines_are_deadline_exceeded(self, mock_mcp):
         outcomes: dict[str, Any] = {
             "get_config": {"version": HA_VERSION},
             "trace/list": _list_payload(),
@@ -723,7 +767,7 @@ class TestErrorClassification:
         }
         data = await self._call_with_session(mock_mcp, outcomes)
         assert data["success"] is False
-        assert data["error"]["code"] == "TRACE_UNAVAILABLE"
+        assert data["error"]["code"] == "DEADLINE_EXCEEDED"
 
 
 class TestRedactionBounds:
