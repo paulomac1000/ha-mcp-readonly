@@ -137,8 +137,19 @@ jobs:
         run: |
           set -euo pipefail
           # The expectation comes from the selected revision's own declaration, so a
-          # historical release is compared with the catalog it actually shipped.
-          expected_tools="$(python3 "${GITHUB_WORKSPACE:-$PWD}/scripts/expected_tool_count.py")"
+          # historical release is compared with the catalog it actually shipped. The
+          # reader lives in the workflow because the checked-out revision may predate it.
+          expected_tools="$(python3 - <<'PY'
+          import re
+          from pathlib import Path
+
+          declaration = Path(".github/ci-cd-config.yaml").read_text(encoding="utf-8")
+          match = re.search(r"^expected_tools:\s*(\d+)\s*(?:#.*)?$", declaration, re.MULTILINE)
+          if match is None or int(match.group(1)) <= 0:
+              raise SystemExit(".github/ci-cd-config.yaml must declare expected_tools as a positive integer")
+          print(match.group(1))
+          PY
+          )"
           [[ "$expected_tools" =~ ^[1-9][0-9]*$ ]]
           trap 'docker rm -f ha-mcp-quarantine-amd64 ha-mcp-quarantine-arm64 2>/dev/null || true' EXIT
           [[ "$QUARANTINE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]

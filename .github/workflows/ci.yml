@@ -220,6 +220,8 @@ jobs:
                           / "scripts"
                           / "expected_tool_count.py"
                       ),
+                      "--root",
+                      os.environ["GITHUB_WORKSPACE"],
                   ],
                   check=True,
                   capture_output=True,
@@ -258,6 +260,8 @@ jobs:
                           / "scripts"
                           / "expected_tool_count.py"
                       ),
+                      "--root",
+                      os.environ["GITHUB_WORKSPACE"],
                   ],
                   check=True,
                   capture_output=True,
@@ -336,7 +340,7 @@ jobs:
         run: |
           IMAGE=ha-mcp-readonly:${ASSESSED_SHA}-${{ matrix.arch }}
           # Expected catalog size comes from this revision's declaration, not the image.
-          EXPECTED_TOOLS="$(python3 "${GITHUB_WORKSPACE:-$PWD}/scripts/expected_tool_count.py")"
+          EXPECTED_TOOLS="$(python3 "${GITHUB_WORKSPACE:-$PWD}/scripts/expected_tool_count.py" --root "${GITHUB_WORKSPACE:-$PWD}")"
           test "$(docker run --rm --platform linux/${{ matrix.arch }} --entrypoint=id "$IMAGE" -u)" = "10001"
           docker run --rm --platform linux/${{ matrix.arch }} --entrypoint=python \
             -e MCP_TRANSPORT=stdio -e MCP_DEV_TOOLS_ENABLED=0 \
