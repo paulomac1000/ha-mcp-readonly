@@ -42,6 +42,9 @@ DEFAULT_SESSION_DEADLINE_S = 30.0
 DEFAULT_MAX_FRAME_BYTES = 8 * 1024 * 1024
 CLOSE_TIMEOUT_S = 3.0
 _MAX_UNMATCHED_FRAMES = 32
+# Addresses tried per connection. Each attempt gets the full connect budget, so
+# the total connect wait is bounded by this many budgets.
+_MAX_CONNECT_ATTEMPTS = 3
 # RFC 6455 close code the client uses when a frame exceeds ``max_size``.
 _MESSAGE_TOO_BIG_CLOSE_CODE = 1009
 _REFUSED_MESSAGE = (
@@ -177,6 +180,10 @@ def _open_transport_socket(ha_url: str, timeout: float) -> socket.socket:
             budget.
         WebSocketTransportError: The name could not be resolved, or the TCP
             connect failed.
+
+    At most ``_MAX_CONNECT_ATTEMPTS`` resolved addresses are tried. A connect
+    timeout on one address does not hide a working address behind it, which
+    matters for dual-stack hosts whose first record is unreachable.
     """
     parsed = urlparse(ha_url)
     secure = parsed.scheme == "https"
@@ -201,13 +208,16 @@ def _open_transport_socket(ha_url: str, timeout: float) -> socket.socket:
         candidates = [target]
 
     failure: Exception | None = None
-    for info in candidates:
+    timed_out: TimeoutError | None = None
+    for info in candidates[:_MAX_CONNECT_ATTEMPTS]:
         try:
             return _connect_tcp(info, timeout)
         except TimeoutError as exc:
-            raise WebSocketDeadlineError(f"connect exceeded its budget: {exc}") from exc
+            timed_out = exc
         except (OSError, UnicodeError) as exc:
             failure = exc
+    if timed_out is not None:
+        raise WebSocketDeadlineError(f"connect exceeded its budget: {timed_out}") from timed_out
     kind = type(failure).__name__ if failure is not None else "no address"
     raise WebSocketTransportError(f"connect failed: {kind}") from failure
 

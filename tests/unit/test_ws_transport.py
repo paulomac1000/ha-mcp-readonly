@@ -462,6 +462,43 @@ class TestConnectDestination:
         # The caller got its deadline back; nothing was dialled with a late answer.
         socket_factory.assert_not_called()
 
+    def test_https_connect_timeout_tries_the_next_resolved_address(self) -> None:
+        connection = FakeConnection(list(AUTH_OK_SESSION))
+        blackholed, working = _fake_socket(), _fake_socket()
+        blackholed.connect.side_effect = TimeoutError("unreachable AAAA record")
+        with (
+            patch(
+                "tools.utils.socket.getaddrinfo",
+                return_value=_addrinfo("2001:db8::1", "10.0.0.5", port=443),
+            ),
+            patch(
+                "tools.ws_transport.socket.socket", side_effect=[blackholed, working]
+            ) as socket_factory,
+            patch("websockets.sync.client.connect", return_value=connection) as ws_connect,
+        ):
+            HaWebSocketSession.connect("https://ha.example.com", "synthetic-admin-token").close()
+        # A blackholed first address must not hide the working one behind it.
+        assert socket_factory.call_count == 2
+        blackholed.close.assert_called_once_with()
+        working.connect.assert_called_once_with(("10.0.0.5", 443))
+        assert ws_connect.call_args.kwargs["sock"] is working
+
+    def test_connect_attempts_are_capped(self) -> None:
+        sockets = [_fake_socket() for _ in range(5)]
+        for sock in sockets:
+            sock.connect.side_effect = TimeoutError("blackholed")
+        with (
+            patch(
+                "tools.utils.socket.getaddrinfo",
+                return_value=_addrinfo(*(f"10.0.0.{index}" for index in range(5)), port=443),
+            ),
+            patch("tools.ws_transport.socket.socket", side_effect=sockets) as socket_factory,
+            pytest.raises(WebSocketDeadlineError),
+        ):
+            HaWebSocketSession.connect("https://ha.example.com", "synthetic-admin-token")
+        # The total wait stays bounded: at most three addresses are tried.
+        assert socket_factory.call_count == 3
+
 
 class TestConnectFailureCleanup:
     def _connect_expecting(self, connection: FakeConnection, error: type[Exception]) -> None:
