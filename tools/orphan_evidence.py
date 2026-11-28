@@ -29,16 +29,29 @@ SOURCE_DEFINED_PLATFORMS = frozenset({"automation", "script"})
 # Authoritative config-entry states under which the owner is configured but
 # nothing is loaded behind it. Transitional states (setup_retry,
 # setup_in_progress, unload_in_progress) are deliberately absent: the owner is
-# still arriving, so its absence at one observation instant proves nothing. This
-# is narrower than the lifecycle set in ``config_entry_lifecycle``, which reports
-# every non-loaded state as CONFIGURED_NOT_LOADED.
+# still arriving, so its absence at one observation instant proves nothing.
+# failed_unload is absent for the same reason in reverse: unloading failed, so
+# the owner was never shown to have stopped. This is narrower than the lifecycle
+# set in ``config_entry_lifecycle``, which reports every non-loaded state as
+# CONFIGURED_NOT_LOADED.
 _OWNER_ABSENT_API_STATES = frozenset(
     {
         "not_loaded",
         "setup_error",
         "failed",
         "migration_error",
-        "failed_unload",
+    }
+)
+
+# Observations that contradict owner-absence evidence. A finding that carries
+# one of them stays a candidate even when positive evidence was also observed.
+_PROMOTION_BLOCKING_REASONS = frozenset(
+    {
+        "RUNTIME_ENTITY_PRESENT",
+        "OWNER_CONFIG_ENTRY_FAILED_UNLOAD",
+        "OWNER_CONFIG_ENTRY_SETUP_RETRY",
+        "OWNER_CONFIG_ENTRY_SETUP_IN_PROGRESS",
+        "OWNER_CONFIG_ENTRY_UNLOAD_IN_PROGRESS",
     }
 )
 
@@ -58,17 +71,24 @@ class RuntimeEvidence:
     """Authoritative runtime observations used as owner evidence.
 
     Attributes:
-        states: Current state objects by ``entity_id``. ``None`` when the
-            states API could not be read; an absent key then means nothing.
+        states: State objects by ``entity_id``. ``None`` when the states API
+            could not be read; an absent key means nothing unless
+            ``states_complete`` is set.
         defined_ids: Definition ids found in the scanned sources, keyed by
             platform. A platform is present only when its sources were scanned.
         disabled_owner_ids: Config entry ids recorded as disabled. A disabled
             owner still exists, so nothing observed about it is evidence.
+        disabled_owners_known: Whether the registry that records disabled
+            config entries could be read.
+        states_complete: Whether every row of the states response was usable.
+            Rows that had to be discarded may have held the entity.
     """
 
     states: Mapping[str, Mapping[str, Any]] | None
     defined_ids: Mapping[str, frozenset[str]]
     disabled_owner_ids: frozenset[str] = frozenset()
+    disabled_owners_known: bool = True
+    states_complete: bool = True
 
 
 def source_coverage_complete(
@@ -136,6 +156,7 @@ def classify_registry_entity(
     coverage: Mapping[str, str],
     entry_states: Mapping[str, str] | None,
     runtime: RuntimeEvidence | None = None,
+    entry_states_complete: bool = True,
 ) -> tuple[str, OwnerIdentity, list[str]]:
     """Classify one registry entity without granting deletion authority.
 
@@ -145,7 +166,8 @@ def classify_registry_entity(
     definition missing from complete sources while the runtime does not have the
     object either, or an owner missing from the config-entry API while the
     runtime does not have the object. Any gap in that evidence keeps the entity
-    a candidate and names the gap.
+    a candidate and names the gap, and an observation that contradicts the
+    evidence keeps it a candidate as well.
 
     Args:
         entity_id: Registry entity identifier.
@@ -160,6 +182,8 @@ def classify_registry_entity(
             except an explicit owner state under which nothing is loaded. A
             disabled entity or a disabled owner is never evidenced, because a
             disabled object has no runtime state by design.
+        entry_states_complete: Whether every row of the config-entry API
+            response was usable; an owner is only absent from a complete read.
 
     Returns:
         The finding class, the owner identity, and the reasons for the class.
@@ -179,19 +203,29 @@ def classify_registry_entity(
         # the runtime and from the scanned definitions says nothing.
         return REGISTRY_ORPHAN_CANDIDATE, owner, ["ENTITY_DISABLED"]
 
+    disabled_owner_ids = runtime.disabled_owner_ids if runtime is not None else frozenset()
+    disabled_owners_known = runtime.disabled_owners_known if runtime is not None else True
+
     stale: list[str] = []
     gaps: list[str] = []
     state: Mapping[str, Any] | None = None
     state_known = False
     if runtime is not None and runtime.states is not None:
-        state_known = True
         state = runtime.states.get(entity_id)
         if isinstance(state, Mapping):
+            state_known = True
             attributes = state.get("attributes")
             if isinstance(attributes, Mapping) and attributes.get("restored") is True:
                 stale.append("ENTITY_RESTORED_BY_RUNTIME")
             else:
                 gaps.append("RUNTIME_ENTITY_PRESENT")
+        elif runtime.states_complete:
+            # The runtime answered completely and does not have the object.
+            state_known = True
+        else:
+            # Rows of the response had to be discarded, so the object may be
+            # among them.
+            gaps.append("RUNTIME_STATE_UNAVAILABLE")
     else:
         gaps.append("RUNTIME_STATE_UNAVAILABLE")
 
@@ -199,7 +233,7 @@ def classify_registry_entity(
     if (
         runtime is not None
         and platform in SOURCE_DEFINED_PLATFORMS
-        and platform in runtime.defined_ids
+        and platform in (runtime.defined_ids)
     ):
         unique_id = entity.get("unique_id")
         if isinstance(unique_id, str) and unique_id in runtime.defined_ids[platform]:
@@ -213,19 +247,28 @@ def classify_registry_entity(
         else:
             owner_state = entry_states.get(owner.config_entry_id)
             if owner_state in _OWNER_ABSENT_API_STATES:
-                stale.append(f"OWNER_CONFIG_ENTRY_{owner_state.upper()}")
+                if owner_state == "not_loaded" and not disabled_owners_known:
+                    # A disabled config entry also reports not_loaded, and the
+                    # registry that would tell them apart could not be read.
+                    gaps.append("OWNER_DISABLED_STATUS_UNKNOWN")
+                else:
+                    stale.append(f"OWNER_CONFIG_ENTRY_{owner_state.upper()}")
             elif owner_state is None:
-                if state_known and state is None:
+                if not entry_states_complete:
+                    gaps.append("CONFIG_ENTRY_API_DEGRADED")
+                elif state_known and state is None:
                     stale.append("OWNER_CONFIG_ENTRY_ABSENT")
                 # Otherwise the runtime has the object or could not be read:
                 # the missing API row alone is not evidence.
             else:
                 gaps.append(f"OWNER_CONFIG_ENTRY_{owner_state.upper()}")
 
-    if owner.config_entry_id is not None and owner.config_entry_id in (
-        runtime.disabled_owner_ids if runtime is not None else frozenset()
-    ):
+    if owner.config_entry_id is not None and owner.config_entry_id in disabled_owner_ids:
         return REGISTRY_ORPHAN_CANDIDATE, owner, ["OWNER_CONFIG_ENTRY_DISABLED"]
+    if stale and not _PROMOTION_BLOCKING_REASONS.isdisjoint(gaps):
+        # Positive evidence beside an observation that contradicts it proves
+        # nothing yet; the entity stays a candidate and both are named.
+        return REGISTRY_ORPHAN_CANDIDATE, owner, stale + gaps
     if stale:
         return REGISTRY_ORPHAN_EVIDENCED, owner, stale
     return REGISTRY_ORPHAN_CANDIDATE, owner, gaps or ["NO_OWNER_EVIDENCE"]

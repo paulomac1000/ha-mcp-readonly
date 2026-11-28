@@ -24,7 +24,9 @@ COVERAGE = {
 NO_ENTITIES_IN_RUNTIME = RuntimeEvidence(states={}, defined_ids={})
 
 
-def classify(entity, entry_states=None, runtime=None, referenced=frozenset()):
+def classify(
+    entity, entry_states=None, runtime=None, referenced=frozenset(), entry_states_complete=True
+):
     """Classify one unreferenced registry entity under the given evidence."""
     return classify_registry_entity(
         entity["entity_id"],
@@ -35,6 +37,7 @@ def classify(entity, entry_states=None, runtime=None, referenced=frozenset()):
         COVERAGE,
         entry_states,
         runtime,
+        entry_states_complete,
     )
 
 
@@ -85,7 +88,7 @@ def test_missing_config_entry_contradicted_by_live_entity_stays_candidate():
 def test_owner_without_loaded_runtime_is_evidenced():
     entity = {"entity_id": "sensor.dormant", "config_entry_id": "entry_dormant"}
 
-    for state in ("not_loaded", "setup_error", "failed", "migration_error", "failed_unload"):
+    for state in ("not_loaded", "setup_error", "failed", "migration_error"):
         finding, _owner, reasons = classify(entity, {"entry_dormant": state})
         assert finding == REGISTRY_ORPHAN_EVIDENCED
         assert reasons == [f"OWNER_CONFIG_ENTRY_{state.upper()}"], state
@@ -264,3 +267,82 @@ def test_disabled_owner_overrides_restored_evidence():
 
     assert finding == REGISTRY_ORPHAN_CANDIDATE
     assert reasons == ["OWNER_CONFIG_ENTRY_DISABLED"]
+
+
+def test_failed_unload_does_not_prove_the_owner_is_absent():
+    # Unloading failed, so the owner was never shown to have stopped.
+    entity = {"entity_id": "sensor.stuck", "config_entry_id": "entry_stuck"}
+
+    finding, _owner, reasons = classify(
+        entity, {"entry_stuck": "failed_unload"}, NO_ENTITIES_IN_RUNTIME
+    )
+
+    assert finding == REGISTRY_ORPHAN_CANDIDATE
+    assert reasons == ["OWNER_CONFIG_ENTRY_FAILED_UNLOAD"]
+
+
+def test_live_entity_blocks_promotion_under_a_not_loaded_owner():
+    entity = {"entity_id": "sensor.alive", "config_entry_id": "entry_off"}
+    runtime = RuntimeEvidence(
+        states={"sensor.alive": {"state": "on", "attributes": {}}}, defined_ids={}
+    )
+
+    finding, _owner, reasons = classify(entity, {"entry_off": "not_loaded"}, runtime)
+
+    assert finding == REGISTRY_ORPHAN_CANDIDATE
+    assert reasons == ["OWNER_CONFIG_ENTRY_NOT_LOADED", "RUNTIME_ENTITY_PRESENT"]
+
+
+def test_transitional_owner_blocks_restored_evidence():
+    entity = {"entity_id": "sensor.zombie", "config_entry_id": "entry_retry"}
+    runtime = RuntimeEvidence(
+        states={"sensor.zombie": {"state": "unavailable", "attributes": {"restored": True}}},
+        defined_ids={},
+    )
+
+    finding, _owner, reasons = classify(entity, {"entry_retry": "setup_retry"}, runtime)
+
+    assert finding == REGISTRY_ORPHAN_CANDIDATE
+    assert reasons == ["ENTITY_RESTORED_BY_RUNTIME", "OWNER_CONFIG_ENTRY_SETUP_RETRY"]
+
+
+def test_degraded_states_read_cannot_confirm_absence():
+    degraded = RuntimeEvidence(states={}, defined_ids={}, states_complete=False)
+    stale = {"entity_id": "sensor.stale", "config_entry_id": "entry_removed"}
+
+    finding, _owner, reasons = classify(stale, {}, degraded)
+
+    assert finding == REGISTRY_ORPHAN_CANDIDATE
+    assert reasons == ["RUNTIME_STATE_UNAVAILABLE"]
+
+    # An explicit owner state does not depend on the runtime.
+    dormant = {"entity_id": "sensor.dormant", "config_entry_id": "entry_off"}
+    finding, _owner, reasons = classify(dormant, {"entry_off": "not_loaded"}, degraded)
+    assert finding == REGISTRY_ORPHAN_EVIDENCED
+    assert reasons == ["OWNER_CONFIG_ENTRY_NOT_LOADED"]
+
+
+def test_degraded_config_entry_read_cannot_confirm_an_absent_owner():
+    entity = {"entity_id": "sensor.stale", "config_entry_id": "entry_removed"}
+
+    finding, _owner, reasons = classify(
+        entity, {}, NO_ENTITIES_IN_RUNTIME, entry_states_complete=False
+    )
+
+    assert finding == REGISTRY_ORPHAN_CANDIDATE
+    assert reasons == ["CONFIG_ENTRY_API_DEGRADED"]
+
+
+def test_unknown_disabled_status_blocks_not_loaded_evidence():
+    entity = {"entity_id": "sensor.dormant", "config_entry_id": "entry_off"}
+    runtime = RuntimeEvidence(states={}, defined_ids={}, disabled_owners_known=False)
+
+    finding, _owner, reasons = classify(entity, {"entry_off": "not_loaded"}, runtime)
+
+    assert finding == REGISTRY_ORPHAN_CANDIDATE
+    assert reasons == ["OWNER_DISABLED_STATUS_UNKNOWN"]
+
+    # A failed setup is not a disabled owner, whatever the registry says.
+    finding, _owner, reasons = classify(entity, {"entry_off": "setup_error"}, runtime)
+    assert finding == REGISTRY_ORPHAN_EVIDENCED
+    assert reasons == ["OWNER_CONFIG_ENTRY_SETUP_ERROR"]
