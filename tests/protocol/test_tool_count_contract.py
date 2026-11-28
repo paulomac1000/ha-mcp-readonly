@@ -15,6 +15,7 @@ from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
+import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts" / "expected_tool_count.py"
@@ -81,8 +82,45 @@ def test_workflows_read_the_declaration_instead_of_a_literal() -> None:
     for workflow in workflows:
         text = workflow.read_text(encoding="utf-8")
         assert not HARDCODED_COUNT.search(text), f"{workflow.name} hardcodes the tool count"
-    publisher = (ROOT / ".github" / "workflows" / "publish.yml").read_text(encoding="utf-8")
-    assert "scripts/expected_tool_count.py" in publisher
+    ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    # CI always runs the workflows of the revision under test, so it can use the script.
+    assert "scripts/expected_tool_count.py" in ci
+
+
+def test_script_defaults_to_its_own_revision_root() -> None:
+    # CI reads the declaration from an unrelated working directory (the wheel smoke
+    # step runs from /tmp); the default root must not depend on the caller's cwd.
+    completed = subprocess.run(
+        [sys.executable, str(SCRIPT)], cwd="/tmp", capture_output=True, text=True, timeout=30
+    )
+    assert completed.returncode == 0, completed.stderr
+    declared = int(
+        re.search(
+            r"^expected_tools:\s*(\d+)\s*$",
+            (ROOT / ".github" / "ci-cd-config.yaml").read_text(encoding="utf-8"),
+            re.MULTILINE,
+        ).group(1)
+    )
+    assert int(completed.stdout.strip()) == declared
+
+
+def test_publisher_reads_the_declaration_without_the_revision_scripts() -> None:
+    # A manual release checks out an ancestor that may predate the reader script,
+    # so the publisher must understand the declaration on its own.
+    workflow = yaml.safe_load(
+        (ROOT / ".github" / "workflows" / "publish.yml").read_text(encoding="utf-8")
+    )
+    commands = "\n".join(
+        step.get("run", "") for step in workflow["jobs"]["validate-build"]["steps"]
+    )
+    assert "expected_tool_count.py" not in commands
+    smoke = next(
+        step["run"]
+        for step in workflow["jobs"]["validate-build"]["steps"]
+        if step.get("name") == "Smoke quarantined candidate on every published platform"
+    )
+    assert "ci-cd-config.yaml" in smoke
+    assert "expected_tools" in smoke
 
 
 def test_script_reads_the_selected_revision_declaration(tmp_path: Path) -> None:

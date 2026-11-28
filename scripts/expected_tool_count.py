@@ -51,8 +51,10 @@ def main() -> None:
     parser.add_argument(
         "--root",
         type=Path,
-        default=Path.cwd(),
-        help="Repository root of the selected revision (default: current directory)",
+        # Default to the revision that ships this script, never to the caller's
+        # working directory: CI reads the declaration from outside the checkout.
+        default=Path(__file__).resolve().parents[1],
+        help="Repository root of the selected revision (default: the revision of this script)",
     )
     args = parser.parse_args()
     try:
