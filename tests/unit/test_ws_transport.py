@@ -625,6 +625,21 @@ def _clocked_session(
 
 
 class TestCommandDeadlines:
+    def test_constructor_preserves_the_original_absolute_deadline(self) -> None:
+        clock = FakeClock()
+        clock.now = 103.0
+        connection = FakeConnection(list(AUTH_OK_SESSION))
+        with patch("tools.ws_transport.time.monotonic", clock.monotonic):
+            session = HaWebSocketSession(
+                connection,
+                access_token="token-value",
+                limits=TransportLimits(command_timeout_s=5.0, session_deadline_s=20.0),
+                deadline_monotonic=105.0,
+            )
+            clock.now = 104.0
+            assert session._remaining_time() == pytest.approx(1.0)
+            session.close()
+
     def test_expired_session_deadline_raises_before_the_request_is_sent(self) -> None:
         connection = ClockedConnection(FakeClock(), list(AUTH_OK_SESSION))
         with _clocked_session(

@@ -287,7 +287,12 @@ class HaWebSocketSession:
     """
 
     def __init__(
-        self, connection: Any, *, access_token: str, limits: TransportLimits | None = None
+        self,
+        connection: Any,
+        *,
+        access_token: str,
+        limits: TransportLimits | None = None,
+        deadline_monotonic: float | None = None,
     ) -> None:
         """Wrap an already-open WebSocket connection and authenticate it.
 
@@ -296,6 +301,7 @@ class HaWebSocketSession:
                 ``close()`` with the ``websockets.sync.client`` semantics.
             access_token: Long-lived access token for the ``auth`` frame.
             limits: Wait and size budgets.
+            deadline_monotonic: Optional original absolute invocation deadline.
 
         Raises:
             WebSocketAuthError: The token was rejected.
@@ -307,6 +313,8 @@ class HaWebSocketSession:
         self._access_token = access_token
         self._limits = limits if limits is not None else TransportLimits()
         self._deadline = time.monotonic() + self._limits.session_deadline_s
+        if deadline_monotonic is not None:
+            self._deadline = min(self._deadline, deadline_monotonic)
         self._closed = False
         self._next_id = 1
         self._authenticate()
@@ -377,23 +385,16 @@ class HaWebSocketSession:
         except Exception as exc:
             _close_quietly(sock)
             raise WebSocketTransportError(f"connect failed: {type(exc).__name__}") from exc
-        session_deadline = active_limits.session_deadline_s
-        if deadline_monotonic is not None:
-            session_deadline = min(
-                session_deadline,
-                max(0.0, deadline_monotonic - time.monotonic()),
-            )
-            if session_deadline <= 0:
-                _close_quietly(connection)
-                raise WebSocketDeadlineError("the absolute invocation deadline was exhausted")
-        session_limits = TransportLimits(
-            connect_timeout_s=active_limits.connect_timeout_s,
-            command_timeout_s=active_limits.command_timeout_s,
-            session_deadline_s=session_deadline,
-            max_frame_bytes=active_limits.max_frame_bytes,
-        )
+        if deadline_monotonic is not None and deadline_monotonic <= time.monotonic():
+            _close_quietly(connection)
+            raise WebSocketDeadlineError("the absolute invocation deadline was exhausted")
         try:
-            return cls(connection, access_token=ha_token, limits=session_limits)
+            return cls(
+                connection,
+                access_token=ha_token,
+                limits=active_limits,
+                deadline_monotonic=deadline_monotonic,
+            )
         except BaseException:
             # The caller never sees this connection, so nothing else could close it.
             _close_quietly(connection)
