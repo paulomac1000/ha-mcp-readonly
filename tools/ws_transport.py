@@ -5,16 +5,27 @@ request-id correlation, deadline/timeout enforcement, and a per-frame byte
 bound. It never falls back to frontend cookies or REST trace endpoints and
 never caches credentials. Every failure is classified into a typed exception
 so callers can map transport outcomes onto their own error contracts.
+
+Transport security has one owner shared with the REST client: a cleartext
+destination is refused unless every resolved address is private, and the
+connection is then pinned to a validated address while the configured
+hostname keeps driving the ``Host`` header and TLS identity. The transport
+never uses a configured proxy and never follows redirects, because Home
+Assistant receives the token in an ``auth`` frame after the handshake rather
+than in a header a redirect could strip.
 """
 
 from __future__ import annotations
 
 import json
 import logging
+import socket
 import time
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlparse
+
+from tools.utils import _validated_cleartext_target
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -25,6 +36,8 @@ DEFAULT_SESSION_DEADLINE_S = 30.0
 DEFAULT_MAX_FRAME_BYTES = 8 * 1024 * 1024
 CLOSE_TIMEOUT_S = 3.0
 _MAX_UNMATCHED_FRAMES = 32
+# RFC 6455 close code the client uses when a frame exceeds ``max_size``.
+_MESSAGE_TOO_BIG_CLOSE_CODE = 1009
 
 
 class WebSocketTransportError(Exception):
@@ -37,6 +50,12 @@ class WebSocketAuthError(WebSocketTransportError):
     """Home Assistant rejected the long-lived access token."""
 
     code = "AUTH_FAILED"
+
+
+class WebSocketInsecureTransportError(WebSocketTransportError):
+    """The token would have crossed a cleartext connection to a non-local destination."""
+
+    code = "INSECURE_TRANSPORT"
 
 
 class WebSocketProtocolError(WebSocketTransportError):
@@ -94,6 +113,68 @@ def _assert_http_https(ha_url: str) -> None:
         raise ValueError("HA_URL must use http or https")
 
 
+def _open_transport_socket(ha_url: str, timeout: float) -> socket.socket:
+    """Open the TCP socket the WebSocket handshake will run on.
+
+    Args:
+        ha_url: Configured Home Assistant base URL.
+        timeout: TCP connect budget in seconds.
+
+    Returns:
+        A connected socket. For ``http`` it is pinned to a validated private
+        address of the configured hostname; for ``https`` it is the ordinary
+        resolution of that hostname.
+
+    Raises:
+        WebSocketInsecureTransportError: A cleartext destination did not
+            resolve exclusively to private addresses.
+        WebSocketDeadlineError: The TCP connect exceeded its budget.
+        WebSocketTransportError: The TCP connect failed.
+    """
+    parsed = urlparse(ha_url)
+    if parsed.scheme == "http":
+        validated = _validated_cleartext_target(ha_url)
+        if validated is None:
+            raise WebSocketInsecureTransportError(
+                "refusing to send the access token over a cleartext WebSocket to a "
+                "non-local destination; use HTTPS or a local address"
+            )
+        target = urlparse(validated[0])
+        host, port = target.hostname or "", target.port or 80
+    else:
+        host, port = parsed.hostname or "", parsed.port or 443
+    try:
+        # socket.getaddrinfo does not apply IDNA itself; keep non-ASCII hosts resolvable.
+        ascii_host = host.encode("idna").decode("ascii") if not host.isascii() else host
+        return socket.create_connection((ascii_host, port), timeout)
+    except TimeoutError as exc:
+        raise WebSocketDeadlineError(f"connect exceeded its budget: {exc}") from exc
+    except (OSError, UnicodeError) as exc:
+        raise WebSocketTransportError(f"connect failed: {type(exc).__name__}") from exc
+
+
+def _close_quietly(closable: Any) -> None:
+    """Close a connection or socket without masking the failure being handled."""
+    try:
+        closable.close()
+    except Exception as exc:
+        _LOGGER.debug("WebSocket close failed: %s", type(exc).__name__)
+
+
+def _closed_because_frame_too_large(exc: Exception) -> bool:
+    """Report whether the real client closed the connection over an oversized frame.
+
+    Args:
+        exc: The exception raised by the underlying ``recv``.
+
+    Returns:
+        True when the received close frame carries the ``message too big`` code.
+    """
+    received = getattr(exc, "rcvd", None)
+    code = getattr(received, "code", None)
+    return isinstance(code, int) and code == _MESSAGE_TOO_BIG_CLOSE_CODE
+
+
 @dataclass(frozen=True)
 class TransportLimits:
     """Bounded wait and size budgets for one WebSocket session."""
@@ -148,6 +229,11 @@ class HaWebSocketSession:
     ) -> HaWebSocketSession:
         """Open and authenticate a real WebSocket session.
 
+        The TCP socket is opened here and handed to the client so that a
+        cleartext connection is pinned to a validated private address, the
+        configured hostname keeps driving ``Host`` and TLS identity, no proxy
+        is used, and no redirect can carry the ``auth`` frame to another host.
+
         Args:
             ha_url: Configured Home Assistant base URL.
             ha_token: Long-lived access token used for the ``auth`` frame.
@@ -158,41 +244,73 @@ class HaWebSocketSession:
 
         Raises:
             WebSocketAuthError: The token was rejected.
+            WebSocketInsecureTransportError: A cleartext destination is not a
+                validated local address.
             WebSocketProtocolError: The handshake deviated from the protocol.
             WebSocketDeadlineError: The handshake exceeded its wait budget.
             WebSocketOversizedError: The server sent an oversized frame.
-            WebSocketTransportError: Connection or transport failure.
+            WebSocketTransportError: Connection, redirect, or transport failure.
             ValueError: The base URL is not http or https.
         """
         _assert_http_https(ha_url)
         active_limits = limits if limits is not None else TransportLimits()
+        sock = _open_transport_socket(ha_url, active_limits.connect_timeout_s)
         from websockets.sync.client import connect as ws_connect
 
         try:
             connection = ws_connect(
                 websocket_url(ha_url),
+                sock=sock,
                 open_timeout=active_limits.connect_timeout_s,
                 close_timeout=CLOSE_TIMEOUT_S,
                 max_size=active_limits.max_frame_bytes,
+                proxy=None,
             )
         except TimeoutError as exc:
+            _close_quietly(sock)
             raise WebSocketDeadlineError(f"connect exceeded its budget: {exc}") from exc
         except Exception as exc:
+            _close_quietly(sock)
             raise WebSocketTransportError(f"connect failed: {type(exc).__name__}") from exc
-        return cls(connection, access_token=ha_token, limits=active_limits)
+        try:
+            return cls(connection, access_token=ha_token, limits=active_limits)
+        except BaseException:
+            # The caller never sees this connection, so nothing else could close it.
+            _close_quietly(connection)
+            raise
 
     def _remaining_time(self) -> float:
         return self._deadline - time.monotonic()
 
-    def _recv_json(self) -> dict[str, Any]:
-        wait = max(0.001, min(self._limits.command_timeout_s, self._remaining_time()))
+    def _bounded_wait(self, deadline: float) -> float:
+        """Return the largest legal receive wait, or fail when no budget remains.
+
+        Args:
+            deadline: Monotonic deadline of the command being executed.
+
+        Returns:
+            The smaller of the remaining command and remaining session budgets.
+
+        Raises:
+            WebSocketDeadlineError: Either budget is already exhausted.
+        """
+        remaining = min(deadline, self._deadline) - time.monotonic()
+        if remaining <= 0:
+            raise WebSocketDeadlineError("the wait budget was exhausted before the next frame")
+        return min(self._limits.command_timeout_s, remaining)
+
+    def _recv_json(self, wait: float) -> dict[str, Any]:
         try:
             raw = self._connection.recv(timeout=wait)
         except TimeoutError as exc:
             raise WebSocketDeadlineError(f"recv exceeded its budget: {exc}") from exc
         except Exception as exc:
-            if isinstance(exc, (WebSocketTransportError,)):
+            if isinstance(exc, WebSocketTransportError):
                 raise
+            if _closed_because_frame_too_large(exc):
+                raise WebSocketOversizedError(
+                    f"frame exceeds {self._limits.max_frame_bytes} bytes"
+                ) from exc
             raise WebSocketTransportError(f"recv failed: {type(exc).__name__}") from exc
         if isinstance(raw, bytes):
             raw = raw.decode("utf-8", errors="replace")
@@ -207,14 +325,12 @@ class HaWebSocketSession:
         return payload
 
     def _authenticate(self) -> None:
-        try:
-            first = self._recv_json()
-        except WebSocketTransportError:
-            raise
+        handshake_deadline = time.monotonic() + self._limits.command_timeout_s
+        first = self._recv_json(self._bounded_wait(handshake_deadline))
         if first.get("type") != "auth_required":
             raise WebSocketProtocolError("Home Assistant did not request authentication")
         self._connection.send(json.dumps({"type": "auth", "access_token": self._access_token}))
-        reply = self._recv_json()
+        reply = self._recv_json(self._bounded_wait(handshake_deadline))
         reply_type = reply.get("type")
         if reply_type == "auth_ok":
             return
@@ -224,6 +340,12 @@ class HaWebSocketSession:
 
     def request(self, command: str, payload: dict[str, Any] | None = None) -> Any:
         """Send one command and return the successful result payload.
+
+        An absolute per-command deadline bounds the whole exchange: it is
+        checked before the request is sent, every receive wait is the smaller
+        of the remaining command and session budgets, an unmatched frame never
+        restarts the budget, and a result that lands after either deadline is
+        discarded.
 
         Args:
             command: WebSocket command type (e.g. ``trace/list``).
@@ -240,6 +362,8 @@ class HaWebSocketSession:
         """
         if self._closed:
             raise WebSocketProtocolError("session is closed")
+        command_deadline = time.monotonic() + self._limits.command_timeout_s
+        self._bounded_wait(command_deadline)
         request_id = self._next_id
         self._next_id += 1
         frame: dict[str, Any] = {"id": request_id, "type": command}
@@ -248,7 +372,11 @@ class HaWebSocketSession:
         self._connection.send(json.dumps(frame))
         unmatched = 0
         while True:
-            response = self._recv_json()
+            response = self._recv_json(self._bounded_wait(command_deadline))
+            # A frame handed over inside its wait is on time; one that lands after the
+            # deadline must not be mistaken for an answer inside the budget.
+            if time.monotonic() > min(command_deadline, self._deadline):
+                raise WebSocketDeadlineError("the response arrived after its wait budget")
             if response.get("id") != request_id:
                 unmatched += 1
                 if unmatched > _MAX_UNMATCHED_FRAMES:
@@ -273,7 +401,4 @@ class HaWebSocketSession:
         if self._closed:
             return
         self._closed = True
-        try:
-            self._connection.close()
-        except Exception as exc:
-            _LOGGER.debug("WebSocket close failed: %s", type(exc).__name__)
+        _close_quietly(self._connection)
