@@ -91,6 +91,8 @@ def fetch_entry_states(
         return None
     states: dict[str, str] = {}
     for entry in result["data"]:
+        if not isinstance(entry, dict):
+            continue
         entry_id = entry.get("entry_id")
         state = entry.get("state")
         if isinstance(entry_id, str) and isinstance(state, str):

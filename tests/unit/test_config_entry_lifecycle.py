@@ -76,6 +76,18 @@ class TestFetchEntryStates:
 
         assert fetch_entry_states("http://localhost:8123", "token") == {"entry_ok": "loaded"}
 
+    def test_skips_items_that_are_not_objects(self, monkeypatch: pytest.MonkeyPatch):
+        """List items that are not objects are ignored instead of raising."""
+        monkeypatch.setattr(
+            "tools.config_entry_lifecycle.make_ha_request",
+            lambda *args, **kwargs: {
+                "success": True,
+                "data": ["not-an-object", None, 7, {"entry_id": "entry_ok", "state": "loaded"}],
+            },
+        )
+
+        assert fetch_entry_states("http://localhost:8123", "token") == {"entry_ok": "loaded"}
+
     def test_calls_config_entry_endpoint(self, monkeypatch: pytest.MonkeyPatch):
         """The request targets the config entry REST endpoint with a raised timeout."""
         calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
