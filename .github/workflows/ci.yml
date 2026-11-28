@@ -201,14 +201,39 @@ jobs:
           cd /tmp
           PYTHONSAFEPATH=1 /tmp/wheel-test/bin/python - <<'PY'
           import asyncio
+          import os
+          import subprocess
+          import sys
+          from pathlib import Path
+
           from fastmcp import Client
+
           import server
+
+          # Expected catalog size comes from this revision's declaration, not the wheel.
+          expected = int(
+              subprocess.run(
+                  [
+                      sys.executable,
+                      str(
+                          Path(os.environ["GITHUB_WORKSPACE"])
+                          / "scripts"
+                          / "expected_tool_count.py"
+                      ),
+                  ],
+                  check=True,
+                  capture_output=True,
+                  text=True,
+              ).stdout
+          )
+
           async def verify():
               async with Client(server.get_mcp_server()) as client:
                   tools = await client.list_tools()
-                  assert len(tools) == 146
+                  assert len(tools) == expected
                   result = await client.call_tool('describe_ha_capabilities', {})
                   assert not result.is_error
+
           asyncio.run(verify())
           PY
       - name: Verify real stdio subprocess from installed wheel
@@ -216,8 +241,29 @@ jobs:
           /tmp/wheel-test/bin/python - <<'PY'
           import asyncio
           import os
+          import subprocess
+          import sys
+          from pathlib import Path
+
           from fastmcp import Client
           from fastmcp.client.transports import StdioTransport
+
+          # Expected catalog size comes from this revision's declaration, not the wheel.
+          expected = int(
+              subprocess.run(
+                  [
+                      sys.executable,
+                      str(
+                          Path(os.environ["GITHUB_WORKSPACE"])
+                          / "scripts"
+                          / "expected_tool_count.py"
+                      ),
+                  ],
+                  check=True,
+                  capture_output=True,
+                  text=True,
+              ).stdout
+          )
 
           async def verify():
               env = {
@@ -232,9 +278,10 @@ jobs:
               )
               async with Client(transport, timeout=30) as client:
                   tools = await client.list_tools()
-                  assert len(tools) == 146
+                  assert len(tools) == expected
                   result = await client.call_tool("describe_ha_capabilities", {})
                   assert not result.is_error
+
           asyncio.run(verify())
           PY
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -288,10 +335,12 @@ jobs:
       - name: Verify non-root image and catalog
         run: |
           IMAGE=ha-mcp-readonly:${ASSESSED_SHA}-${{ matrix.arch }}
+          # Expected catalog size comes from this revision's declaration, not the image.
+          EXPECTED_TOOLS="$(python3 "${GITHUB_WORKSPACE:-$PWD}/scripts/expected_tool_count.py")"
           test "$(docker run --rm --platform linux/${{ matrix.arch }} --entrypoint=id "$IMAGE" -u)" = "10001"
           docker run --rm --platform linux/${{ matrix.arch }} --entrypoint=python \
             -e MCP_TRANSPORT=stdio -e MCP_DEV_TOOLS_ENABLED=0 \
-            "$IMAGE" -c "import server; assert server.get_tool_count() == 146"
+            "$IMAGE" -c "import sys, server; assert server.get_tool_count() == int(sys.argv[1]), server.get_tool_count()" "$EXPECTED_TOOLS"
       - name: Verify default image health configuration
         run: |
           set -euo pipefail
