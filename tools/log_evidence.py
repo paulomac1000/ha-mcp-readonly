@@ -27,6 +27,14 @@ CONTRACT_VERSION = 4
 
 STARTUP_MARKER = "Starting Home Assistant"
 
+# Home Assistant core logs the startup record in ``async_start`` through its own
+# logger: "Starting Home Assistant" up to 2025.1 and "Starting Home Assistant
+# <version>" from 2026.9.1. The separate "Starting Home Assistant core loop"
+# record belongs to the test-only ``start()`` entry point, and bootstrap.py does
+# not log the phrase at all.
+_STARTUP_LOGGER = "homeassistant.core"
+_STARTUP_MESSAGE_PATTERN = re.compile(r"Starting Home Assistant(?: \d\S*)?")
+
 # A record is read from its header at the start of the line: an optional
 # timestamp with an optional fraction and zone, an optional severity, an
 # optional thread in parentheses and an optional component in brackets. The
@@ -236,8 +244,10 @@ class TrustedClock:
 def is_startup_record(event: ParsedEvent) -> bool:
     """Return whether an event is the startup record of a boot.
 
-    The startup record is a dated INFO record whose message starts with the
-    startup phrase. A message that only mentions the phrase is not one.
+    The startup record is a dated INFO record of the Home Assistant core logger
+    whose message is the startup phrase, with or without a version suffix. A
+    message that only begins with the phrase, or the same message from another
+    logger, is not one.
 
     Args:
         event: One parsed log record.
@@ -248,7 +258,8 @@ def is_startup_record(event: ParsedEvent) -> bool:
     return (
         event.source_time is not None
         and event.level == "INFO"
-        and event.message.startswith(STARTUP_MARKER)
+        and event.component == _STARTUP_LOGGER
+        and _STARTUP_MESSAGE_PATTERN.fullmatch(event.message) is not None
     )
 
 
@@ -304,6 +315,8 @@ class EvidenceSession:
             when the capture time is on the source's clock. Records dated after
             it are not selected; it is not a coverage bound.
         dated_after_captured_end: Dated lines that lie after ``captured_until``.
+            Under a trusted timezone a line counts only when both readings of
+            its local time lie after the capture.
         source_earliest: Earliest dated line of the whole excerpt.
         source_latest: Latest dated line of the whole excerpt.
         observed_ambiguous: True when a selected dated line has no single
@@ -331,6 +344,7 @@ class EvidenceSession:
     sighting_latest: str | None = field(init=False, default=None)
     captured_until: str | None = field(init=False, default=None)
     dated_after_captured_end: int = field(init=False, default=0)
+    _rolling: tuple[datetime, datetime, tzinfo] | None = field(init=False, default=None)
     source_earliest: str | None = field(init=False, default=None)
     source_latest: str | None = field(init=False, default=None)
     observed_ambiguous: bool = field(init=False, default=False)
@@ -348,6 +362,7 @@ class EvidenceSession:
         self._raw: Counter[str] = Counter()
         self._patterns: dict[tuple[str, str, str], dict[str, Any]] = {}
         self._exact_instant: dict[str, bool] = {}
+        self._instants: dict[str, tuple[datetime, datetime]] = {}
 
     def parse(self, line: str) -> ParsedEvent:
         """Parse one line and account for its parsing-quality class.
@@ -363,7 +378,7 @@ class EvidenceSession:
                 self.source_earliest = ts
             if self.source_latest is None or ts > self.source_latest:
                 self.source_latest = ts
-            if self.captured_until is not None and ts > self.captured_until:
+            if self._is_after_captured_end(ts):
                 # Dated after the capture on the source's own clock, so it is
                 # reported rather than silently dropped from the window.
                 self.dated_after_captured_end += 1
@@ -383,14 +398,90 @@ class EvidenceSession:
             self._exact_instant[source_time] = known
         return known
 
+    def select_rolling_window(self, hours: int) -> str:
+        """Select the rolling window of the ``hours`` before the capture.
+
+        Under a trusted source timezone both bounds are on the source's clock,
+        so membership is decided on instants: a local time that occurs twice or
+        never is selected when either of its neighbouring instants lies in the
+        window, and it lies after the capture only when both of them do.
+        Without a trusted timezone the capture time is the host's wall clock,
+        and the window then stays open at the end.
+
+        Args:
+            hours: Effective length of the window in whole hours.
+
+        Returns:
+            The lower bound as a source-local timestamp string.
+        """
+        since, captured_until = rolling_selection(self.clock, hours)
+        self.window = (since, None)
+        self.captured_until = captured_until
+        now = self.clock.now_utc
+        self._rolling = (
+            (
+                (now - timedelta(hours=hours)).replace(microsecond=0),
+                now.replace(microsecond=0),
+                self.clock.zone,
+            )
+            if self.clock.zone is not None
+            else None
+        )
+        return since
+
+    def _candidate_instants(self, source_time: str, zone: tzinfo) -> tuple[datetime, datetime]:
+        """Return the two readings of a local time in a zone.
+
+        Args:
+            source_time: Local timestamp read from a record header.
+            zone: The trusted source timezone.
+
+        Returns:
+            The reading with ``fold`` 0 and the reading with ``fold`` 1, in
+            UTC. They differ when the local time is skipped or occurs twice.
+        """
+        known = self._instants.get(source_time)
+        if known is None:
+            naive = datetime.strptime(source_time, _SOURCE_TIME_FORMAT)
+            known = (
+                naive.replace(tzinfo=zone).astimezone(UTC),
+                naive.replace(tzinfo=zone, fold=1).astimezone(UTC),
+            )
+            self._instants[source_time] = known
+        return known
+
+    def _is_after_captured_end(self, source_time: str) -> bool:
+        """Return whether a dated line lies after the captured end time.
+
+        Under a trusted source timezone the line is after the capture only when
+        both readings of its local time are, so a repeated local time written
+        before the capture is not mistaken for one written after it.
+        """
+        if self.captured_until is None:
+            return False
+        if self._rolling is not None:
+            _since_utc, until_utc, zone = self._rolling
+            return min(self._candidate_instants(source_time, zone)) > until_utc
+        return source_time > self.captured_until
+
     def in_window(self, source_time: str | None) -> bool:
         """Return True when a dated timestamp falls inside the selected window.
 
-        A record is selected only inside the requested window and not after the
-        captured end time of a rolling window.
+        A rolling window under a trusted source timezone is decided on instants,
+        so a local time that occurs twice or never is selected when any of its
+        neighbouring instants lies in the window. Other windows compare the
+        source-local strings, and no record dated after the captured end time of
+        a rolling window is selected.
         """
         if source_time is None:
             return self.window is None
+        rolling = self._rolling
+        if rolling is not None:
+            since_utc, until_utc, zone = rolling
+            return any(
+                since_utc <= instant <= until_utc
+                for instant in self._candidate_instants(source_time, zone)
+            )
         if self.captured_until is not None and source_time > self.captured_until:
             return False
         if self.window is None:

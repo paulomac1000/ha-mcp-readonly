@@ -323,9 +323,7 @@ def _do_get_log_insights(
         rotated=False,
         window=None,
     )
-    since_naive, captured_until = log_evidence.rolling_selection(clock, effective_hours)
-    session.window = (since_naive, None)
-    session.captured_until = captured_until
+    since_naive = session.select_rolling_window(effective_hours)
     excerpt_digest = session.excerpt_sha256
     target_digest = hashlib.sha256((config_path + "\0" + ha_url).encode("utf-8")).hexdigest()
     cache_key = repr(
@@ -1240,9 +1238,7 @@ def _do_get_log_timeline(
         rotated=log_source != "current",
         window=None,
     )
-    since_naive, captured_until = log_evidence.rolling_selection(clock, hours_int)
-    session.window = (since_naive, None)
-    session.captured_until = captured_until
+    since_naive = session.select_rolling_window(hours_int)
     target_digest = hashlib.sha256((config_path + "\0" + ha_url).encode("utf-8")).hexdigest()
     cache_key = repr(
         (

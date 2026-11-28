@@ -50,7 +50,7 @@ def mock_mcp():
 def sample_log_lines():
     """Sample log lines with various patterns."""
     return [
-        "2099-01-01 12:00:00.000 INFO (MainThread) [homeassistant.bootstrap] Starting Home Assistant\n",
+        "2099-01-01 12:00:00.000 INFO (MainThread) [homeassistant.core] Starting Home Assistant\n",
         "2099-01-01 12:01:00.000 WARNING (MainThread) [homeassistant.components.mqtt] Something strange with sensor.mqtt_temp\n",
         "2099-01-01 12:02:00.000 ERROR (MainThread) [homeassistant.components.mqtt] Connection failed for sensor.mqtt_temp\n",
         "2099-01-01 12:02:01.000 ERROR (MainThread) [homeassistant.components.mqtt] Connection failed for sensor.mqtt_humidity\n",
@@ -345,7 +345,7 @@ class TestLogTimelineEvidence:
         marker = frozen - timedelta(minutes=20)
         after = frozen + timedelta(minutes=3)
         log.write_text(
-            f"{marker:%Y-%m-%d %H:%M:%S} INFO (MainThread) [homeassistant.bootstrap] "
+            f"{marker:%Y-%m-%d %H:%M:%S} INFO (MainThread) [homeassistant.core] "
             "Starting Home Assistant\n"
             f"{inside:%Y-%m-%d %H:%M:%S} ERROR [integration.a] inside the hour\n"
             f"{after:%Y-%m-%d %H:%M:%S} ERROR [integration.a] dated after the capture\n",
@@ -392,6 +392,43 @@ class TestLogTimelineEvidence:
         assert result["raw_level_counts"] == {"ERROR": 1, "WARNING": 0}
         assert result["log_evidence"]["dated_lines_after_captured_end"] == 0
 
+    def test_fall_back_hour_keeps_records_from_both_sides_of_the_capture(
+        self, mock_mcp, config_path
+    ):
+        # America/New_York, 2026-11-01: 01:30 occurs twice and the capture is the
+        # second one (01:30 EST, 06:30 UTC). Compared as local strings, a record
+        # written at 01:45 EDT looks later than the capture and one written at
+        # 01:25 EST looks older than the one-hour cutoff.
+        log = Path(config_path) / "home-assistant.log"
+        log.write_text(
+            "2026-11-01 00:30:00 INFO (MainThread) [homeassistant.core] "
+            "Starting Home Assistant 2026.9.1\n"
+            "2026-11-01 01:45:00 ERROR (MainThread) [integration.a] written in EDT\n"
+            "2026-11-01 01:25:00 ERROR (MainThread) [integration.a] written in EST\n"
+            "2026-11-01 00:45:00 WARNING (MainThread) [integration.a] written 1h45m earlier\n",
+            encoding="utf-8",
+        )
+        register_log_tools(mock_mcp, config_path)
+
+        with _frozen_datetime(datetime(2026, 11, 1, 6, 30, tzinfo=UTC)):
+            timeline = json.loads(
+                mock_mcp._tools["get_log_timeline"](hours="1", source_timezone="America/New_York")
+            )
+            insights = json.loads(
+                mock_mcp._tools["get_log_insights"](
+                    hours=1, severity="warning", source_timezone="America/New_York"
+                )
+            )
+
+        assert timeline["raw_level_counts"] == {"ERROR": 2, "WARNING": 0}
+        assert [event["timestamp"] for event in timeline["timeline"]] == [
+            "2026-11-01 01:45:00",
+            "2026-11-01 01:25:00",
+        ]
+        assert timeline["log_evidence"]["dated_lines_after_captured_end"] == 0
+        assert insights["summary"]["total_errors"] == 2
+        assert insights["summary"]["total_warnings"] == 0
+
     def test_timeline_source_window_is_the_dated_extent_not_the_severity_range(
         self, mock_mcp, config_path
     ):
@@ -402,7 +439,7 @@ class TestLogTimelineEvidence:
         last = base + timedelta(minutes=29)
         log.write_text(
             f"{base - timedelta(hours=2):%Y-%m-%d %H:%M:%S} INFO (MainThread) "
-            "[homeassistant.bootstrap] Starting Home Assistant\n"
+            "[homeassistant.core] Starting Home Assistant\n"
             f"{first:%Y-%m-%d %H:%M:%S} INFO [integration.a] first dated line\n"
             f"{failure:%Y-%m-%d %H:%M:%S} ERROR [integration.a] failure\n"
             f"{last:%Y-%m-%d %H:%M:%S} INFO [integration.a] last dated line\n",
@@ -980,7 +1017,7 @@ class TestGenerationAndRotation:
     def test_single_startup_marker_derives_boot_generation(self, mock_mcp, config_path):
         log = Path(config_path) / "home-assistant.log"
         log.write_text(
-            "2099-01-01 12:00:00.000 INFO (MainThread) [homeassistant.bootstrap] Starting Home Assistant\n"
+            "2099-01-01 12:00:00.000 INFO (MainThread) [homeassistant.core] Starting Home Assistant\n"
             "2099-01-01 12:01:00.000 ERROR [integration.a] boot error\n",
             encoding="utf-8",
         )
@@ -1000,7 +1037,7 @@ class TestGenerationAndRotation:
         log = Path(config_path) / "home-assistant.log"
         register_log_tools(mock_mcp, config_path)
         log.write_text(
-            "2099-01-01 12:00:00.000 INFO (MainThread) [homeassistant.bootstrap] Starting Home Assistant\n"
+            "2099-01-01 12:00:00.000 INFO (MainThread) [homeassistant.core] Starting Home Assistant\n"
             "2099-01-01 12:01:00.000 ERROR [integration.a] boot error\n",
             encoding="utf-8",
         )
@@ -1051,9 +1088,9 @@ class TestGenerationAndRotation:
     def test_mixed_generations_not_presented_as_single_recurrence(self, mock_mcp, config_path):
         log = Path(config_path) / "home-assistant.log"
         log.write_text(
-            "2099-01-01 10:00:00.000 INFO (MainThread) [homeassistant.bootstrap] Starting Home Assistant\n"
+            "2099-01-01 10:00:00.000 INFO (MainThread) [homeassistant.core] Starting Home Assistant\n"
             "2099-01-01 10:05:00.000 ERROR [integration.old] old boot error\n"
-            "2099-01-01 12:00:00.000 INFO (MainThread) [homeassistant.bootstrap] Starting Home Assistant\n"
+            "2099-01-01 12:00:00.000 INFO (MainThread) [homeassistant.core] Starting Home Assistant\n"
             "2099-01-01 12:05:00.000 ERROR [integration.new] new boot error\n",
             encoding="utf-8",
         )
@@ -1095,7 +1132,7 @@ class TestOwnerScopedReceipt:
     def test_clean_owner_window_still_reports_global_critical(self, mock_mcp, config_path):
         log = Path(config_path) / "home-assistant.log"
         log.write_text(
-            "2099-01-01 12:00:00.000 INFO (MainThread) [homeassistant.bootstrap] Starting Home Assistant\n"
+            "2099-01-01 12:00:00.000 INFO (MainThread) [homeassistant.core] Starting Home Assistant\n"
             "2099-01-01 12:00:05.000 INFO (MainThread) [homeassistant.components.climate] Climate ready\n"
             "2099-01-01 12:00:10.000 ERROR (MainThread) [automation.garden_pump] "
             "Garden Pump failsafe disabled: missing nested choose.conditions\n",
@@ -1116,7 +1153,7 @@ class TestOwnerScopedReceipt:
     def test_owner_errors_counted_within_requested_window(self, mock_mcp, config_path):
         log = Path(config_path) / "home-assistant.log"
         log.write_text(
-            "2099-01-01 12:00:00.000 INFO (MainThread) [homeassistant.bootstrap] Starting Home Assistant\n"
+            "2099-01-01 12:00:00.000 INFO (MainThread) [homeassistant.core] Starting Home Assistant\n"
             "2099-01-01 12:01:00.000 ERROR (MainThread) [homeassistant.components.climate] owner boom\n"
             "2099-01-01 12:02:00.000 ERROR (MainThread) [automation.garden_pump] cross boom\n",
             encoding="utf-8",
@@ -1152,7 +1189,7 @@ class TestOwnerScopedReceipt:
     def test_truncated_derived_generation_stays_unknown_not_false(self, mock_mcp, config_path):
         register_log_tools(mock_mcp, config_path)
         lines = [
-            "2099-01-01 12:00:00.000 INFO (MainThread) [homeassistant.bootstrap] Starting Home Assistant\n",
+            "2099-01-01 12:00:00.000 INFO (MainThread) [homeassistant.core] Starting Home Assistant\n",
             "2099-01-01 12:01:00.000 INFO [integration.a] quiet tail\n",
         ]
         with patch(
@@ -1169,7 +1206,7 @@ class TestOwnerScopedReceipt:
     def test_sightings_carry_utc_when_clock_trusted(self, mock_mcp, config_path):
         log = Path(config_path) / "home-assistant.log"
         log.write_text(
-            "2099-01-01 12:00:00.000 INFO (MainThread) [homeassistant.bootstrap] Starting Home Assistant\n"
+            "2099-01-01 12:00:00.000 INFO (MainThread) [homeassistant.core] Starting Home Assistant\n"
             "2099-01-01 12:01:00.000 ERROR [integration.a] first\n"
             "2099-01-01 12:03:00.000 WARNING [integration.b] last\n",
             encoding="utf-8",
@@ -1190,7 +1227,7 @@ class TestEvidenceReplayAndCrossTool:
     def test_unchanged_source_replays_stable_receipt(self, mock_mcp, config_path):
         log = Path(config_path) / "home-assistant.log"
         log.write_text(
-            "2099-01-01 12:00:00.000 INFO (MainThread) [homeassistant.bootstrap] Starting Home Assistant\n"
+            "2099-01-01 12:00:00.000 INFO (MainThread) [homeassistant.core] Starting Home Assistant\n"
             "2099-01-01 12:01:00.000 ERROR [integration.a] stable error\n",
             encoding="utf-8",
         )
@@ -1219,7 +1256,7 @@ class TestEvidenceReplayAndCrossTool:
     def test_cross_tool_comparable_raw_counts_on_frozen_fixture(self, mock_mcp, config_path):
         log = Path(config_path) / "home-assistant.log"
         records = [
-            "2099-01-01 12:00:00.000 INFO (MainThread) [homeassistant.bootstrap] Starting Home Assistant\n"
+            "2099-01-01 12:00:00.000 INFO (MainThread) [homeassistant.core] Starting Home Assistant\n"
         ]
         records += [
             f"2099-01-01 12:00:10.000 ERROR [integration.a] error number {n}\n" for n in range(2)
@@ -1261,7 +1298,7 @@ def _write_evidence_fixture(log_path: Path) -> None:
     """
     base = datetime.now().replace(microsecond=0) - timedelta(minutes=10)
     records = [
-        f"{base:%Y-%m-%d %H:%M:%S} INFO (MainThread) [homeassistant.bootstrap] Starting Home Assistant\n"
+        f"{base:%Y-%m-%d %H:%M:%S} INFO (MainThread) [homeassistant.core] Starting Home Assistant\n"
     ]
     stamps = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
     for offset, message in zip(
@@ -1410,7 +1447,7 @@ class TestOwnerCleanGate:
     def test_owner_clean_requires_trusted_clock(self, mock_mcp, config_path):
         base = datetime.now().replace(microsecond=0) - timedelta(minutes=5)
         (Path(config_path) / "home-assistant.log").write_text(
-            f"{base:%Y-%m-%d %H:%M:%S} INFO (MainThread) [homeassistant.bootstrap] Starting Home Assistant\n"
+            f"{base:%Y-%m-%d %H:%M:%S} INFO (MainThread) [homeassistant.core] Starting Home Assistant\n"
             f"{base + timedelta(seconds=30):%Y-%m-%d %H:%M:%S} INFO (MainThread) [homeassistant.components.climate] Climate ready\n",
             encoding="utf-8",
         )
@@ -1426,7 +1463,7 @@ class TestOwnerCleanGate:
     def test_owner_clean_verified_with_full_evidence(self, mock_mcp, config_path):
         base = datetime.now().replace(microsecond=0) - timedelta(minutes=5)
         (Path(config_path) / "home-assistant.log").write_text(
-            f"{base:%Y-%m-%d %H:%M:%S} INFO (MainThread) [homeassistant.bootstrap] Starting Home Assistant\n"
+            f"{base:%Y-%m-%d %H:%M:%S} INFO (MainThread) [homeassistant.core] Starting Home Assistant\n"
             f"{base + timedelta(seconds=30):%Y-%m-%d %H:%M:%S} INFO (MainThread) [homeassistant.components.climate] Climate ready\n",
             encoding="utf-8",
         )
@@ -1444,7 +1481,7 @@ class TestOwnerCleanGate:
 
     def test_stale_source_with_newer_query_blocks_clean_claim(self, mock_mcp, config_path):
         (Path(config_path) / "home-assistant.log").write_text(
-            "2099-01-01 12:00:00 INFO (MainThread) [homeassistant.bootstrap] Starting Home Assistant\n"
+            "2099-01-01 12:00:00 INFO (MainThread) [homeassistant.core] Starting Home Assistant\n"
             "2099-01-01 12:05:00 ERROR [integration.alpha] last recorded error\n",
             encoding="utf-8",
         )
@@ -1466,7 +1503,7 @@ class TestOwnerCleanGate:
     def test_insights_stale_source_zero_counts_are_not_clean(self, mock_mcp, config_path):
         stale = datetime.now().replace(microsecond=0) - timedelta(hours=3)
         (Path(config_path) / "home-assistant.log").write_text(
-            f"{stale:%Y-%m-%d %H:%M:%S} INFO (MainThread) [homeassistant.bootstrap] Starting Home Assistant\n"
+            f"{stale:%Y-%m-%d %H:%M:%S} INFO (MainThread) [homeassistant.core] Starting Home Assistant\n"
             f"{stale + timedelta(seconds=60):%Y-%m-%d %H:%M:%S} ERROR [integration.alpha] old error\n",
             encoding="utf-8",
         )
@@ -1480,7 +1517,7 @@ class TestOwnerCleanGate:
 class TestCrossToolCounting:
     def test_thousands_info_flood_keeps_counts_aligned(self, mock_mcp, config_path):
         records = [
-            "2099-01-01 12:00:00 INFO (MainThread) [homeassistant.bootstrap] Starting Home Assistant\n"
+            "2099-01-01 12:00:00 INFO (MainThread) [homeassistant.core] Starting Home Assistant\n"
         ]
         records += [
             f"2099-01-01 12:01:00 INFO [automation.noise] Running automation actions {n}\n"
@@ -1516,7 +1553,7 @@ class TestCrossToolCounting:
 
     def test_warning_like_info_lines_are_not_counted_as_warnings(self, mock_mcp, config_path):
         records = [
-            "2099-01-01 12:00:00 INFO (MainThread) [homeassistant.bootstrap] Starting Home Assistant\n",
+            "2099-01-01 12:00:00 INFO (MainThread) [homeassistant.core] Starting Home Assistant\n",
             "2099-01-01 12:00:10 INFO [integration.alpha] message mentions WARNING escalation\n",
             "2099-01-01 12:00:20 INFO [integration.alpha] prior ERROR recovered\n",
             "2099-01-01 12:01:00 WARNING [integration.beta] real warning\n",
@@ -1533,7 +1570,7 @@ class TestCrossToolCounting:
 
     def test_distinct_exception_classes_counted_separately(self, mock_mcp, config_path):
         records = [
-            "2099-01-01 12:00:00 INFO (MainThread) [homeassistant.bootstrap] Starting Home Assistant\n",
+            "2099-01-01 12:00:00 INFO (MainThread) [homeassistant.core] Starting Home Assistant\n",
             "2099-01-01 12:01:00 ERROR [integration.alpha] first crash\n",
             "Traceback (most recent call last):\n",
             '  File "core.py", line 1, in <module>\n',
@@ -1552,9 +1589,9 @@ class TestCrossToolCounting:
 
     def test_repeated_root_cause_across_two_boots_flagged_mixed(self, mock_mcp, config_path):
         records = [
-            "2099-01-01 10:00:00 INFO (MainThread) [homeassistant.bootstrap] Starting Home Assistant\n",
+            "2099-01-01 10:00:00 INFO (MainThread) [homeassistant.core] Starting Home Assistant\n",
             "2099-01-01 10:05:00 ERROR [integration.repeat] sensor.repeat dropped connection 1\n",
-            "2099-01-01 12:00:00 INFO (MainThread) [homeassistant.bootstrap] Starting Home Assistant\n",
+            "2099-01-01 12:00:00 INFO (MainThread) [homeassistant.core] Starting Home Assistant\n",
             "2099-01-01 12:05:00 ERROR [integration.repeat] sensor.repeat dropped connection 2\n",
         ]
         (Path(config_path) / "home-assistant.log").write_text("".join(records), encoding="utf-8")
@@ -1571,7 +1608,7 @@ class TestCrossToolCounting:
 
     def test_missing_and_invalid_timestamps_accounted_in_parsing(self, mock_mcp, config_path):
         records = [
-            "2099-01-01 12:00:00 INFO (MainThread) [homeassistant.bootstrap] Starting Home Assistant\n",
+            "2099-01-01 12:00:00 INFO (MainThread) [homeassistant.core] Starting Home Assistant\n",
             "2099-01-01 12:01:00 ERROR [integration.alpha] dated error\n",
             "completely unparseable noise line\n",
             "WARNING [integration.beta] warning without any timestamp\n",
@@ -1604,7 +1641,7 @@ class TestCrossToolCounting:
 class TestEvidenceBoundsAndRedaction:
     def test_previous_source_evidence_flags_rotation(self, mock_mcp, config_path):
         (Path(config_path) / "home-assistant.log.1").write_text(
-            "2099-01-01 12:00:00 INFO (MainThread) [homeassistant.bootstrap] Starting Home Assistant\n"
+            "2099-01-01 12:00:00 INFO (MainThread) [homeassistant.core] Starting Home Assistant\n"
             "2099-01-01 12:05:00 ERROR [integration.alpha] rotated boot error\n",
             encoding="utf-8",
         )
@@ -1618,7 +1655,7 @@ class TestEvidenceBoundsAndRedaction:
 
     def test_secrets_redacted_from_all_evidence_output(self, mock_mcp, config_path):
         records = [
-            "2099-01-01 12:00:00 INFO (MainThread) [homeassistant.bootstrap] Starting Home Assistant\n",
+            "2099-01-01 12:00:00 INFO (MainThread) [homeassistant.core] Starting Home Assistant\n",
             "2099-01-01 12:01:00 ERROR [integration.alpha] auth failed token=supersecretvalue123456\n",
             "2099-01-01 12:02:00 WARNING [integration.beta] password=hunter2secret leaked\n",
         ]
@@ -1643,7 +1680,7 @@ class TestEvidenceBoundsAndRedaction:
 
     def test_source_and_output_limits_enforced(self, mock_mcp, config_path):
         records = [
-            "2099-01-01 12:00:00 INFO (MainThread) [homeassistant.bootstrap] Starting Home Assistant\n"
+            "2099-01-01 12:00:00 INFO (MainThread) [homeassistant.core] Starting Home Assistant\n"
         ]
         records += [
             f"2099-01-01 12:00:30 INFO [automation.noise] Running automation actions {n}\n"
@@ -1709,7 +1746,7 @@ class TestOwnerCleanGateRegressions:
     def test_owner_errors_observed_blocks_clean_claim(self, mock_mcp, config_path):
         base = datetime.now().replace(microsecond=0) - timedelta(minutes=5)
         (Path(config_path) / "home-assistant.log").write_text(
-            f"{base:%Y-%m-%d %H:%M:%S} INFO (MainThread) [homeassistant.bootstrap] Starting Home Assistant\n"
+            f"{base:%Y-%m-%d %H:%M:%S} INFO (MainThread) [homeassistant.core] Starting Home Assistant\n"
             f"{base + timedelta(seconds=30):%Y-%m-%d %H:%M:%S} ERROR (MainThread) [homeassistant.components.climate] owner boom\n",
             encoding="utf-8",
         )
@@ -1732,7 +1769,7 @@ class TestApiFallbackBounds:
     def test_api_error_log_tail_bounded_and_flagged_truncated(self, mock_mcp, config_path):
         register_log_tools(mock_mcp, config_path, ha_url="http://ha:8123", ha_token="test")
         lines = [
-            "2099-01-01 12:00:00 INFO (MainThread) [homeassistant.bootstrap] Starting Home Assistant\n"
+            "2099-01-01 12:00:00 INFO (MainThread) [homeassistant.core] Starting Home Assistant\n"
         ]
         lines += [f"2099-01-01 12:00:01 INFO [comp] filler {n}\n" for n in range(10049)]
         with patch("tools.utils.make_ha_request") as mock_request:

@@ -10,7 +10,7 @@ import pytest
 import tools.log_evidence as log_evidence_module
 
 NEW_YORK = ZoneInfo("America/New_York")
-MARKER = "2026-11-02 10:00:00 INFO (MainThread) [homeassistant.bootstrap] Starting Home Assistant\n"
+MARKER = "2026-11-02 10:00:00 INFO (MainThread) [homeassistant.core] Starting Home Assistant\n"
 
 
 def _session(lines, clock=None, window=None) -> log_evidence_module.EvidenceSession:
@@ -71,7 +71,7 @@ class TestEvidenceSessionParsing:
         clock = log_evidence_module.TrustedClock.capture("UTC", UTC)
         session = log_evidence_module.EvidenceSession(
             lines=[
-                "2026-01-01 12:00:00 INFO [homeassistant.bootstrap] Starting Home Assistant\n",
+                "2026-01-01 12:00:00 INFO [homeassistant.core] Starting Home Assistant\n",
                 "2026-01-01 12:01:00 INFO [homeassistant.components.climate] ready\n",
             ],
             log_source="home-assistant.log",
@@ -228,7 +228,7 @@ class TestCoveredWindowVersusSightings:
         )
         session = _session(
             [
-                "2026-10-31 23:00:00 INFO (MainThread) [homeassistant.bootstrap] "
+                "2026-10-31 23:00:00 INFO (MainThread) [homeassistant.core] "
                 "Starting Home Assistant\n",
                 "2026-11-01 01:30:00 ERROR [integration.a] failure in the repeated hour\n",
             ],
@@ -354,7 +354,7 @@ class TestStartupRecord:
     def test_startup_record_needs_a_timestamp_and_the_info_level(self):
         scan = log_evidence_module.scan_generation
         failure = (
-            "2026-11-02 10:00:00 ERROR (MainThread) [homeassistant.bootstrap] "
+            "2026-11-02 10:00:00 ERROR (MainThread) [homeassistant.core] "
             "Starting Home Assistant failed\n"
         )
 
@@ -374,9 +374,7 @@ class TestWindowReach:
     """The dated source extent shows whether the source reaches the bounds."""
 
     WINDOW = ("2026-01-01 10:05:00", "2026-01-01 10:09:00")
-    MARKER_LINE = (
-        "2026-01-01 {} INFO (MainThread) [homeassistant.bootstrap] Starting Home Assistant\n"
-    )
+    MARKER_LINE = "2026-01-01 {} INFO (MainThread) [homeassistant.core] Starting Home Assistant\n"
 
     def _session(self, lines):
         session = _session(lines, window=self.WINDOW)
@@ -476,7 +474,7 @@ class TestCleanClaimReceipts:
         )
         session = _session(
             [
-                "2026-10-31 23:00:00 INFO (MainThread) [homeassistant.bootstrap] "
+                "2026-10-31 23:00:00 INFO (MainThread) [homeassistant.core] "
                 "Starting Home Assistant\n",
                 "2026-11-01 01:30:00 INFO [integration.a] repeated hour\n",
             ],
@@ -504,3 +502,136 @@ class TestCleanClaimReceipts:
 
         assert requested["status"] == "NOT_REQUESTED"
         assert (status, reasons) == ("VERIFIED", [])
+
+
+class TestRealStartupRecord:
+    """The marker is the record Home Assistant core writes, once per boot.
+
+    Verified in home-assistant/core: ``homeassistant/core.py`` logs the startup
+    record in ``async_start`` as "Starting Home Assistant" (2023.1 to 2025.1)
+    or "Starting Home Assistant <version>" (2026.9.1). ``bootstrap.py`` does not
+    log it, and ``start()``, which is only used for testing, logs the separate
+    "Starting Home Assistant core loop" record.
+    """
+
+    CORE = "homeassistant.core"
+
+    def test_versioned_startup_record_is_counted_once_per_boot(self):
+        boot = [
+            "2026-11-02 10:00:00.000 INFO (MainThread) [homeassistant.core] "
+            "Starting Home Assistant 2026.9.1\n",
+            "2026-11-02 10:00:00.001 INFO (MainThread) [homeassistant.core] "
+            "Starting Home Assistant core loop\n",
+            "2026-11-02 10:00:01 INFO [integration.a] ready\n",
+        ]
+
+        result = log_evidence_module.scan_generation(boot)
+
+        assert (result["status"], result["startup_marker_count"]) == ("DERIVED", 1)
+        assert result["marker_indices"] == [0]
+        assert result["startup_marker_source_time"] == "2026-11-02 10:00:00"
+
+    def test_unversioned_startup_record_from_older_versions_still_counts(self):
+        older = (
+            "2026-11-02 10:00:00 INFO (MainThread) [homeassistant.core] Starting Home Assistant\n"
+        )
+
+        result = log_evidence_module.scan_generation([older])
+
+        assert (result["status"], result["startup_marker_count"]) == ("DERIVED", 1)
+
+    def test_message_that_only_begins_with_the_phrase_is_not_a_startup_record(self):
+        connectivity = (
+            "2026-11-02 10:00:05 INFO [custom.integration] "
+            "Starting Home Assistant connectivity check\n"
+        )
+
+        result = log_evidence_module.scan_generation([connectivity])
+
+        assert (result["status"], result["startup_marker_count"]) == ("START_MARKER_MISSING", 0)
+        assert result["generation"] is None
+
+    def test_startup_record_needs_the_core_logger(self):
+        scan = log_evidence_module.scan_generation
+        bare = "2026-11-02 10:00:05 INFO [custom.integration] Starting Home Assistant\n"
+        versioned = (
+            "2026-11-02 10:00:05 INFO [custom.integration] Starting Home Assistant 2026.9.1\n"
+        )
+
+        assert scan([bare])["startup_marker_count"] == 0
+        assert scan([versioned])["startup_marker_count"] == 0
+
+
+class TestRollingWindowAcrossClockTransitions:
+    """Under a trusted timezone a rolling window is decided on instants."""
+
+    STARTUP = (
+        "2026-{} 00:30:00 INFO (MainThread) [homeassistant.core] Starting Home Assistant 2026.9.1\n"
+    )
+
+    def _session(self, now_utc, lines):
+        clock = log_evidence_module.TrustedClock(
+            zone=NEW_YORK, source_timezone="America/New_York", now_utc=now_utc
+        )
+        session = _session(lines, clock)
+        session.select_rolling_window(1)
+        _feed(session)
+        return session
+
+    def test_repeated_hour_keeps_records_from_both_sides_of_the_capture(self):
+        # America/New_York, 2026-11-01: 01:30 occurs twice and the capture is
+        # the second one. Local strings order 01:45 EDT before 01:25 EST, although
+        # the first record is 45 minutes and the second 5 minutes old.
+        session = self._session(
+            datetime(2026, 11, 1, 6, 30, tzinfo=UTC),
+            [
+                self.STARTUP.format("11-01"),
+                "2026-11-01 01:45:00 ERROR [integration.a] written in EDT, 45 minutes old\n",
+                "2026-11-01 01:25:00 ERROR [integration.a] written in EST, 5 minutes old\n",
+                "2026-11-01 00:45:00 WARNING [integration.a] written 1h45m earlier\n",
+            ],
+        )
+
+        assert session.window == ("2026-11-01 01:30:00", None)
+        assert session.captured_until == "2026-11-01 01:30:00"
+        assert session.raw_level_counts() == {"ERROR": 2, "WARNING": 0}
+        assert session.observed_in_window == 2
+        assert session.dated_after_captured_end == 0
+
+    def test_skipped_hour_places_a_time_that_does_not_exist_conservatively(self):
+        # America/New_York, 2026-03-08: 02:30 does not exist. It is kept when
+        # either of its neighbouring instants lies in the window, and a record
+        # after the capture is still reported as after it.
+        session = self._session(
+            datetime(2026, 3, 8, 7, 30, tzinfo=UTC),
+            [
+                self.STARTUP.format("03-08"),
+                "2026-03-08 01:30:00 ERROR [integration.a] written at the cutoff instant\n",
+                "2026-03-08 02:30:00 ERROR [integration.a] a local time that does not exist\n",
+                "2026-03-08 03:45:00 ERROR [integration.a] written after the capture\n",
+                "2026-03-08 01:15:00 WARNING [integration.a] written before the cutoff\n",
+            ],
+        )
+
+        assert session.raw_level_counts() == {"ERROR": 2, "WARNING": 0}
+        assert session.dated_after_captured_end == 1
+
+    def test_unambiguous_records_are_placed_as_the_local_strings_place_them(self):
+        # Away from a transition the instant reading and the local string agree,
+        # including the inclusive whole second of each bound.
+        session = self._session(
+            datetime(2026, 11, 3, 6, 30, tzinfo=UTC),
+            [
+                self.STARTUP.format("11-03"),
+                "2026-11-03 00:30:00 ERROR [integration.a] written at the cutoff instant\n",
+                "2026-11-03 00:29:00 ERROR [integration.a] written one second before the cutoff\n",
+                "2026-11-03 01:30:00 WARNING [integration.a] written at the capture instant\n",
+                "2026-11-03 01:30:01 INFO [integration.a] written after the capture\n",
+            ],
+        )
+
+        assert session.window == ("2026-11-03 00:30:00", None)
+        assert session.captured_until == "2026-11-03 01:30:00"
+        assert session.raw_level_counts() == {"ERROR": 1, "WARNING": 1}
+        assert session.observed_in_window == 3
+        assert session.dated_after_captured_end == 1
