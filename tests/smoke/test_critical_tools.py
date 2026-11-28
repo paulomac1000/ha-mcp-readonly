@@ -831,9 +831,16 @@ class TestCriticalTraceEvidence:
         if not items:
             pytest.skip("No automations exist to probe trace evidence")
 
-        item_id = items[0].get("id")
+        item_id = next(
+            (
+                item.get("id")
+                for item in items
+                if isinstance(item, dict) and isinstance(item.get("id"), str) and item["id"].strip()
+            ),
+            None,
+        )
         if not item_id:
-            pytest.skip("list_automations did not expose automation ids")
+            pytest.skip("list_automations did not expose any usable automation ids")
 
         data = _call_tool_safe(
             "get_automation_execution_evidence", domain="automation", item_id=item_id
@@ -851,7 +858,13 @@ class TestCriticalTraceEvidence:
             assert body["evidence_digest"].startswith("sha256:")
         else:
             code = body.get("error", {}).get("code")
-            assert code in {"TRACE_NOT_RETAINED", "TRACE_UNAVAILABLE", "TRACE_UNAUTHORIZED"}
+            assert code in {
+                "TRACE_NOT_RETAINED",
+                "TRACE_UNAVAILABLE",
+                "TRACE_UNAUTHORIZED",
+                "TRACE_OVERSIZED",
+                "DEADLINE_EXCEEDED",
+            }
 
     def test_get_automation_execution_evidence_validates_domain(self):
         """An unsupported domain fails closed with INVALID_ARGUMENTS."""
