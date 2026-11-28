@@ -795,9 +795,18 @@ class TestTrustedTimeBasis:
         assert result["requested_utc_window"]["status"] == "VERIFIED"
         assert result["requested_utc_window"]["since_utc"] == "2099-01-01T11:02:00+00:00"
         assert result["requested_utc_window"]["until_utc"] == "2099-01-01T11:04:00+00:00"
-        assert result["covered_utc_window"]["status"] == "VERIFIED"
-        assert result["covered_utc_window"]["first_seen_utc"] == "2099-01-01T11:03:00+00:00"
-        assert result["covered_utc_window"]["last_seen_utc"] == "2099-01-01T11:04:00+00:00"
+        # Real source coverage: every dated line inside the window.
+        assert result["covered_utc_window"] == {
+            "status": "VERIFIED",
+            "first_line_utc": "2099-01-01T11:03:00+00:00",
+            "last_line_utc": "2099-01-01T11:04:00+00:00",
+        }
+        # Severity sightings only, reported as a separate fact.
+        assert result["sighting_utc_span"] == {
+            "status": "VERIFIED",
+            "first_seen_utc": "2099-01-01T11:03:00+00:00",
+            "last_seen_utc": "2099-01-01T11:04:00+00:00",
+        }
         assert result["time_basis"]["clock_confidence"] == "CALLER_TRUSTED_OFFSET"
         assert result["time_basis"]["timezone_source"] == "CALLER"
         assert result["time_basis"]["local_offset"] == "+01:00"
@@ -812,7 +821,8 @@ class TestTrustedTimeBasis:
         result = json.loads(mock_mcp._tools["analyze_log_errors"](source_timezone="Europe/Warsaw"))
 
         assert result["covered_utc_window"]["status"] == "VERIFIED"
-        assert result["covered_utc_window"]["first_seen_utc"] == "2099-07-01T10:00:00+00:00"
+        assert result["covered_utc_window"]["first_line_utc"] == "2099-07-01T10:00:00+00:00"
+        assert result["sighting_utc_span"]["first_seen_utc"] == "2099-07-01T10:00:00+00:00"
         assert result["time_basis"]["local_offset"] == "+02:00"
 
     def test_fixed_offset_timezone_normalizes_exactly(self, mock_mcp, config_path):
@@ -824,8 +834,33 @@ class TestTrustedTimeBasis:
         register_log_tools(mock_mcp, config_path)
         result = json.loads(mock_mcp._tools["analyze_log_errors"](source_timezone="-05:30"))
 
-        assert result["covered_utc_window"]["first_seen_utc"] == "2099-01-01T17:30:00+00:00"
+        assert result["covered_utc_window"]["first_line_utc"] == "2099-01-01T17:30:00+00:00"
+        assert result["sighting_utc_span"]["first_seen_utc"] == "2099-01-01T17:30:00+00:00"
         assert result["time_basis"]["local_offset"] == "-05:30"
+
+    def test_local_time_without_one_exact_instant_is_never_verified(self, mock_mcp, config_path):
+        log = Path(config_path) / "home-assistant.log"
+        # 01:30 on 2026-11-01 occurs twice in America/New_York.
+        log.write_text(
+            "2026-11-01 00:59:00.000 ERROR [integration.a] before the repeated hour\n"
+            "2026-11-01 01:30:00.000 ERROR [integration.a] inside the repeated hour\n",
+            encoding="utf-8",
+        )
+        register_log_tools(mock_mcp, config_path)
+        result = json.loads(
+            mock_mcp._tools["analyze_log_errors"](
+                since_source_time="2026-11-01 01:30:00", source_timezone="America/New_York"
+            )
+        )
+
+        assert result["success"] is True
+        assert result["requested_utc_window"]["status"] == "UNVERIFIED"
+        assert result["requested_utc_window"]["since_utc"] is None
+        assert result["covered_utc_window"]["status"] == "UNVERIFIED"
+        assert result["sighting_utc_span"]["status"] == "UNVERIFIED"
+        assert result["time_basis"]["local_offset"] is None
+        # The local-time filter still worked; only the exact UTC instants are unknown.
+        assert result["raw_level_counts"] == {"ERROR": 1, "WARNING": 0}
 
     def test_invalid_timezone_rejected_before_log_io(self, mock_mcp, config_path):
         register_log_tools(mock_mcp, config_path)
@@ -874,6 +909,30 @@ class TestGenerationAndRotation:
         assert result["rotation_coverage"] == "SINGLE_GENERATION"
         assert result["cutoff_reason"] == "NONE"
         assert result["source_metadata"]["boot_generation"] == generation["generation"]
+
+    def test_appending_to_the_same_boot_keeps_the_boot_generation(self, mock_mcp, config_path):
+        log = Path(config_path) / "home-assistant.log"
+        register_log_tools(mock_mcp, config_path)
+        log.write_text(
+            "2099-01-01 12:00:00.000 INFO (MainThread) [homeassistant.bootstrap] Starting Home Assistant\n"
+            "2099-01-01 12:01:00.000 ERROR [integration.a] boot error\n",
+            encoding="utf-8",
+        )
+        before = json.loads(mock_mcp._tools["analyze_log_errors"]())
+
+        with log.open("a", encoding="utf-8") as handle:
+            handle.write("2099-01-01 12:02:00.000 WARNING [integration.a] later record\n")
+        after = json.loads(mock_mcp._tools["analyze_log_errors"]())
+
+        # One more record of the same boot changes the content revision, not the boot.
+        assert (
+            before["ha_start_generation"]["generation"]
+            == (after["ha_start_generation"]["generation"])
+        )
+        assert (
+            before["source_metadata"]["excerpt_sha256"]
+            != (after["source_metadata"]["excerpt_sha256"])
+        )
 
     def test_missing_startup_marker_forces_partial(self, mock_mcp, config_path):
         log = Path(config_path) / "home-assistant.log"
@@ -1155,7 +1214,7 @@ class TestSharedEvidenceContract:
             timeline["log_evidence"],
         ]
         for evidence in blocks:
-            assert evidence["contract_version"] == 2
+            assert evidence["contract_version"] == 3
             assert evidence["raw_level_counts"] == {"ERROR": 2, "WARNING": 3}
             assert evidence["backend"] == "log_file"
             assert evidence["log_source"] == "home-assistant.log"
@@ -1488,7 +1547,7 @@ class TestEvidenceBoundsAndRedaction:
         for output in outputs:
             data = json.loads(output)
             assert data["success"] is True
-            assert data["log_evidence"]["contract_version"] == 2
+            assert data["log_evidence"]["contract_version"] == 3
             assert data["log_evidence"]["backend"] == "log_file"
             assert data["raw_level_counts"] == {"ERROR": 1, "WARNING": 1}
 

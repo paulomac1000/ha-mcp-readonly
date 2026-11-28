@@ -23,7 +23,7 @@ from datetime import UTC, datetime, timedelta, timezone, tzinfo
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-CONTRACT_VERSION = 2
+CONTRACT_VERSION = 3
 
 STARTUP_MARKER = "Starting Home Assistant"
 
@@ -36,6 +36,10 @@ _SOURCE_TIME_FORMAT = "%Y-%m-%d %H:%M:%S"
 _SEVERITY_LEVELS = frozenset({"ERROR", "WARNING"})
 _NO_TRUSTED_OFFSET_REASON = "Source timestamps have no trusted UTC offset"
 _NO_SIGHTINGS_REASON = "No dated error or warning sightings in the selected window"
+_NO_DATED_LINES_REASON = "No dated source lines in the selected window"
+_AMBIGUOUS_LOCAL_TIME_REASON = (
+    "A requested or observed local time is skipped or occurs twice in the source timezone"
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -142,10 +146,20 @@ class TrustedClock:
         return self.to_utc_from_naive(naive)
 
     def to_utc_from_naive(self, naive: datetime) -> datetime | None:
-        """Convert an already-parsed naive datetime using the trusted timezone."""
+        """Convert an already-parsed naive datetime using the trusted timezone.
+
+        Returns None when the local time is skipped or occurs twice in a zone
+        with daylight-saving transitions: such a time has no single exact UTC
+        instant, and evidence must not pick one silently. Fixed-offset zones
+        never report such a time.
+        """
         if self.zone is None:
             return None
-        return naive.replace(tzinfo=self.zone).astimezone(UTC)
+        first_occurrence = naive.replace(tzinfo=self.zone)
+        second_occurrence = naive.replace(tzinfo=self.zone, fold=1)
+        if first_occurrence.utcoffset() != second_occurrence.utcoffset():
+            return None
+        return first_occurrence.astimezone(UTC)
 
     def source_local_now_naive(self) -> datetime:
         """Return the captured now as naive source-local wall-clock time."""
@@ -159,10 +173,15 @@ class TrustedClock:
         return cutoff_utc.astimezone(zone).replace(tzinfo=None)
 
     def local_offset_label(self, source_time: str | None) -> str | None:
-        """Return the source-local +HH:MM offset for a naive timestamp."""
+        """Return the source-local +HH:MM offset for a naive timestamp.
+
+        Returns None when the timestamp has no single exact UTC instant.
+        """
         if self.zone is None or source_time is None:
             return None
         naive = datetime.strptime(source_time, _SOURCE_TIME_FORMAT)
+        if self.to_utc_from_naive(naive) is None:
+            return None
         return naive.replace(tzinfo=self.zone).isoformat()[-6:]
 
     def basis(self, local_offset: str | None) -> dict[str, Any]:
@@ -176,7 +195,12 @@ class TrustedClock:
 
 
 def scan_generation(log_lines: list[str]) -> dict[str, Any]:
-    """Derive boot generation and file span without assuming a clean boot."""
+    """Derive boot generation and file span without assuming a clean boot.
+
+    The generation is the digest of the startup marker line, so it names the
+    boot itself: another record appended to the same boot leaves it unchanged,
+    while the content revision stays visible through ``excerpt_sha256``.
+    """
     marker_indices = [i for i, line in enumerate(log_lines) if STARTUP_MARKER in line]
     dated = [m.group(1) for line in log_lines if (m := _TIMESTAMP_PATTERN.search(line)) is not None]
     marker_count = len(marker_indices)
@@ -185,8 +209,9 @@ def scan_generation(log_lines: list[str]) -> dict[str, Any]:
     if marker_indices:
         marker_source_time = parse_event(log_lines[marker_indices[-1]]).source_time
     if marker_count == 1:
-        segment = "".join(log_lines[marker_indices[0] :]).encode("utf-8")
-        generation = "sha256:" + hashlib.sha256(segment).hexdigest()
+        generation = (
+            "sha256:" + hashlib.sha256(log_lines[marker_indices[0]].encode("utf-8")).hexdigest()
+        )
         status = "DERIVED"
     elif marker_count > 1:
         status = "MIXED_GENERATIONS"
@@ -395,22 +420,55 @@ class EvidenceSession:
             until is not None and self.observed_latest is not None and self.observed_latest < until
         )
 
+    @staticmethod
+    def _unverified_window(reason: str, first_key: str, last_key: str) -> dict[str, Any]:
+        return {"status": "UNVERIFIED", first_key: None, last_key: None, "reason": reason}
+
     def covered_utc_window(self) -> dict[str, Any]:
-        """Return the UTC interval covered by severity sightings when trusted."""
-        if self.clock.zone is not None and self.sighting_earliest is not None:
-            first_utc = self.clock.to_utc(self.sighting_earliest)
-            last_utc = self.clock.to_utc(self.sighting_latest or self.sighting_earliest)
-            return {
-                "status": "VERIFIED",
-                "first_seen_utc": first_utc.isoformat() if first_utc else None,
-                "last_seen_utc": last_utc.isoformat() if last_utc else None,
-            }
-        reason = _NO_TRUSTED_OFFSET_REASON if self.clock.zone is None else _NO_SIGHTINGS_REASON
+        """Return the UTC interval spanned by the dated source lines in the window.
+
+        This is real source coverage: every dated line counts, not only the
+        lines that carry an ERROR or WARNING. Where those severity sightings
+        sit inside the interval is reported by :meth:`sighting_utc_span`.
+        """
+        if self.clock.zone is None:
+            return self._unverified_window(
+                _NO_TRUSTED_OFFSET_REASON, "first_line_utc", "last_line_utc"
+            )
+        if self.observed_earliest is None:
+            return self._unverified_window(
+                _NO_DATED_LINES_REASON, "first_line_utc", "last_line_utc"
+            )
+        first_utc = self.clock.to_utc(self.observed_earliest)
+        last_utc = self.clock.to_utc(self.observed_latest or self.observed_earliest)
+        if first_utc is None or last_utc is None:
+            return self._unverified_window(
+                _AMBIGUOUS_LOCAL_TIME_REASON, "first_line_utc", "last_line_utc"
+            )
         return {
-            "status": "UNVERIFIED",
-            "first_seen_utc": None,
-            "last_seen_utc": None,
-            "reason": reason,
+            "status": "VERIFIED",
+            "first_line_utc": first_utc.isoformat(),
+            "last_line_utc": last_utc.isoformat(),
+        }
+
+    def sighting_utc_span(self) -> dict[str, Any]:
+        """Return the UTC interval between the first and last ERROR/WARNING sightings."""
+        if self.clock.zone is None:
+            return self._unverified_window(
+                _NO_TRUSTED_OFFSET_REASON, "first_seen_utc", "last_seen_utc"
+            )
+        if self.sighting_earliest is None:
+            return self._unverified_window(_NO_SIGHTINGS_REASON, "first_seen_utc", "last_seen_utc")
+        first_utc = self.clock.to_utc(self.sighting_earliest)
+        last_utc = self.clock.to_utc(self.sighting_latest or self.sighting_earliest)
+        if first_utc is None or last_utc is None:
+            return self._unverified_window(
+                _AMBIGUOUS_LOCAL_TIME_REASON, "first_seen_utc", "last_seen_utc"
+            )
+        return {
+            "status": "VERIFIED",
+            "first_seen_utc": first_utc.isoformat(),
+            "last_seen_utc": last_utc.isoformat(),
         }
 
     def build(
@@ -450,6 +508,7 @@ class EvidenceSession:
             "time_basis": self.clock.basis(None),
             "requested_utc_window": requested_utc_window,
             "covered_utc_window": self.covered_utc_window(),
+            "sighting_utc_span": self.sighting_utc_span(),
             "observed_source_window": {
                 "earliest": self.observed_earliest,
                 "latest": self.observed_latest,
@@ -479,6 +538,14 @@ def bounds_requested_utc_window(
     if clock.zone is not None and (since is not None or until is not None):
         since_utc = clock.to_utc(since) if since else None
         until_utc = clock.to_utc(until) if until else None
+        if (since is not None and since_utc is None) or (until is not None and until_utc is None):
+            # A bound with no single exact instant cannot anchor a verified window.
+            return {
+                "status": "UNVERIFIED",
+                "since_utc": None,
+                "until_utc": None,
+                "reason": _AMBIGUOUS_LOCAL_TIME_REASON,
+            }
         return {
             "status": "VERIFIED",
             "since_utc": since_utc.isoformat() if since_utc else None,

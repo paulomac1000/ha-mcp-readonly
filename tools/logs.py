@@ -793,6 +793,7 @@ def _do_analyze_log_errors(
         since_source_time, until_source_time, clock
     )
     covered_utc_window = session.covered_utc_window()
+    sighting_utc_span = session.sighting_utc_span()
     cov = session.coverage()
     rotation_coverage = cov["rotation_coverage"]
     cutoff_reason = cov["cutoff_reason"]
@@ -848,6 +849,7 @@ def _do_analyze_log_errors(
         "requested_utc_window": requested_utc_window,
         "covered_utc_window": covered_utc_window,
         "observed_utc_window": covered_utc_window,
+        "sighting_utc_span": sighting_utc_span,
         "first_sighting": first_sighting,
         "last_sighting": last_sighting,
         "source_file_span": generation_evidence["source_file_span"],
