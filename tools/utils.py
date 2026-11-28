@@ -128,6 +128,12 @@ class HostnameResolutionTimeout(TimeoutError):
 # hold the calling worker thread (and its bounded-executor permit) indefinitely.
 _HOSTNAME_RESOLUTION_TIMEOUT_S = 5.0
 
+# A stalled lookup cannot be cancelled: it keeps its thread until the system
+# resolver gives up. This caps how many such lookups may be alive at once, so
+# repeated stalls cannot accumulate threads without limit.
+_HOSTNAME_RESOLVER_SLOTS = 8
+_resolver_slots = threading.BoundedSemaphore(_HOSTNAME_RESOLVER_SLOTS)
+
 _AddressInfo = tuple[int, int, int, str, tuple[str, int] | tuple[str, int, int, int]]
 
 
@@ -146,8 +152,13 @@ def resolve_addresses(host: str, port: int | None, timeout: float) -> list[_Addr
     Returns:
         The ``getaddrinfo`` entries for stream sockets.
 
+    At most ``_HOSTNAME_RESOLVER_SLOTS`` lookups may be in flight. A caller that
+    finds no free slot fails fast with the timeout instead of adding another
+    thread that would stay alive for as long as the resolver stalls.
+
     Raises:
-        HostnameResolutionTimeout: No answer arrived within ``timeout``.
+        HostnameResolutionTimeout: No answer arrived within ``timeout``, or no
+            resolver slot was free.
         OSError: The resolver failed for the usual name-service reasons.
     """
     answers: list[list[_AddressInfo]] = []
@@ -163,9 +174,20 @@ def resolve_addresses(host: str, port: int | None, timeout: float) -> list[_Addr
             )
         except (OSError, UnicodeError) as exc:
             failures.append(exc)
+        finally:
+            # The slot returns only once the lookup has really ended.
+            _resolver_slots.release()
 
+    if not _resolver_slots.acquire(blocking=False):
+        raise HostnameResolutionTimeout(
+            "too many hostname lookups are still waiting for the system resolver"
+        )
     worker = threading.Thread(target=lookup, name="ha-hostname-resolver", daemon=True)
-    worker.start()
+    try:
+        worker.start()
+    except BaseException:
+        _resolver_slots.release()
+        raise
     worker.join(timeout)
     if worker.is_alive():
         raise HostnameResolutionTimeout(f"hostname resolution did not finish within {timeout:g} s")

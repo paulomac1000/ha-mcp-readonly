@@ -817,6 +817,39 @@ class TestCleartextTransportGuard:
         # The caller gets its deadline back long before the stalled lookup ends.
         assert time_module.monotonic() - started < 0.8
 
+    def test_stalled_resolver_threads_are_bounded(self, monkeypatch):
+        import threading
+        import time as time_module
+
+        import tools.utils as utils_module
+        from tools.utils import HostnameResolutionTimeout, resolve_addresses
+
+        monkeypatch.setattr(utils_module, "_HOSTNAME_RESOLUTION_TIMEOUT_S", 0.05)
+        monkeypatch.setattr(utils_module, "_resolver_slots", threading.BoundedSemaphore(2))
+
+        def stalled(host, port, *args, **kwargs):
+            time_module.sleep(1.0)
+            return []
+
+        monkeypatch.setattr("tools.utils.socket.getaddrinfo", stalled)
+        for _ in range(2):
+            with pytest.raises(HostnameResolutionTimeout):
+                resolve_addresses("slow.example.com", 8123, 0.05)
+
+        # A stalled lookup cannot be cancelled and still holds its slot, so a third
+        # caller must fail fast instead of adding another abandoned thread.
+        started = time_module.monotonic()
+        with pytest.raises(HostnameResolutionTimeout, match="too many"):
+            resolve_addresses("slow.example.com", 8123, 5.0)
+        assert time_module.monotonic() - started < 0.5
+
+        # Once the stalled lookups end, their slots are free again.
+        time_module.sleep(1.1)
+        monkeypatch.setattr(
+            "tools.utils.socket.getaddrinfo", lambda *a, **k: [(2, 1, 6, "", ("10.0.0.5", 8123))]
+        )
+        assert resolve_addresses("ready.example.com", 8123, 1.0)
+
     def test_private_ip_literal_allowed(self):
         result, _ = self._allowed("http://192.168.1.50:8123/api/states")
 
