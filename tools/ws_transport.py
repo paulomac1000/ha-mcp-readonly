@@ -157,7 +157,16 @@ def _connect_tcp(info: tuple[Any, ...], timeout: float) -> socket.socket:
     return sock
 
 
-def _open_transport_socket(ha_url: str, timeout: float) -> socket.socket:
+def _remaining_timeout(timeout: float, deadline_monotonic: float | None) -> float:
+    """Return the smaller of a phase budget and the remaining absolute deadline."""
+    if deadline_monotonic is None:
+        return timeout
+    return max(0.0, min(timeout, deadline_monotonic - time.monotonic()))
+
+
+def _open_transport_socket(
+    ha_url: str, timeout: float, *, deadline_monotonic: float | None = None
+) -> socket.socket:
     """Open the TCP socket the WebSocket handshake will run on.
 
     Name resolution and the TCP connect each finish, or are abandoned, within
@@ -167,6 +176,8 @@ def _open_transport_socket(ha_url: str, timeout: float) -> socket.socket:
     Args:
         ha_url: Configured Home Assistant base URL.
         timeout: Budget in seconds for name resolution and for the TCP connect.
+        deadline_monotonic: Optional absolute deadline shared by resolution,
+            TCP connect, WebSocket upgrade, and the authenticated session.
 
     Returns:
         A connected socket. For ``http`` it is pinned to a validated private
@@ -191,7 +202,10 @@ def _open_transport_socket(ha_url: str, timeout: float) -> socket.socket:
     try:
         # socket.getaddrinfo does not apply IDNA itself; keep non-ASCII hosts resolvable.
         ascii_host = host.encode("idna").decode("ascii") if not host.isascii() else host
-        infos = resolve_addresses(ascii_host, port, timeout)
+        resolution_timeout = _remaining_timeout(timeout, deadline_monotonic)
+        if resolution_timeout <= 0:
+            raise WebSocketDeadlineError("the absolute connect deadline was exhausted")
+        infos = resolve_addresses(ascii_host, port, resolution_timeout)
     except HostnameResolutionTimeout as exc:
         raise WebSocketDeadlineError(f"hostname resolution exceeded its budget: {exc}") from exc
     except (OSError, UnicodeError) as exc:
@@ -210,8 +224,11 @@ def _open_transport_socket(ha_url: str, timeout: float) -> socket.socket:
     failure: Exception | None = None
     timed_out: TimeoutError | None = None
     for info in candidates[:_MAX_CONNECT_ATTEMPTS]:
+        connect_timeout = _remaining_timeout(timeout, deadline_monotonic)
+        if connect_timeout <= 0:
+            raise WebSocketDeadlineError("the absolute connect deadline was exhausted")
         try:
-            return _connect_tcp(info, timeout)
+            return _connect_tcp(info, connect_timeout)
         except TimeoutError as exc:
             timed_out = exc
         except (OSError, UnicodeError) as exc:
@@ -301,6 +318,7 @@ class HaWebSocketSession:
         ha_token: str,
         *,
         limits: TransportLimits | None = None,
+        deadline_monotonic: float | None = None,
     ) -> HaWebSocketSession:
         """Open and authenticate a real WebSocket session.
 
@@ -313,6 +331,8 @@ class HaWebSocketSession:
             ha_url: Configured Home Assistant base URL.
             ha_token: Long-lived access token used for the ``auth`` frame.
             limits: Wait and size budgets.
+            deadline_monotonic: Optional absolute invocation deadline shared by
+                connection setup and all subsequent commands.
 
         Returns:
             An authenticated session ready for bounded commands.
@@ -329,14 +349,24 @@ class HaWebSocketSession:
         """
         _assert_http_https(ha_url)
         active_limits = limits if limits is not None else TransportLimits()
-        sock = _open_transport_socket(ha_url, active_limits.connect_timeout_s)
+        if deadline_monotonic is not None and deadline_monotonic <= time.monotonic():
+            raise WebSocketDeadlineError("the absolute invocation deadline was exhausted")
+        sock = _open_transport_socket(
+            ha_url,
+            active_limits.connect_timeout_s,
+            deadline_monotonic=deadline_monotonic,
+        )
         from websockets.sync.client import connect as ws_connect
 
+        upgrade_timeout = _remaining_timeout(active_limits.connect_timeout_s, deadline_monotonic)
+        if upgrade_timeout <= 0:
+            _close_quietly(sock)
+            raise WebSocketDeadlineError("the absolute connect deadline was exhausted")
         try:
             connection = ws_connect(
                 websocket_url(ha_url),
                 sock=sock,
-                open_timeout=active_limits.connect_timeout_s,
+                open_timeout=upgrade_timeout,
                 close_timeout=CLOSE_TIMEOUT_S,
                 max_size=active_limits.max_frame_bytes,
                 proxy=None,
@@ -347,8 +377,23 @@ class HaWebSocketSession:
         except Exception as exc:
             _close_quietly(sock)
             raise WebSocketTransportError(f"connect failed: {type(exc).__name__}") from exc
+        session_deadline = active_limits.session_deadline_s
+        if deadline_monotonic is not None:
+            session_deadline = min(
+                session_deadline,
+                max(0.0, deadline_monotonic - time.monotonic()),
+            )
+            if session_deadline <= 0:
+                _close_quietly(connection)
+                raise WebSocketDeadlineError("the absolute invocation deadline was exhausted")
+        session_limits = TransportLimits(
+            connect_timeout_s=active_limits.connect_timeout_s,
+            command_timeout_s=active_limits.command_timeout_s,
+            session_deadline_s=session_deadline,
+            max_frame_bytes=active_limits.max_frame_bytes,
+        )
         try:
-            return cls(connection, access_token=ha_token, limits=active_limits)
+            return cls(connection, access_token=ha_token, limits=session_limits)
         except BaseException:
             # The caller never sees this connection, so nothing else could close it.
             _close_quietly(connection)

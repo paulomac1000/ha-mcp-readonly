@@ -462,6 +462,50 @@ class TestConnectDestination:
         # The caller got its deadline back; nothing was dialled with a late answer.
         socket_factory.assert_not_called()
 
+    def test_absolute_deadline_bounds_connect_and_session(self) -> None:
+        connection = FakeConnection(list(AUTH_OK_SESSION))
+        sock = _fake_socket()
+        clock = FakeClock()
+        deadline = clock.now + 5.0
+
+        def open_socket(*_args: Any, **_kwargs: Any) -> Any:
+            clock.now += 3.0
+            return sock
+
+        with (
+            patch("tools.ws_transport.time.monotonic", clock.monotonic),
+            patch(
+                "tools.ws_transport._open_transport_socket", side_effect=open_socket
+            ) as open_transport,
+            patch("websockets.sync.client.connect", return_value=connection) as ws_connect,
+        ):
+            session = HaWebSocketSession.connect(
+                "https://ha.local:8123",
+                "synthetic-admin-token",
+                limits=TransportLimits(connect_timeout_s=10.0, session_deadline_s=20.0),
+                deadline_monotonic=deadline,
+            )
+            remaining = session._remaining_time()
+            session.close()
+
+        assert open_transport.call_args.kwargs["deadline_monotonic"] == deadline
+        assert ws_connect.call_args.kwargs["open_timeout"] == pytest.approx(2.0)
+        assert remaining == pytest.approx(2.0)
+
+    def test_expired_absolute_deadline_refuses_to_connect(self) -> None:
+        clock = FakeClock()
+        with (
+            patch("tools.ws_transport.time.monotonic", clock.monotonic),
+            patch("tools.ws_transport._open_transport_socket") as open_transport,
+            pytest.raises(WebSocketDeadlineError),
+        ):
+            HaWebSocketSession.connect(
+                "https://ha.local:8123",
+                "synthetic-admin-token",
+                deadline_monotonic=clock.now,
+            )
+        open_transport.assert_not_called()
+
     def test_https_connect_timeout_tries_the_next_resolved_address(self) -> None:
         connection = FakeConnection(list(AUTH_OK_SESSION))
         blackholed, working = _fake_socket(), _fake_socket()
