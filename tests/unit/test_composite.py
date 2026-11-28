@@ -1404,13 +1404,135 @@ class TestAuditConfigOrphans:
         assert "sensor.orphan_unused" in result["unreferenced_candidates"]
         assert result["unreferenced_candidate_count"] == result["orphan_count"]
         assert result["reference_evidence_class"] == "REFERENCE_CANDIDATE"
-        assert result["reference_coverage_complete"] is False
+        assert result["reference_coverage_complete"] is True
         assert result["safe_to_delete"] is False
         assert result["reference_source_coverage"]["packages"] == "NOT_PRESENT"
         assert result["reference_source_coverage"]["blueprint_instances"] == "NOT_PRESENT"
         assert result["source_scan_complete"] is True
-        assert result["reference_coverage_complete"] is False
-        assert "NOT proven orphans" in result["summary"]
+        assert "no deletion authority" in result["summary"]
+
+    @pytest.mark.asyncio
+    async def test_missing_config_entry_owner_is_evidenced_without_deletion_authority(self):
+        Path(self.config_path, "automations.yaml").write_text("[]\n", encoding="utf-8")
+        registry = {
+            "core.entity_registry": {
+                "data": {
+                    "entities": [
+                        {
+                            "entity_id": "sensor.registry_zombie",
+                            "config_entry_id": "entry_removed",
+                            "platform": "mqtt",
+                        }
+                    ]
+                }
+            }
+        }
+
+        def fake_request(_url, _token, endpoint, **_kwargs):
+            if endpoint == "/api/config/config_entries/entry":
+                return {"success": True, "data": []}
+            return {"success": True, "data": []}
+
+        with (
+            patch("tools.composite.load_registry") as mock_load,
+            patch("tools.composite.make_ha_request", side_effect=fake_request),
+        ):
+            mock_load.side_effect = lambda name, path: registry.get(name, {})
+            result = json.loads(await self.mcp._tools["audit_config_orphans"]())
+
+        assert result["reference_coverage_complete"] is True
+        assert result["registry_orphan_evidenced"] == ["sensor.registry_zombie"]
+        assert result["safe_to_delete"] is False
+        assert result["deletion_authorization"]["status"] == "DENIED"
+        finding = next(
+            item for item in result["findings"] if item["entity_id"] == "sensor.registry_zombie"
+        )
+        assert finding["class"] == "REGISTRY_ORPHAN_EVIDENCED"
+        assert finding["owner"]["config_entry_id"] == "entry_removed"
+
+    @pytest.mark.asyncio
+    async def test_dashboard_consumer_prevents_false_orphan(self):
+        Path(self.config_path, "automations.yaml").write_text("[]\n", encoding="utf-8")
+        registry = {
+            "core.entity_registry": {
+                "data": {
+                    "entities": [
+                        {
+                            "entity_id": "sensor.dashboard_only",
+                            "config_entry_id": "entry_dashboard",
+                        }
+                    ]
+                }
+            },
+            "lovelace": {
+                "data": {
+                    "dashboards": {
+                        "overview": {
+                            "views": [
+                                {
+                                    "cards": [
+                                        {"type": "entities", "entities": ["sensor.dashboard_only"]}
+                                    ]
+                                }
+                            ]
+                        }
+                    }
+                }
+            },
+        }
+        with (
+            patch("tools.composite.load_registry") as mock_load,
+            patch("tools.composite.make_ha_request", return_value={"success": True, "data": []}),
+        ):
+            mock_load.side_effect = lambda name, path: registry.get(name, {})
+            result = json.loads(await self.mcp._tools["audit_config_orphans"]())
+
+        assert result["reference_source_coverage"]["dashboards_ui"] == "SCANNED"
+        assert "sensor.dashboard_only" not in result["orphan_entities"]
+
+    @pytest.mark.asyncio
+    async def test_instantiated_blueprint_input_consumer_prevents_false_orphan(self):
+        Path(self.config_path, "automations.yaml").write_text(
+            yaml.dump(
+                [
+                    {
+                        "id": "blueprint_instance",
+                        "use_blueprint": {
+                            "path": "automation/motion.yaml",
+                            "input": {"motion_entity": "binary_sensor.blueprint_motion"},
+                        },
+                    }
+                ]
+            ),
+            encoding="utf-8",
+        )
+        blueprint = Path(self.config_path, "blueprints", "automation", "motion.yaml")
+        blueprint.parent.mkdir(parents=True)
+        blueprint.write_text(
+            "blueprint: {}\ntrigger:\n  - platform: state\n    entity_id: !input motion_entity\n",
+            encoding="utf-8",
+        )
+        registry = {
+            "core.entity_registry": {
+                "data": {
+                    "entities": [
+                        {
+                            "entity_id": "binary_sensor.blueprint_motion",
+                            "config_entry_id": "entry_motion",
+                        }
+                    ]
+                }
+            }
+        }
+        with (
+            patch("tools.composite.load_registry") as mock_load,
+            patch("tools.composite.make_ha_request", return_value={"success": True, "data": []}),
+        ):
+            mock_load.side_effect = lambda name, path: registry.get(name, {})
+            result = json.loads(await self.mcp._tools["audit_config_orphans"]())
+
+        assert result["reference_source_coverage"]["blueprint_instances"] == "SCANNED"
+        assert "binary_sensor.blueprint_motion" not in result["orphan_entities"]
 
     @pytest.mark.asyncio
     async def test_package_owned_consumer_prevents_false_orphan(self):
@@ -1442,7 +1564,7 @@ class TestAuditConfigOrphans:
         assert result["reference_source_coverage"]["packages"] == "SCANNED"
         assert "sensor.temperature_living_room" not in result["orphan_entities"]
         assert result["safe_to_delete"] is False
-        assert result["reference_coverage_complete"] is False
+        assert result["reference_coverage_complete"] is True
 
     @pytest.mark.asyncio
     async def test_nested_named_package_reference_prevents_false_orphan(self):
@@ -2065,9 +2187,9 @@ class TestAuditConfigOrphans:
             result = json.loads(await self.mcp._tools["audit_config_orphans"]())
 
         assert result["success"] is True
-        assert result["data_quality"]["overall"] == "partial"
+        assert result["data_quality"]["overall"] == "complete"
         assert result["data_quality"]["states_api"] == "complete"
-        assert result["data_quality"]["reference_sources"] == "partial"
+        assert result["data_quality"]["reference_sources"] == "complete"
         assert result["never_triggered_status"] == "complete"
         # Automation was triggered, so never_triggered should be empty
         assert result["never_triggered_automations"] == []

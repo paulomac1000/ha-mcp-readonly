@@ -25,6 +25,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 from collections import defaultdict
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -32,7 +33,18 @@ from typing import Any
 
 import yaml
 
-from tools.automations import _extract_entities_recursive
+from tools.automations import _deep_substitute_inputs, _extract_entities_recursive
+from tools.orphan_evidence import (
+    DYNAMIC_REFERENCE_UNRESOLVED,
+    INSUFFICIENT_COVERAGE,
+    MISSING_REFERENCE_CANDIDATE,
+    REFERENCE_CANDIDATE,
+    REGISTRY_ORPHAN_CANDIDATE,
+    REGISTRY_ORPHAN_EVIDENCED,
+    classify_registry_entity,
+    source_coverage_complete,
+    stable_finding_id,
+)
 from tools.utils import (
     _build_history_url,
     _error_response,
@@ -770,6 +782,118 @@ def _read_include_file(path: Path) -> Any:
         return yaml.load(file, Loader=HomeAssistantLoader)  # nosec B506
 
 
+def _read_root_audit_yaml(
+    config_path: str, filename: str, *, mapping: bool
+) -> tuple[list[Any], str]:
+    """Load one root YAML source and resolve supported includes safely."""
+    path = Path(config_path) / filename
+    if not path.exists():
+        return [], "NOT_PRESENT"
+    try:
+        data = _read_include_file(path)
+    except (OSError, UnicodeError, yaml.YAMLError):
+        return [], "FAILED"
+    if data is None:
+        return [], "SCANNED"
+    root = Path(config_path).resolve()
+    resolved, complete = _resolve_package_data(data, root, root, {path.resolve()}, 0)
+    if resolved is _CYCLIC_COLLECTION:
+        return [], "INSUFFICIENT_COVERAGE"
+    if isinstance(resolved, HomeAssistantTag):
+        return [], "INSUFFICIENT_COVERAGE"
+    if mapping and isinstance(resolved, dict):
+        records = list(resolved.values())
+    elif not mapping and isinstance(resolved, list):
+        records = resolved
+    elif resolved is None:
+        records = []
+    else:
+        return [], "FAILED"
+    if not all(isinstance(record, dict) for record in records):
+        return records, "PARTIAL"
+    return records, "SCANNED" if complete else "PARTIAL"
+
+
+def _collect_blueprint_references(
+    config_path: str,
+    instances: list[dict[str, Any]],
+    domain: str,
+) -> tuple[list[dict[str, Any]], str]:
+    """Resolve blueprint instance inputs into concrete reference records."""
+    if not instances:
+        return [], "NOT_PRESENT"
+    root = Path(config_path).resolve()
+    blueprint_root = (root / "blueprints").resolve()
+    records: list[dict[str, Any]] = []
+    complete = True
+    for instance in instances:
+        use_blueprint = instance.get("use_blueprint")
+        if not isinstance(use_blueprint, dict):
+            continue
+        relative = use_blueprint.get("path")
+        if not isinstance(relative, str) or not relative:
+            complete = False
+            continue
+        candidates = [blueprint_root / relative, blueprint_root / domain / relative]
+        blueprint_file: Path | None = None
+        for candidate in candidates:
+            resolved = _resolve_path(candidate)
+            if resolved is None or blueprint_root not in resolved.parents:
+                continue
+            if resolved.is_file():
+                blueprint_file = resolved
+                break
+        if blueprint_file is None:
+            complete = False
+            continue
+        try:
+            blueprint = _read_include_file(blueprint_file)
+        except (OSError, UnicodeError, yaml.YAMLError):
+            complete = False
+            continue
+        if not isinstance(blueprint, dict):
+            complete = False
+            continue
+        inputs = use_blueprint.get("input", {})
+        if not isinstance(inputs, dict):
+            inputs = {}
+        resolved_blueprint = {
+            key: _deep_substitute_inputs(value, inputs)
+            for key, value in blueprint.items()
+            if key != "blueprint"
+        }
+        records.append(resolved_blueprint)
+    return records, "SCANNED" if complete else "PARTIAL"
+
+
+def _collect_dashboard_records(
+    config_path: str, configuration: dict[str, Any] | None
+) -> tuple[list[Any], str]:
+    """Collect applicable storage and YAML dashboard sources."""
+    records: list[Any] = []
+    complete = True
+    if isinstance(configuration, dict) and "lovelace" in configuration:
+        root = Path(config_path).resolve()
+        value, lovelace_complete = _resolve_package_data(
+            configuration["lovelace"], root, root, {(root / "configuration.yaml").resolve()}, 0
+        )
+        complete = complete and lovelace_complete
+        if isinstance(value, (dict, list)):
+            records.append(value)
+        elif value is not None:
+            complete = False
+
+    storage = load_registry("lovelace", config_path)
+    if not storage:
+        return records, "SCANNED" if complete else "PARTIAL"
+    dashboards = storage.get("data", {}).get("dashboards", {})
+    if isinstance(dashboards, dict):
+        records.extend(dashboards.values())
+    elif dashboards:
+        complete = False
+    return records, "SCANNED" if complete else "PARTIAL"
+
+
 _MAX_PACKAGE_INCLUDE_DEPTH = 32
 
 
@@ -1242,6 +1366,26 @@ def _collect_dynamic_references(
             _collect_dynamic_references(child, found, known)
 
 
+def _extract_dashboard_entities(data: Any, found: set[str]) -> None:
+    """Extract entity references from Lovelace entity cards and rows."""
+    pattern = re.compile(r"\b[a-z][a-z0-9_]*\.[a-z0-9_]+\b")
+    if isinstance(data, dict):
+        for key, value in data.items():
+            if key in {"entity", "entities", "entity_id"}:
+                candidates = value if isinstance(value, list) else [value]
+                for candidate in candidates:
+                    if isinstance(candidate, str):
+                        found.update(pattern.findall(candidate))
+                    elif isinstance(candidate, dict):
+                        entity = candidate.get("entity")
+                        if isinstance(entity, str):
+                            found.update(pattern.findall(entity))
+            _extract_dashboard_entities(value, found)
+    elif isinstance(data, list):
+        for item in data:
+            _extract_dashboard_entities(item, found)
+
+
 def _do_audit_config_orphans(
     config_path: str,
     ha_url: str,
@@ -1251,31 +1395,86 @@ def _do_audit_config_orphans(
     warnings: list[str] = []
     try:
         ent_reg = load_registry("core.entity_registry", config_path)
+        dev_reg = load_registry("core.device_registry", config_path)
+        entry_reg = load_registry("core.config_entries", config_path)
         entities = ent_reg.get("data", {}).get("entities", [])
+        devices = dev_reg.get("data", {}).get("devices", [])
+        devices_by_id: dict[str, dict[str, Any]] = {}
+        for device in devices:
+            if not isinstance(device, dict):
+                continue
+            device_id = device.get("id")
+            if isinstance(device_id, str):
+                devices_by_id[device_id] = device
         entity_ids = {e.get("entity_id") for e in entities if e.get("entity_id")}
 
-        automations, auto_warn = _load_automations(config_path)
-        if auto_warn:
-            warnings.append(auto_warn)
-
-        scripts, scripts_coverage = _read_audit_yaml(
-            Path(config_path) / "scripts.yaml", mapping=True
+        automations, automations_coverage = _read_root_audit_yaml(
+            config_path, "automations.yaml", mapping=False
         )
-        scenes, scenes_coverage = _read_audit_yaml(Path(config_path) / "scenes.yaml", mapping=False)
+        scripts, scripts_coverage = _read_root_audit_yaml(config_path, "scripts.yaml", mapping=True)
+        scenes, scenes_coverage = _read_root_audit_yaml(config_path, "scenes.yaml", mapping=False)
         configuration, configuration_coverage = _read_configuration_root(config_path)
         packages, packages_coverage = _collect_package_records(config_path, configuration)
         templates, templates_coverage = _collect_template_records(config_path, configuration)
+        dashboards, dashboards_coverage = _collect_dashboard_records(config_path, configuration)
 
-        dashboards = load_registry("lovelace", config_path).get("data", {}).get("dashboards", {})
+        def blueprint_instances(value: Any, domain: str) -> list[dict[str, Any]]:
+            found: list[dict[str, Any]] = []
+            if isinstance(value, dict):
+                if isinstance(value.get("use_blueprint"), dict):
+                    found.append(value)
+                for nested in value.values():
+                    found.extend(blueprint_instances(nested, domain))
+            elif isinstance(value, list):
+                for nested in value:
+                    found.extend(blueprint_instances(nested, domain))
+            return found
+
+        automation_instances = blueprint_instances(automations, "automation")
+        script_instances = blueprint_instances(scripts, "script")
+        for package in packages:
+            automation_instances.extend(
+                blueprint_instances(package.get("automation"), "automation")
+            )
+            script_instances.extend(blueprint_instances(package.get("script"), "script"))
+        resolved_automation_blueprints, automation_blueprint_coverage = (
+            _collect_blueprint_references(config_path, automation_instances, "automation")
+        )
+        resolved_script_blueprints, script_blueprint_coverage = _collect_blueprint_references(
+            config_path, script_instances, "script"
+        )
+        blueprint_statuses = {
+            status
+            for status in (automation_blueprint_coverage, script_blueprint_coverage)
+            if status != "NOT_PRESENT"
+        }
+        blueprint_coverage = (
+            "NOT_PRESENT"
+            if not blueprint_statuses
+            else "FAILED"
+            if "FAILED" in blueprint_statuses
+            else "PARTIAL"
+            if "PARTIAL" in blueprint_statuses
+            else "SCANNED"
+        )
 
         referenced: set[str] = set()
         dynamic_references: set[str] = set()
-        all_audit_sources = [automations, scripts, scenes, packages, templates]
-        all_audit_sources.extend(list(dashboards.values()))
+        all_audit_sources = [
+            automations,
+            scripts,
+            scenes,
+            packages,
+            templates,
+            dashboards,
+            resolved_automation_blueprints,
+            resolved_script_blueprints,
+        ]
         for source in all_audit_sources:
             for item in source:
                 _extract_entities_recursive(_without_dynamic_strings(item), referenced)
                 _collect_dynamic_references(item, dynamic_references)
+        _extract_dashboard_entities(dashboards, referenced)
 
         orphan_entities = sorted(entity_ids - referenced)
 
@@ -1309,7 +1508,6 @@ def _do_audit_config_orphans(
         broken_references = sorted(all_config_entities - entity_ids)
 
         unused_blueprints: list[str] = []
-        blueprint_coverage = "NOT_PRESENT"
         try:
             blueprints_dir = Path(config_path) / "blueprints"
             if blueprints_dir.is_dir():
@@ -1318,53 +1516,59 @@ def _do_audit_config_orphans(
                     domain_dir = blueprints_dir / domain
                     if domain_dir.is_dir():
                         for root, _, files in os.walk(domain_dir):
-                            for f in files:
-                                if f.endswith(".yaml"):
+                            for name in files:
+                                if name.endswith(".yaml"):
                                     rel = Path(root).relative_to(blueprints_dir)
-                                    all_blueprints.add((rel / f).as_posix())
-
-                used_blueprints: set[str] = set()
-                for item in [*automations, *scripts, *packages]:
-                    ub = item.get("use_blueprint", {})
-                    if isinstance(ub, dict) and "path" in ub:
-                        used_blueprints.add(ub["path"])
-
-                for bp in sorted(all_blueprints):
-                    if bp not in used_blueprints:
-                        unused_blueprints.append(bp)
-                if used_blueprints:
-                    blueprint_coverage = (
-                        "SCANNED"
-                        if all((blueprints_dir / bp).is_file() for bp in used_blueprints)
-                        else "PARTIAL"
-                    )
+                                    all_blueprints.add((rel / name).as_posix())
+                used_blueprints = {
+                    item["use_blueprint"]["path"]
+                    for item in [*automation_instances, *script_instances]
+                    if isinstance(item.get("use_blueprint"), dict)
+                    and isinstance(item["use_blueprint"].get("path"), str)
+                }
+                unused_blueprints = sorted(all_blueprints - used_blueprints)
         except Exception:
-            blueprint_coverage = "FAILED"
             warnings.append("Could not scan blueprints directory")
 
-        # This scanner does not cover packages, template ownership, instantiated
-        # blueprints or arbitrary dynamic references. Missing observed references
-        # are *candidates*, never proven unused entities or a deletion grant.
+        entry_states: dict[str, str] | None = None
+        if ha_url and ha_token:
+            entry_result = make_ha_request(
+                ha_url, ha_token, "/api/config/config_entries/entry", timeout=30
+            )
+            if entry_result.get("success") and isinstance(entry_result.get("data"), list):
+                entry_states = {
+                    entry["entry_id"]: entry["state"]
+                    for entry in entry_result["data"]
+                    if isinstance(entry, dict)
+                    and isinstance(entry.get("entry_id"), str)
+                    and isinstance(entry.get("state"), str)
+                }
+
         reference_coverage = {
             "configuration_yaml": configuration_coverage,
-            "automations_yaml": "FAILED" if auto_warn else "SCANNED",
+            "automations_yaml": automations_coverage,
             "scripts_yaml": scripts_coverage,
             "scenes_yaml": scenes_coverage,
             "packages": packages_coverage,
             "templates": templates_coverage,
+            "dashboards_ui": dashboards_coverage,
             "blueprint_instances": blueprint_coverage,
             "dynamic_references": "UNRESOLVED" if dynamic_references else "NONE",
         }
-        source_statuses = [
-            status for key, status in reference_coverage.items() if key != "dynamic_references"
-        ]
+        static_coverage = {
+            key: status for key, status in reference_coverage.items() if key != "dynamic_references"
+        }
         source_scan_complete = all(
-            status in {"SCANNED", "NOT_PRESENT"} for status in source_statuses
+            status in {"SCANNED", "NOT_PRESENT"} for status in static_coverage.values()
         )
-        warnings.append(
-            "Reference scan is incomplete: candidates are not proven orphans "
-            "and MUST NOT authorize deletion or destructive cleanup"
+        reference_coverage_complete = source_coverage_complete(
+            static_coverage, sorted(dynamic_references)
         )
+        if not reference_coverage_complete:
+            warnings.append(
+                "Reference scan is incomplete: candidates are not proven orphans "
+                "and MUST NOT authorize deletion or destructive cleanup"
+            )
         observed_at = datetime.now(UTC).isoformat()
         source_identity = str(Path(config_path).resolve())
         generation = _source_generation_digest(
@@ -1377,49 +1581,159 @@ def _do_audit_config_orphans(
                 "packages": packages,
                 "templates": templates,
                 "dashboards": dashboards,
+                "resolved_automation_blueprints": resolved_automation_blueprints,
+                "resolved_script_blueprints": resolved_script_blueprints,
+            },
+        )
+        registry_generation = _source_generation_digest(
+            config_path,
+            {
+                "entity_registry": ent_reg,
+                "device_registry": dev_reg,
+                "config_entries": entry_reg,
             },
         )
         dynamic_unresolved = sorted(dynamic_references)[:100]
-        findings = [
-            {
-                "finding_id": hashlib.sha256(
-                    f"{finding_class}\0{entity_id}\0{source_identity}".encode()
-                ).hexdigest(),
-                "class": finding_class,
-                "entity_id": entity_id,
-                "observed_at_utc": observed_at,
-            }
-            for finding_class, entity_ids_for_class in (
-                ("REGISTRY_ORPHAN_CANDIDATE", orphan_entities[:100]),
-                ("MISSING_REFERENCE_CANDIDATE", broken_references[:100]),
-                ("DYNAMIC_REFERENCE_UNRESOLVED", dynamic_unresolved),
+        entity_by_id = {
+            entity.get("entity_id"): entity
+            for entity in entities
+            if isinstance(entity, dict) and isinstance(entity.get("entity_id"), str)
+        }
+        findings: list[dict[str, Any]] = []
+        evidenced_entities: list[str] = []
+        candidate_entities: list[str] = []
+        reference_entities: list[str] = []
+        checked_sources = sorted(static_coverage)
+        for entity_id in sorted(entity_ids):
+            entity = entity_by_id.get(entity_id, {})
+            finding_class, owner, reasons = classify_registry_entity(
+                entity_id,
+                entity,
+                devices_by_id,
+                referenced,
+                dynamic_unresolved,
+                static_coverage,
+                entry_states,
             )
-            for entity_id in entity_ids_for_class
-        ]
+            if finding_class == REGISTRY_ORPHAN_EVIDENCED:
+                evidenced_entities.append(entity_id)
+            elif finding_class == REGISTRY_ORPHAN_CANDIDATE:
+                candidate_entities.append(entity_id)
+            elif finding_class == REFERENCE_CANDIDATE:
+                reference_entities.append(entity_id)
+            if finding_class != DYNAMIC_REFERENCE_UNRESOLVED or entity_id in dynamic_unresolved:
+                findings.append(
+                    {
+                        "finding_id": stable_finding_id(finding_class, entity_id, owner.owner_id),
+                        "class": finding_class,
+                        "entity_id": entity_id,
+                        "owner": {
+                            "kind": owner.kind,
+                            "owner_id": owner.owner_id,
+                            "config_entry_id": owner.config_entry_id,
+                            "evidence": list(owner.evidence),
+                        },
+                        "checked_sources": checked_sources,
+                        "coverage": {
+                            "status": "COMPLETE" if reference_coverage_complete else "INCOMPLETE",
+                            "sources": static_coverage,
+                            "reasons": reasons,
+                        },
+                        "source_generation": generation,
+                        "registry_generation": registry_generation,
+                        "observed_at_utc": observed_at,
+                    }
+                )
+        finding_subjects = {
+            finding.get("entity_id") for finding in findings if finding.get("entity_id")
+        }
+        for entity_id in dynamic_unresolved:
+            if entity_id in finding_subjects:
+                continue
+            findings.append(
+                {
+                    "finding_id": stable_finding_id(
+                        DYNAMIC_REFERENCE_UNRESOLVED, entity_id, "dynamic"
+                    ),
+                    "class": DYNAMIC_REFERENCE_UNRESOLVED,
+                    "entity_id": entity_id,
+                    "owner": {"kind": "dynamic", "owner_id": "dynamic"},
+                    "checked_sources": checked_sources,
+                    "coverage": {
+                        "status": "INCOMPLETE",
+                        "sources": static_coverage,
+                        "reasons": ["DYNAMIC_REFERENCE_UNRESOLVED"],
+                    },
+                    "source_generation": generation,
+                    "registry_generation": registry_generation,
+                    "observed_at_utc": observed_at,
+                }
+            )
+        for entity_id in broken_references[:100]:
+            findings.append(
+                {
+                    "finding_id": stable_finding_id(
+                        MISSING_REFERENCE_CANDIDATE, entity_id, "config_source"
+                    ),
+                    "class": MISSING_REFERENCE_CANDIDATE,
+                    "entity_id": entity_id,
+                    "owner": {"kind": "config_source", "owner_id": "config_source"},
+                    "checked_sources": checked_sources,
+                    "coverage": {
+                        "status": "COMPLETE" if reference_coverage_complete else "INCOMPLETE",
+                        "sources": static_coverage,
+                    },
+                    "source_generation": generation,
+                    "registry_generation": registry_generation,
+                    "observed_at_utc": observed_at,
+                }
+            )
+        for source_name, status in static_coverage.items():
+            if status not in {"SCANNED", "NOT_PRESENT"}:
+                findings.append(
+                    {
+                        "finding_id": stable_finding_id(
+                            INSUFFICIENT_COVERAGE, source_name, "source"
+                        ),
+                        "class": INSUFFICIENT_COVERAGE,
+                        "subject": source_name,
+                        "owner": {"kind": "source", "owner_id": source_name},
+                        "checked_sources": checked_sources,
+                        "coverage": {"status": "INCOMPLETE", "sources": static_coverage},
+                        "source_generation": generation,
+                        "registry_generation": registry_generation,
+                        "observed_at_utc": observed_at,
+                    }
+                )
 
         return {
-            "reference_evidence_class": "REFERENCE_CANDIDATE",
+            "reference_evidence_class": (
+                REGISTRY_ORPHAN_EVIDENCED if evidenced_entities else REFERENCE_CANDIDATE
+            ),
             "source_snapshot": {
                 "config_path": source_identity,
                 "observed_at_utc": observed_at,
                 "generation": generation,
+                "registry_generation": registry_generation,
             },
             "deletion_authorization": {
                 "status": "DENIED",
-                "reason": (
-                    "reference source coverage incomplete"
-                    if not source_scan_complete
-                    else "candidate-only evidence without owner verification"
-                ),
+                "reason": "diagnostic evidence never grants deletion or remediation authority",
             },
-            "findings": findings,
+            "findings": findings[:500],
+            "findings_truncated": len(findings) > 500,
             "dynamic_unresolved_references": dynamic_unresolved,
             "dynamic_unresolved_count": len(dynamic_references),
-            "no_consumers_proven": False,
+            "no_consumers_proven": bool(evidenced_entities),
             "reference_source_coverage": reference_coverage,
             "source_scan_complete": source_scan_complete,
-            "reference_coverage_complete": False,
+            "reference_coverage_complete": reference_coverage_complete,
             "safe_to_delete": False,
+            "registry_orphan_evidenced": evidenced_entities[:100],
+            "registry_orphan_evidenced_count": len(evidenced_entities),
+            "registry_orphan_candidates": candidate_entities[:100],
+            "registry_orphan_candidate_count": len(candidate_entities),
+            "reference_candidates": reference_entities[:100],
             "unreferenced_candidates": orphan_entities[:100],
             "unreferenced_candidate_count": len(orphan_entities),
             "orphan_entities": orphan_entities[:100],
@@ -1428,12 +1742,16 @@ def _do_audit_config_orphans(
             "never_triggered_count": len(never_triggered),
             "never_triggered_status": "unknown" if not states_api_ok else "complete",
             "data_quality": (
-                {"overall": "partial", "states_api": "complete", "reference_sources": "partial"}
+                {
+                    "overall": "complete" if reference_coverage_complete else "partial",
+                    "states_api": "complete" if states_api_ok else "failed",
+                    "reference_sources": "complete" if source_scan_complete else "partial",
+                }
                 if states_api_ok
                 else {
                     "overall": "partial",
                     "states_api": "failed",
-                    "reference_sources": "partial",
+                    "reference_sources": "complete" if source_scan_complete else "partial",
                     "states_error": states_api_error or "Unknown error",
                 }
             ),
@@ -1442,10 +1760,11 @@ def _do_audit_config_orphans(
             "unused_blueprints": unused_blueprints,
             "unused_blueprint_count": len(unused_blueprints),
             "summary": (
-                f"{len(orphan_entities)} unreferenced candidates (NOT proven orphans), "
+                f"{len(orphan_entities)} unreferenced candidates, "
+                f"{len(evidenced_entities)} owner-evidenced registry findings (no deletion authority), "
                 f"{len(never_triggered)} automations without recorded trigger, "
                 f"{len(broken_references)} potentially broken reference candidates, "
-                f"{len(unused_blueprints)} blueprint candidates (partial scan)"
+                f"{len(unused_blueprints)} unused blueprint candidates"
             ),
             "warnings": warnings,
         }
