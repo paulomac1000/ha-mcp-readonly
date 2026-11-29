@@ -739,7 +739,7 @@ def _do_analyze_log_errors(
             if "Error:" in line or "Exception:" in line:
                 tracebacks.append(
                     {
-                        "error_type": line.strip().split(":")[0].strip(),
+                        "error_type": message.split(":", 1)[0].strip(),
                         "traceback_preview": "".join(current_traceback[-5:])[:500],
                     }
                 )

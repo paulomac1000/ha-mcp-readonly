@@ -47,6 +47,28 @@ def mock_mcp():
 
 
 @pytest.fixture
+def mock_log_lines(monkeypatch):
+    """Replace log acquisition with deterministic records and source metadata."""
+
+    def configure(lines, *, source="log_file", truncated=False, max_lines=10000):
+        normalized = [line for record in lines for line in record.splitlines(keepends=True)]
+        monkeypatch.setattr(
+            logs_module,
+            "_acquire_log_lines",
+            lambda *_args, **_kwargs: (
+                normalized,
+                {
+                    "source": source,
+                    "truncated": truncated,
+                    "max_lines": max_lines,
+                },
+            ),
+        )
+
+    return configure
+
+
+@pytest.fixture
 def sample_log_lines():
     """Sample log lines with various patterns."""
     return [
@@ -185,17 +207,19 @@ class TestAnalyzeLogErrors:
     def test_unbounded_analysis_counts_undated_warning_before_first_dated_record(
         self, mock_mcp, config_path
     ):
-        log = Path(config_path) / "home-assistant.log"
-        log.write_text(
-            "WARNING [integration.owner] warning before any dated record\n"
+        lines = [
+            "WARNING [integration.owner] warning before any dated record\n",
             "2099-01-01 12:00:00 INFO [integration.owner] dated info\n",
-            encoding="utf-8",
-        )
+        ]
         register_log_tools(mock_mcp, config_path)
 
-        result = json.loads(
-            mock_mcp._tools["analyze_log_errors"](owner_component="integration.owner")
-        )
+        with patch(
+            "tools.logs._acquire_log_lines",
+            return_value=(lines, {"source": "log_file", "truncated": False, "max_lines": 100}),
+        ):
+            result = json.loads(
+                mock_mcp._tools["analyze_log_errors"](owner_component="integration.owner")
+            )
 
         assert result["raw_level_counts"] == {"ERROR": 0, "WARNING": 1}
         assert result["total_warnings"] == 1
@@ -207,25 +231,27 @@ class TestAnalyzeLogErrors:
         assert result["owner_receipt"]["owner_outcome"] == "OWNER_ERRORS_OBSERVED"
 
     def test_traceback_records_are_counted_before_traceback_handling(self, mock_mcp, config_path):
-        log = Path(config_path) / "home-assistant.log"
-        log.write_text(
-            "2099-01-01 12:00:00 INFO [homeassistant.core] Starting Home Assistant\n"
-            "2099-01-01 12:01:00 ERROR [integration.owner] "
-            "Traceback (most recent call last):\n"
-            "2099-01-01 12:01:01 WARNING [integration.owner] warning inside traceback\n"
+        lines = [
+            "2099-01-01 12:00:00 INFO [homeassistant.core] Starting Home Assistant\n",
+            "2099-01-01 12:01:00 ERROR [integration.owner] Traceback (most recent call last):\n",
+            "2099-01-01 12:01:01 WARNING [integration.owner] warning inside traceback\n",
             "2099-01-01 12:01:02 ERROR [integration.owner] ValueError: bad value\n",
-            encoding="utf-8",
-        )
+        ]
         register_log_tools(mock_mcp, config_path)
 
-        result = json.loads(
-            mock_mcp._tools["analyze_log_errors"](owner_component="integration.owner")
-        )
+        with patch(
+            "tools.logs._acquire_log_lines",
+            return_value=(lines, {"source": "log_file", "truncated": False, "max_lines": 100}),
+        ):
+            result = json.loads(
+                mock_mcp._tools["analyze_log_errors"](owner_component="integration.owner")
+            )
 
         assert result["raw_level_counts"] == {"ERROR": 2, "WARNING": 1}
         assert result["total_errors"] == 2
         assert result["total_warnings"] == 1
         assert result["total_tracebacks"] == 1
+        assert result["exception_class_counts"] == {"ValueError": 1}
         assert result["analysis_outcome"] == "ERRORS_OBSERVED"
         assert result["owner_receipt"]["owner_raw_level_counts"] == {
             "ERROR": 2,
@@ -391,19 +417,19 @@ class TestLogTimelineEvidence:
         assert result["total_events_found"] == 1
 
     def test_rolling_window_stops_at_the_captured_end_on_the_source_clock(
-        self, mock_mcp, config_path
+        self, mock_mcp, config_path, mock_log_lines
     ):
-        log = Path(config_path) / "home-assistant.log"
         frozen = datetime.now(UTC).replace(microsecond=0)
         inside = frozen - timedelta(minutes=30)
         marker = frozen - timedelta(minutes=20)
         after = frozen + timedelta(minutes=3)
-        log.write_text(
-            f"{marker:%Y-%m-%d %H:%M:%S} INFO (MainThread) [homeassistant.core] "
-            "Starting Home Assistant\n"
-            f"{inside:%Y-%m-%d %H:%M:%S} ERROR [integration.a] inside the hour\n"
-            f"{after:%Y-%m-%d %H:%M:%S} ERROR [integration.a] dated after the capture\n",
-            encoding="utf-8",
+        mock_log_lines(
+            [
+                f"{marker:%Y-%m-%d %H:%M:%S} INFO (MainThread) [homeassistant.core] "
+                "Starting Home Assistant\n"
+                f"{inside:%Y-%m-%d %H:%M:%S} ERROR [integration.a] inside the hour\n"
+                f"{after:%Y-%m-%d %H:%M:%S} ERROR [integration.a] dated after the capture\n",
+            ]
         )
         register_log_tools(mock_mcp, config_path)
 
@@ -423,19 +449,17 @@ class TestLogTimelineEvidence:
         assert insights["summary"]["total_errors"] == 1
 
     def test_rolling_window_without_a_trusted_timezone_stays_open_at_the_end(
-        self, mock_mcp, config_path
+        self, mock_mcp, config_path, mock_log_lines
     ):
         # Without a trusted timezone the capture time is the host's wall clock,
         # not the source's. It must not drop records of a source that keeps
         # another clock: a UTC server reading a local-time log would otherwise
         # report no errors at all.
-        log = Path(config_path) / "home-assistant.log"
         frozen = datetime.now(UTC).replace(microsecond=0)
         host_now = frozen.astimezone().replace(tzinfo=None)
         after = host_now + timedelta(minutes=3)
-        log.write_text(
-            f"{after:%Y-%m-%d %H:%M:%S} ERROR [integration.a] dated after the capture\n",
-            encoding="utf-8",
+        mock_log_lines(
+            [f"{after:%Y-%m-%d %H:%M:%S} ERROR [integration.a] dated after the capture\n"]
         )
         register_log_tools(mock_mcp, config_path)
 
@@ -447,20 +471,20 @@ class TestLogTimelineEvidence:
         assert result["log_evidence"]["dated_lines_after_captured_end"] == 0
 
     def test_fall_back_hour_keeps_records_from_both_sides_of_the_capture(
-        self, mock_mcp, config_path
+        self, mock_mcp, config_path, mock_log_lines
     ):
         # America/New_York, 2026-11-01: 01:30 occurs twice and the capture is the
         # second one (01:30 EST, 06:30 UTC). Compared as local strings, a record
         # written at 01:45 EDT looks later than the capture and one written at
         # 01:25 EST looks older than the one-hour cutoff.
-        log = Path(config_path) / "home-assistant.log"
-        log.write_text(
-            "2026-11-01 00:30:00 INFO (MainThread) [homeassistant.core] "
-            "Starting Home Assistant 2026.9.1\n"
-            "2026-11-01 01:45:00 ERROR (MainThread) [integration.a] written in EDT\n"
-            "2026-11-01 01:25:00 ERROR (MainThread) [integration.a] written in EST\n"
-            "2026-11-01 00:45:00 WARNING (MainThread) [integration.a] written 1h45m earlier\n",
-            encoding="utf-8",
+        mock_log_lines(
+            [
+                "2026-11-01 00:30:00 INFO (MainThread) [homeassistant.core] "
+                "Starting Home Assistant 2026.9.1\n"
+                "2026-11-01 01:45:00 ERROR (MainThread) [integration.a] written in EDT\n"
+                "2026-11-01 01:25:00 ERROR (MainThread) [integration.a] written in EST\n"
+                "2026-11-01 00:45:00 WARNING (MainThread) [integration.a] written 1h45m earlier\n",
+            ]
         )
         register_log_tools(mock_mcp, config_path)
 
@@ -484,20 +508,20 @@ class TestLogTimelineEvidence:
         assert insights["summary"]["total_warnings"] == 0
 
     def test_timeline_source_window_is_the_dated_extent_not_the_severity_range(
-        self, mock_mcp, config_path
+        self, mock_mcp, config_path, mock_log_lines
     ):
-        log = Path(config_path) / "home-assistant.log"
         base = datetime.now().replace(microsecond=0) - timedelta(minutes=30)
         first = base
         failure = base + timedelta(minutes=25)
         last = base + timedelta(minutes=29)
-        log.write_text(
-            f"{base - timedelta(hours=2):%Y-%m-%d %H:%M:%S} INFO (MainThread) "
-            "[homeassistant.core] Starting Home Assistant\n"
-            f"{first:%Y-%m-%d %H:%M:%S} INFO [integration.a] first dated line\n"
-            f"{failure:%Y-%m-%d %H:%M:%S} ERROR [integration.a] failure\n"
-            f"{last:%Y-%m-%d %H:%M:%S} INFO [integration.a] last dated line\n",
-            encoding="utf-8",
+        mock_log_lines(
+            [
+                f"{base - timedelta(hours=2):%Y-%m-%d %H:%M:%S} INFO (MainThread) "
+                "[homeassistant.core] Starting Home Assistant\n"
+                f"{first:%Y-%m-%d %H:%M:%S} INFO [integration.a] first dated line\n"
+                f"{failure:%Y-%m-%d %H:%M:%S} ERROR [integration.a] failure\n"
+                f"{last:%Y-%m-%d %H:%M:%S} INFO [integration.a] last dated line\n",
+            ]
         )
         register_log_tools(mock_mcp, config_path)
 
@@ -1015,13 +1039,15 @@ class TestTrustedTimeBasis:
         assert result["sighting_utc_span"]["first_seen_utc"] == "2099-01-01T17:30:00+00:00"
         assert result["time_basis"]["local_offset"] == "-05:30"
 
-    def test_local_time_without_one_exact_instant_is_never_verified(self, mock_mcp, config_path):
-        log = Path(config_path) / "home-assistant.log"
+    def test_local_time_without_one_exact_instant_is_never_verified(
+        self, mock_mcp, config_path, mock_log_lines
+    ):
         # 01:30 on 2026-11-01 occurs twice in America/New_York.
-        log.write_text(
-            "2026-11-01 00:59:00.000 ERROR [integration.a] before the repeated hour\n"
-            "2026-11-01 01:30:00.000 ERROR [integration.a] inside the repeated hour\n",
-            encoding="utf-8",
+        mock_log_lines(
+            [
+                "2026-11-01 00:59:00.000 ERROR [integration.a] before the repeated hour\n"
+                "2026-11-01 01:30:00.000 ERROR [integration.a] inside the repeated hour\n",
+            ]
         )
         register_log_tools(mock_mcp, config_path)
         result = json.loads(
@@ -1344,7 +1370,7 @@ class TestEvidenceReplayAndCrossTool:
 # ========================================
 
 
-def _write_evidence_fixture(log_path: Path) -> None:
+def _evidence_fixture_lines() -> list[str]:
     """Frozen fixture: one boot marker, 2 ERROR, 3 WARNING, 5 dated INFO lines.
 
     Timestamps sit a few minutes in the past so the lines fall inside every
@@ -1372,14 +1398,16 @@ def _write_evidence_fixture(log_path: Path) -> None:
     ):
         stamp = base + timedelta(minutes=offset)
         records.append(f"{stamp:%Y-%m-%d %H:%M:%S} {message}\n")
-    log_path.write_text("".join(records), encoding="utf-8")
+    return records
 
 
 class TestSharedEvidenceContract:
     """All three analysis tools expose one comparable evidence block."""
 
-    def test_three_tools_expose_comparable_evidence_on_frozen_fixture(self, mock_mcp, config_path):
-        _write_evidence_fixture(Path(config_path) / "home-assistant.log")
+    def test_three_tools_expose_comparable_evidence_on_frozen_fixture(
+        self, mock_mcp, config_path, mock_log_lines
+    ):
+        mock_log_lines(_evidence_fixture_lines())
         register_log_tools(mock_mcp, config_path)
         analyzed = json.loads(mock_mcp._tools["analyze_log_errors"]())
         insights = json.loads(mock_mcp._tools["get_log_insights"](hours=24, severity="warning"))
@@ -1416,8 +1444,10 @@ class TestSharedEvidenceContract:
         assert blocks[0]["observed_source_window"] == blocks[1]["observed_source_window"]
         assert blocks[1]["observed_source_window"] == blocks[2]["observed_source_window"]
 
-    def test_unchanged_replay_preserves_identity_for_each_tool(self, mock_mcp, config_path):
-        _write_evidence_fixture(Path(config_path) / "home-assistant.log")
+    def test_unchanged_replay_preserves_identity_for_each_tool(
+        self, mock_mcp, config_path, mock_log_lines
+    ):
+        mock_log_lines(_evidence_fixture_lines())
         register_log_tools(mock_mcp, config_path)
         calls = (
             mock_mcp._tools["analyze_log_errors"],
@@ -1439,8 +1469,8 @@ class TestSharedEvidenceContract:
                     == first["log_evidence"]["observed_at_utc"]
                 )
 
-    def test_ttl_expiry_reobserves_with_stable_digest(self, mock_mcp, config_path):
-        _write_evidence_fixture(Path(config_path) / "home-assistant.log")
+    def test_ttl_expiry_reobserves_with_stable_digest(self, mock_mcp, config_path, mock_log_lines):
+        mock_log_lines(_evidence_fixture_lines())
         register_log_tools(mock_mcp, config_path)
         with _frozen_datetime(datetime.now(UTC)):
             first = json.loads(mock_mcp._tools["get_log_timeline"](hours="24"))
@@ -1453,8 +1483,10 @@ class TestSharedEvidenceContract:
         assert later["log_evidence"]["evidence_digest"] == first["log_evidence"]["evidence_digest"]
         assert later["log_evidence"]["observed_at_utc"] >= first["log_evidence"]["observed_at_utc"]
 
-    def test_changed_requested_hours_gets_fresh_insights_receipt(self, mock_mcp, config_path):
-        _write_evidence_fixture(Path(config_path) / "home-assistant.log")
+    def test_changed_requested_hours_gets_fresh_insights_receipt(
+        self, mock_mcp, config_path, mock_log_lines
+    ):
+        mock_log_lines(_evidence_fixture_lines())
         register_log_tools(mock_mcp, config_path)
         with _frozen_datetime(datetime.now(UTC)):
             first = json.loads(mock_mcp._tools["get_log_insights"](hours=25, severity="warning"))
@@ -1464,8 +1496,10 @@ class TestSharedEvidenceContract:
         assert second["replay_status"] == "OBSERVED"
         assert second["log_evidence"]["requested_utc_window"]["requested_hours"] == 48
 
-    def test_rolling_cutoff_change_gets_fresh_insights_receipt(self, mock_mcp, config_path):
-        _write_evidence_fixture(Path(config_path) / "home-assistant.log")
+    def test_rolling_cutoff_change_gets_fresh_insights_receipt(
+        self, mock_mcp, config_path, mock_log_lines
+    ):
+        mock_log_lines(_evidence_fixture_lines())
         register_log_tools(mock_mcp, config_path)
         start = datetime.now(UTC)
         with _frozen_datetime(start):
@@ -1479,8 +1513,10 @@ class TestSharedEvidenceContract:
             second["log_evidence"]["observed_at_utc"] == (start + timedelta(seconds=30)).isoformat()
         )
 
-    def test_rolling_cutoff_change_gets_fresh_timeline_receipt(self, mock_mcp, config_path):
-        _write_evidence_fixture(Path(config_path) / "home-assistant.log")
+    def test_rolling_cutoff_change_gets_fresh_timeline_receipt(
+        self, mock_mcp, config_path, mock_log_lines
+    ):
+        mock_log_lines(_evidence_fixture_lines())
         register_log_tools(mock_mcp, config_path)
         start = datetime.now(UTC)
         with _frozen_datetime(start):
@@ -1498,12 +1534,13 @@ class TestSharedEvidenceContract:
 class TestOwnerCleanGate:
     """A clean owner receipt is impossible without complete evidence."""
 
-    def test_owner_clean_requires_trusted_clock(self, mock_mcp, config_path):
+    def test_owner_clean_requires_trusted_clock(self, mock_mcp, config_path, mock_log_lines):
         base = datetime.now().replace(microsecond=0) - timedelta(minutes=5)
-        (Path(config_path) / "home-assistant.log").write_text(
-            f"{base:%Y-%m-%d %H:%M:%S} INFO (MainThread) [homeassistant.core] Starting Home Assistant\n"
-            f"{base + timedelta(seconds=30):%Y-%m-%d %H:%M:%S} INFO (MainThread) [homeassistant.components.climate] Climate ready\n",
-            encoding="utf-8",
+        mock_log_lines(
+            [
+                f"{base:%Y-%m-%d %H:%M:%S} INFO (MainThread) [homeassistant.core] Starting Home Assistant\n"
+                f"{base + timedelta(seconds=30):%Y-%m-%d %H:%M:%S} INFO (MainThread) [homeassistant.components.climate] Climate ready\n",
+            ]
         )
         register_log_tools(mock_mcp, config_path)
         receipt = json.loads(mock_mcp._tools["analyze_log_errors"](owner_component="climate"))[
@@ -1514,12 +1551,13 @@ class TestOwnerCleanGate:
         assert receipt["clean_claim"] == "UNVERIFIED"
         assert "TIME_BASIS_UNKNOWN" in receipt["clean_claim_reasons"]
 
-    def test_owner_clean_verified_with_full_evidence(self, mock_mcp, config_path):
+    def test_owner_clean_verified_with_full_evidence(self, mock_mcp, config_path, mock_log_lines):
         base = datetime.now().replace(microsecond=0) - timedelta(minutes=5)
-        (Path(config_path) / "home-assistant.log").write_text(
-            f"{base:%Y-%m-%d %H:%M:%S} INFO (MainThread) [homeassistant.core] Starting Home Assistant\n"
-            f"{base + timedelta(seconds=30):%Y-%m-%d %H:%M:%S} INFO (MainThread) [homeassistant.components.climate] Climate ready\n",
-            encoding="utf-8",
+        mock_log_lines(
+            [
+                f"{base:%Y-%m-%d %H:%M:%S} INFO (MainThread) [homeassistant.core] Starting Home Assistant\n"
+                f"{base + timedelta(seconds=30):%Y-%m-%d %H:%M:%S} INFO (MainThread) [homeassistant.components.climate] Climate ready\n",
+            ]
         )
         register_log_tools(mock_mcp, config_path)
         receipt = json.loads(
@@ -1533,11 +1571,14 @@ class TestOwnerCleanGate:
         assert receipt["clean_claim"] == "VERIFIED"
         assert receipt["clean_claim_reasons"] == []
 
-    def test_stale_source_with_newer_query_blocks_clean_claim(self, mock_mcp, config_path):
-        (Path(config_path) / "home-assistant.log").write_text(
-            "2099-01-01 12:00:00 INFO (MainThread) [homeassistant.core] Starting Home Assistant\n"
-            "2099-01-01 12:05:00 ERROR [integration.alpha] last recorded error\n",
-            encoding="utf-8",
+    def test_stale_source_with_newer_query_blocks_clean_claim(
+        self, mock_mcp, config_path, mock_log_lines
+    ):
+        mock_log_lines(
+            [
+                "2099-01-01 12:00:00 INFO (MainThread) [homeassistant.core] Starting Home Assistant\n"
+                "2099-01-01 12:05:00 ERROR [integration.alpha] last recorded error\n",
+            ]
         )
         register_log_tools(mock_mcp, config_path)
         result = json.loads(
@@ -1554,12 +1595,15 @@ class TestOwnerCleanGate:
         assert receipt["clean_claim"] == "UNVERIFIED"
         assert "WINDOW_UNVERIFIED" in receipt["clean_claim_reasons"]
 
-    def test_insights_stale_source_zero_counts_are_not_clean(self, mock_mcp, config_path):
+    def test_insights_stale_source_zero_counts_are_not_clean(
+        self, mock_mcp, config_path, mock_log_lines
+    ):
         stale = datetime.now().replace(microsecond=0) - timedelta(hours=3)
-        (Path(config_path) / "home-assistant.log").write_text(
-            f"{stale:%Y-%m-%d %H:%M:%S} INFO (MainThread) [homeassistant.core] Starting Home Assistant\n"
-            f"{stale + timedelta(seconds=60):%Y-%m-%d %H:%M:%S} ERROR [integration.alpha] old error\n",
-            encoding="utf-8",
+        mock_log_lines(
+            [
+                f"{stale:%Y-%m-%d %H:%M:%S} INFO (MainThread) [homeassistant.core] Starting Home Assistant\n"
+                f"{stale + timedelta(seconds=60):%Y-%m-%d %H:%M:%S} ERROR [integration.alpha] old error\n",
+            ]
         )
         register_log_tools(mock_mcp, config_path)
         result = json.loads(mock_mcp._tools["get_log_insights"](hours=1, severity="warning"))
@@ -1569,7 +1613,7 @@ class TestOwnerCleanGate:
 
 
 class TestCrossToolCounting:
-    def test_thousands_info_flood_keeps_counts_aligned(self, mock_mcp, config_path):
+    def test_thousands_info_flood_keeps_counts_aligned(self, mock_mcp, config_path, mock_log_lines):
         records = [
             "2099-01-01 12:00:00 INFO (MainThread) [homeassistant.core] Starting Home Assistant\n"
         ]
@@ -1585,7 +1629,7 @@ class TestCrossToolCounting:
             f"2099-01-01 12:03:00 ERROR [integration.alpha] sensor.alpha error {n}\n"
             for n in range(21)
         ]
-        (Path(config_path) / "home-assistant.log").write_text("".join(records), encoding="utf-8")
+        mock_log_lines(records)
         register_log_tools(mock_mcp, config_path)
         analyzed = json.loads(mock_mcp._tools["analyze_log_errors"]())
         insights = json.loads(mock_mcp._tools["get_log_insights"](hours=24, severity="warning"))
@@ -1605,7 +1649,9 @@ class TestCrossToolCounting:
         assert timeline["total_events_found"] == 101
         assert timeline["events_returned"] == 100
 
-    def test_warning_like_info_lines_are_not_counted_as_warnings(self, mock_mcp, config_path):
+    def test_warning_like_info_lines_are_not_counted_as_warnings(
+        self, mock_mcp, config_path, mock_log_lines
+    ):
         records = [
             "2099-01-01 12:00:00 INFO (MainThread) [homeassistant.core] Starting Home Assistant\n",
             "2099-01-01 12:00:10 INFO [integration.alpha] message mentions WARNING escalation\n",
@@ -1613,7 +1659,7 @@ class TestCrossToolCounting:
             "2099-01-01 12:01:00 WARNING [integration.beta] real warning\n",
             "2099-01-01 12:02:00 ERROR [integration.alpha] real error\n",
         ]
-        (Path(config_path) / "home-assistant.log").write_text("".join(records), encoding="utf-8")
+        mock_log_lines(records)
         register_log_tools(mock_mcp, config_path)
         analyzed = json.loads(mock_mcp._tools["analyze_log_errors"]())
         insights = json.loads(mock_mcp._tools["get_log_insights"](hours=24, severity="warning"))
@@ -1622,7 +1668,9 @@ class TestCrossToolCounting:
         for result in (analyzed, insights, timeline):
             assert result["raw_level_counts"] == {"ERROR": 1, "WARNING": 1}
 
-    def test_distinct_exception_classes_counted_separately(self, mock_mcp, config_path):
+    def test_distinct_exception_classes_counted_separately(
+        self, mock_mcp, config_path, mock_log_lines
+    ):
         records = [
             "2099-01-01 12:00:00 INFO (MainThread) [homeassistant.core] Starting Home Assistant\n",
             "2099-01-01 12:01:00 ERROR [integration.alpha] first crash\n",
@@ -1634,21 +1682,23 @@ class TestCrossToolCounting:
             '  File "core.py", line 2, in <module>\n',
             "KeyError: missing key\n",
         ]
-        (Path(config_path) / "home-assistant.log").write_text("".join(records), encoding="utf-8")
+        mock_log_lines(records)
         register_log_tools(mock_mcp, config_path)
         result = json.loads(mock_mcp._tools["analyze_log_errors"]())
 
         assert result["total_tracebacks"] == 2
         assert result["exception_class_counts"] == {"ValueError": 1, "KeyError": 1}
 
-    def test_repeated_root_cause_across_two_boots_flagged_mixed(self, mock_mcp, config_path):
+    def test_repeated_root_cause_across_two_boots_flagged_mixed(
+        self, mock_mcp, config_path, mock_log_lines
+    ):
         records = [
             "2099-01-01 10:00:00 INFO (MainThread) [homeassistant.core] Starting Home Assistant\n",
             "2099-01-01 10:05:00 ERROR [integration.repeat] sensor.repeat dropped connection 1\n",
             "2099-01-01 12:00:00 INFO (MainThread) [homeassistant.core] Starting Home Assistant\n",
             "2099-01-01 12:05:00 ERROR [integration.repeat] sensor.repeat dropped connection 2\n",
         ]
-        (Path(config_path) / "home-assistant.log").write_text("".join(records), encoding="utf-8")
+        mock_log_lines(records)
         register_log_tools(mock_mcp, config_path)
         result = json.loads(mock_mcp._tools["analyze_log_errors"]())
 
@@ -1660,14 +1710,16 @@ class TestCrossToolCounting:
         )
         assert signature["generation_scope"] == "MIXED"
 
-    def test_missing_and_invalid_timestamps_accounted_in_parsing(self, mock_mcp, config_path):
+    def test_missing_and_invalid_timestamps_accounted_in_parsing(
+        self, mock_mcp, config_path, mock_log_lines
+    ):
         records = [
             "2099-01-01 12:00:00 INFO (MainThread) [homeassistant.core] Starting Home Assistant\n",
             "2099-01-01 12:01:00 ERROR [integration.alpha] dated error\n",
             "completely unparseable noise line\n",
             "WARNING [integration.beta] warning without any timestamp\n",
         ]
-        (Path(config_path) / "home-assistant.log").write_text("".join(records), encoding="utf-8")
+        mock_log_lines(records)
         register_log_tools(mock_mcp, config_path)
         result = json.loads(mock_mcp._tools["analyze_log_errors"]())
 
@@ -1678,8 +1730,10 @@ class TestCrossToolCounting:
         assert parsing["unparsed_lines"] >= 1
         assert result["coverage_status"] == "PARTIAL"
 
-    def test_requested_48h_clamped_with_bounded_coverage(self, mock_mcp, config_path):
-        _write_evidence_fixture(Path(config_path) / "home-assistant.log")
+    def test_requested_48h_clamped_with_bounded_coverage(
+        self, mock_mcp, config_path, mock_log_lines
+    ):
+        mock_log_lines(_evidence_fixture_lines())
         register_log_tools(mock_mcp, config_path)
         result = json.loads(mock_mcp._tools["get_log_insights"](hours=48, severity="warning"))
 
@@ -1693,11 +1747,12 @@ class TestCrossToolCounting:
 
 
 class TestEvidenceBoundsAndRedaction:
-    def test_previous_source_evidence_flags_rotation(self, mock_mcp, config_path):
-        (Path(config_path) / "home-assistant.log.1").write_text(
-            "2099-01-01 12:00:00 INFO (MainThread) [homeassistant.core] Starting Home Assistant\n"
-            "2099-01-01 12:05:00 ERROR [integration.alpha] rotated boot error\n",
-            encoding="utf-8",
+    def test_previous_source_evidence_flags_rotation(self, mock_mcp, config_path, mock_log_lines):
+        mock_log_lines(
+            [
+                "2099-01-01 12:00:00 INFO (MainThread) [homeassistant.core] Starting Home Assistant\n"
+                "2099-01-01 12:05:00 ERROR [integration.alpha] rotated boot error\n",
+            ]
         )
         register_log_tools(mock_mcp, config_path)
         result = json.loads(mock_mcp._tools["get_log_timeline"](hours="24", log_source="previous"))
@@ -1707,13 +1762,13 @@ class TestEvidenceBoundsAndRedaction:
         assert evidence["cutoff_reason"] == "ROTATION"
         assert evidence["coverage_status"] == "PARTIAL"
 
-    def test_secrets_redacted_from_all_evidence_output(self, mock_mcp, config_path):
+    def test_secrets_redacted_from_all_evidence_output(self, mock_mcp, config_path, mock_log_lines):
         records = [
             "2099-01-01 12:00:00 INFO (MainThread) [homeassistant.core] Starting Home Assistant\n",
             "2099-01-01 12:01:00 ERROR [integration.alpha] auth failed token=supersecretvalue123456\n",
             "2099-01-01 12:02:00 WARNING [integration.beta] password=hunter2secret leaked\n",
         ]
-        (Path(config_path) / "home-assistant.log").write_text("".join(records), encoding="utf-8")
+        mock_log_lines(records)
         register_log_tools(mock_mcp, config_path)
         outputs = (
             mock_mcp._tools["analyze_log_errors"](),
@@ -1797,12 +1852,13 @@ class TestCacheBoundsAndSweep:
 
 
 class TestOwnerCleanGateRegressions:
-    def test_owner_errors_observed_blocks_clean_claim(self, mock_mcp, config_path):
+    def test_owner_errors_observed_blocks_clean_claim(self, mock_mcp, config_path, mock_log_lines):
         base = datetime.now().replace(microsecond=0) - timedelta(minutes=5)
-        (Path(config_path) / "home-assistant.log").write_text(
-            f"{base:%Y-%m-%d %H:%M:%S} INFO (MainThread) [homeassistant.core] Starting Home Assistant\n"
-            f"{base + timedelta(seconds=30):%Y-%m-%d %H:%M:%S} ERROR (MainThread) [homeassistant.components.climate] owner boom\n",
-            encoding="utf-8",
+        mock_log_lines(
+            [
+                f"{base:%Y-%m-%d %H:%M:%S} INFO (MainThread) [homeassistant.core] Starting Home Assistant\n"
+                f"{base + timedelta(seconds=30):%Y-%m-%d %H:%M:%S} ERROR (MainThread) [homeassistant.components.climate] owner boom\n",
+            ]
         )
         register_log_tools(mock_mcp, config_path)
         receipt = json.loads(
