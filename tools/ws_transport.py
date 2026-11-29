@@ -27,6 +27,8 @@ from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlparse
 
+from websockets.exceptions import ConnectionClosedError
+
 from tools.utils import (
     HostnameResolutionTimeout,
     _private_target,
@@ -445,12 +447,41 @@ class HaWebSocketSession:
             raise WebSocketProtocolError("frame is not a JSON object")
         return payload
 
+    def _send_json(self, payload: dict[str, Any], deadline: float) -> None:
+        """Send one frame without letting a blocking socket outlive the deadline."""
+        wait = self._bounded_wait(deadline)
+        raw = json.dumps(payload)
+        sock = getattr(self._connection, "socket", None)
+        if sock is None or not hasattr(sock, "settimeout"):
+            self._connection.send(raw)
+            if time.monotonic() > min(deadline, self._deadline):
+                raise WebSocketDeadlineError("the response send arrived after its wait budget")
+            return
+        previous_timeout = sock.gettimeout()
+        sock.settimeout(wait)
+        try:
+            self._connection.send(raw)
+        except TimeoutError as exc:
+            raise WebSocketDeadlineError("the frame send exceeded its wait budget") from exc
+        except ConnectionClosedError as exc:
+            cause = exc.__cause__
+            if isinstance(cause, TimeoutError):
+                raise WebSocketDeadlineError("the frame send exceeded its wait budget") from exc
+            raise
+        finally:
+            try:
+                sock.settimeout(previous_timeout)
+            except OSError:
+                _LOGGER.debug("WebSocket socket closed before send timeout restoration")
+        if time.monotonic() > min(deadline, self._deadline):
+            raise WebSocketDeadlineError("the frame send arrived after its wait budget")
+
     def _authenticate(self) -> None:
         handshake_deadline = time.monotonic() + self._limits.command_timeout_s
         first = self._recv_json(self._bounded_wait(handshake_deadline))
         if first.get("type") != "auth_required":
             raise WebSocketProtocolError("Home Assistant did not request authentication")
-        self._connection.send(json.dumps({"type": "auth", "access_token": self._access_token}))
+        self._send_json({"type": "auth", "access_token": self._access_token}, handshake_deadline)
         reply = self._recv_json(self._bounded_wait(handshake_deadline))
         reply_type = reply.get("type")
         if reply_type == "auth_ok":
@@ -490,7 +521,7 @@ class HaWebSocketSession:
         frame: dict[str, Any] = {"id": request_id, "type": command}
         if payload:
             frame.update(payload)
-        self._connection.send(json.dumps(frame))
+        self._send_json(frame, command_deadline)
         unmatched = 0
         while True:
             response = self._recv_json(self._bounded_wait(command_deadline))

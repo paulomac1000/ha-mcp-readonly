@@ -624,7 +624,79 @@ def _clocked_session(
         yield session
 
 
+class SendTimeoutSocket:
+    """Minimal socket double that records the timeout applied to a blocking send."""
+
+    def __init__(self) -> None:
+        self.timeout: float | None = None
+
+    def gettimeout(self) -> float | None:
+        return self.timeout
+
+    def settimeout(self, timeout: float | None) -> None:
+        self.timeout = timeout
+
+
+class BlockingSendConnection(FakeConnection):
+    """Fail a command send only after the transport applies a socket timeout."""
+
+    def __init__(self) -> None:
+        super().__init__(list(AUTH_OK_SESSION))
+        self.socket = SendTimeoutSocket()
+
+    def send(self, raw: str) -> None:
+        message = json.loads(raw)
+        if message.get("type") == "auth":
+            super().send(raw)
+            return
+        if self.socket.timeout is None:
+            raise AssertionError("command send has no deadline")
+        raise TimeoutError("simulated blocked send")
+
+
+class WrappedTimeoutConnection(FakeConnection):
+    """Model websockets wrapping a socket timeout in ConnectionClosedError."""
+
+    def __init__(self) -> None:
+        super().__init__(list(AUTH_OK_SESSION))
+        self.socket = SendTimeoutSocket()
+
+    def send(self, raw: str) -> None:
+        message = json.loads(raw)
+        if message.get("type") == "auth":
+            super().send(raw)
+            return
+        try:
+            raise TimeoutError("simulated blocked send")
+        except TimeoutError as exc:
+            raise ConnectionClosedError(
+                None, Close(CloseCode.INTERNAL_ERROR, "send failed")
+            ) from exc
+
+
 class TestCommandDeadlines:
+    def test_blocking_command_send_is_bounded_by_the_remaining_budget(self) -> None:
+        connection = BlockingSendConnection()
+        session = HaWebSocketSession(
+            connection,
+            access_token="token-value",
+            limits=TransportLimits(command_timeout_s=0.4, session_deadline_s=2.0),
+        )
+        with pytest.raises(WebSocketDeadlineError, match="send"):
+            session.request("trace/list", {"domain": "automation", "item_id": "x" * 100})
+        assert connection.socket.timeout is None
+
+    def test_wrapped_send_timeout_is_a_deadline_error(self) -> None:
+        connection = WrappedTimeoutConnection()
+        session = HaWebSocketSession(
+            connection,
+            access_token="token-value",
+            limits=TransportLimits(command_timeout_s=0.4, session_deadline_s=2.0),
+        )
+        with pytest.raises(WebSocketDeadlineError, match="send"):
+            session.request("trace/list")
+        assert connection.socket.timeout is None
+
     def test_constructor_preserves_the_original_absolute_deadline(self) -> None:
         clock = FakeClock()
         clock.now = 103.0
