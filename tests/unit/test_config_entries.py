@@ -742,6 +742,111 @@ class TestSearchConfigEntryApiStates:
         assert "unreachable" in data["error"]
 
     @pytest.mark.asyncio
+    async def test_degraded_api_response_is_reported_for_unfiltered_search(self):
+        """A malformed API row must remain visible as incomplete search evidence."""
+        with ExitStack() as stack:
+            mock_load = stack.enter_context(patch("tools.config_entries.load_registry"))
+            mock_load.side_effect = lambda name, path: self.mock_registry_data.get(name, {})
+
+            stack.enter_context(
+                patch("tools.config_entries.get_registry_entities")
+            ).return_value = []
+            mock_request = stack.enter_context(patch("tools.config_entries.make_ha_request"))
+            mock_request.return_value = {
+                "success": True,
+                "data": [*self._api_payload()["data"], {"entry_id": None, "state": "loaded"}],
+            }
+
+            register_config_entry_tools(self.mock_mcp, self.config_path, self.ha_url, self.ha_token)
+            result = self.mock_mcp._tools["search_config_entries"]()
+
+        data = json.loads(result)
+
+        assert data["success"] is True
+        assert data["state_source"] == "api_degraded"
+        assert data["state_complete"] is False
+
+    @pytest.mark.asyncio
+    async def test_state_filter_fails_closed_for_degraded_api_response(self):
+        """A state filter cannot silently omit entries from a degraded API read."""
+        with ExitStack() as stack:
+            mock_load = stack.enter_context(patch("tools.config_entries.load_registry"))
+            mock_load.side_effect = lambda name, path: self.mock_registry_data.get(name, {})
+
+            stack.enter_context(
+                patch("tools.config_entries.get_registry_entities")
+            ).return_value = []
+            mock_request = stack.enter_context(patch("tools.config_entries.make_ha_request"))
+            mock_request.return_value = {
+                "success": True,
+                "data": [*self._api_payload()["data"], {"entry_id": None, "state": "loaded"}],
+            }
+
+            register_config_entry_tools(self.mock_mcp, self.config_path, self.ha_url, self.ha_token)
+            result = self.mock_mcp._tools["search_config_entries"](state="loaded")
+
+        data = json.loads(result)
+
+        assert data["success"] is False
+        assert "complete" in data["error"]
+
+    @pytest.mark.asyncio
+    async def test_state_filter_fails_closed_when_api_has_registry_only_matches(self):
+        """An API row absent from stored entries makes the state-filter join incomplete."""
+        with ExitStack() as stack:
+            mock_load = stack.enter_context(patch("tools.config_entries.load_registry"))
+            mock_load.side_effect = lambda name, path: self.mock_registry_data.get(name, {})
+
+            stack.enter_context(
+                patch("tools.config_entries.get_registry_entities")
+            ).return_value = []
+            mock_request = stack.enter_context(patch("tools.config_entries.make_ha_request"))
+            mock_request.return_value = {
+                "success": True,
+                "data": [
+                    *self._api_payload()["data"],
+                    {"entry_id": "api_only_entry", "state": "loaded"},
+                ],
+            }
+
+            register_config_entry_tools(self.mock_mcp, self.config_path, self.ha_url, self.ha_token)
+            result = self.mock_mcp._tools["search_config_entries"](state="loaded")
+
+        data = json.loads(result)
+
+        assert data["success"] is False
+        assert "registry" in data["error"]
+
+    @pytest.mark.asyncio
+    async def test_unfiltered_search_marks_api_only_join_incomplete(self):
+        """Unfiltered results retain stored entries but disclose the incomplete join."""
+        with ExitStack() as stack:
+            mock_load = stack.enter_context(patch("tools.config_entries.load_registry"))
+            mock_load.side_effect = lambda name, path: self.mock_registry_data.get(name, {})
+
+            stack.enter_context(
+                patch("tools.config_entries.get_registry_entities")
+            ).return_value = []
+            mock_request = stack.enter_context(patch("tools.config_entries.make_ha_request"))
+            mock_request.return_value = {
+                "success": True,
+                "data": [
+                    *self._api_payload()["data"],
+                    {"entry_id": "api_only_entry", "state": "loaded"},
+                ],
+            }
+
+            register_config_entry_tools(self.mock_mcp, self.config_path, self.ha_url, self.ha_token)
+            result = self.mock_mcp._tools["search_config_entries"]()
+
+        data = json.loads(result)
+
+        assert data["success"] is True
+        assert data["state_complete"] is False
+        assert data["registry_join_complete"] is False
+        assert data["state_source"] == "api"
+
+    @pytest.mark.asyncio
     async def test_state_filter_does_not_load_entity_registry(self):
         """Filtering by real API state must not pay for registry entity lookups."""
         with ExitStack() as stack:

@@ -89,6 +89,7 @@ def fetch_entry_state_report(
     if not result.get("success") or not isinstance(result.get("data"), list):
         return None
     states: dict[str, str] = {}
+    conflicted_ids: set[str] = set()
     complete = True
     for entry in result["data"]:
         if not isinstance(entry, dict):
@@ -96,7 +97,22 @@ def fetch_entry_state_report(
             continue
         entry_id = entry.get("entry_id")
         state = entry.get("state")
-        if isinstance(entry_id, str) and isinstance(state, str):
+        if (
+            isinstance(entry_id, str)
+            and entry_id
+            and entry_id == entry_id.strip()
+            and isinstance(state, str)
+            and state
+            and state == state.strip()
+        ):
+            if entry_id in conflicted_ids:
+                complete = False
+                continue
+            if entry_id in states:
+                conflicted_ids.add(entry_id)
+                states.pop(entry_id, None)
+                complete = False
+                continue
             states[entry_id] = state
         else:
             complete = False

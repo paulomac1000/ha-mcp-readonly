@@ -11,7 +11,11 @@ import logging
 import re
 from typing import Any
 
-from tools.config_entry_lifecycle import classify_entry_lifecycle, fetch_entry_states
+from tools.config_entry_lifecycle import (
+    classify_entry_lifecycle,
+    fetch_entry_state_report,
+    fetch_entry_states,
+)
 from tools.utils import (
     _error_response,
     _success_response,
@@ -181,13 +185,43 @@ def _do_search_config_entries(
     """Search config entries with optional filters."""
     entries = _get_config_entries(config_path)
 
-    api_states = fetch_entry_states(ha_url, ha_token, request_fn=make_ha_request)
-    state_source = "api" if api_states is not None else "unavailable"
+    report = fetch_entry_state_report(ha_url, ha_token, request_fn=make_ha_request)
+    api_states = report[0] if report is not None else None
+    api_states_complete = report[1] if report is not None else False
+    stored_entry_ids = {
+        entry_id
+        for entry in entries
+        if isinstance(entry_id := entry.get("entry_id"), str) and entry_id
+    }
+    registry_join_complete = api_states is not None and not (set(api_states) - stored_entry_ids)
+    state_complete = api_states_complete and registry_join_complete
+    state_source = (
+        "unavailable" if api_states is None else "api" if api_states_complete else "api_degraded"
+    )
 
     if state and api_states is None:
         return _error_response(
             "state filter requires the Home Assistant API, which is unreachable; "
             "stored config entries carry no real state field"
+        )
+    if state and not api_states_complete:
+        return _error_response(
+            "state filter requires a complete Home Assistant config-entry response; "
+            "malformed rows may hide matching entries"
+        )
+    omitted_api_matches = (
+        {
+            entry_id
+            for entry_id, api_state in api_states.items()
+            if entry_id not in stored_entry_ids and api_state == state
+        }
+        if state and api_states is not None
+        else set()
+    )
+    if omitted_api_matches:
+        return _error_response(
+            "state filter requires a complete config-entry registry join; "
+            "the API reported matching entries absent from stored registry data"
         )
 
     all_entities = get_registry_entities(config_path) if with_entities else []
@@ -260,6 +294,8 @@ def _do_search_config_entries(
                 "total_entries": len(entries),
                 "matched_count": len(results),
                 "state_source": state_source,
+                "state_complete": state_complete,
+                "registry_join_complete": registry_join_complete,
                 "state_counts": state_counts,
                 "sample_entries": results[:20],
             }
@@ -275,6 +311,8 @@ def _do_search_config_entries(
                 "summary_only": summary_only,
             },
             "state_source": state_source,
+            "state_complete": state_complete,
+            "registry_join_complete": registry_join_complete,
             "total_entries": len(entries),
             "matched_count": len(results),
             "entries": results[:50],

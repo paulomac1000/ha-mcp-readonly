@@ -115,6 +115,47 @@ class TestFetchEntryStates:
         assert report == ({"entry_ok": "loaded"}, False)
         assert fetch_entry_state_report("http://localhost:8123", "token") is None
 
+    def test_report_rejects_empty_entry_ids_and_states(self, monkeypatch: pytest.MonkeyPatch):
+        """Empty identifiers and states cannot make a degraded response complete."""
+        monkeypatch.setattr(
+            "tools.config_entry_lifecycle.make_ha_request",
+            lambda *args, **kwargs: {
+                "success": True,
+                "data": [
+                    {"entry_id": "entry_ok", "state": "loaded"},
+                    {"entry_id": "", "state": "loaded"},
+                    {"entry_id": "entry_empty_state", "state": ""},
+                ],
+            },
+        )
+
+        assert fetch_entry_state_report("http://localhost:8123", "token") == (
+            {"entry_ok": "loaded"},
+            False,
+        )
+
+    def test_report_rejects_whitespace_and_duplicate_entry_rows(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Whitespace-only values and duplicate ids cannot make a report complete."""
+        monkeypatch.setattr(
+            "tools.config_entry_lifecycle.make_ha_request",
+            lambda *args, **kwargs: {
+                "success": True,
+                "data": [
+                    {"entry_id": "entry_ok", "state": "loaded"},
+                    {"entry_id": "entry_ok", "state": "setup_retry"},
+                    {"entry_id": "entry_ok", "state": "loaded"},
+                    {"entry_id": "   ", "state": "loaded"},
+                    {"entry_id": "entry_whitespace_state", "state": "   "},
+                    {"entry_id": " entry_padded ", "state": "loaded"},
+                    {"entry_id": "entry_padded_state", "state": " loaded "},
+                ],
+            },
+        )
+
+        assert fetch_entry_state_report("http://localhost:8123", "token") == ({}, False)
+
     def test_calls_config_entry_endpoint(self, monkeypatch: pytest.MonkeyPatch):
         """The request targets the config entry REST endpoint with a raised timeout."""
         calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
