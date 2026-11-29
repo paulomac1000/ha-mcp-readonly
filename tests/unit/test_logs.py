@@ -182,6 +182,60 @@ class TestAnalyzeLogErrors:
         assert data["total_tracebacks"] >= 1
         assert len(data["components_with_errors"]) >= 1
 
+    def test_unbounded_analysis_counts_undated_warning_before_first_dated_record(
+        self, mock_mcp, config_path
+    ):
+        log = Path(config_path) / "home-assistant.log"
+        log.write_text(
+            "WARNING [integration.owner] warning before any dated record\n"
+            "2099-01-01 12:00:00 INFO [integration.owner] dated info\n",
+            encoding="utf-8",
+        )
+        register_log_tools(mock_mcp, config_path)
+
+        result = json.loads(
+            mock_mcp._tools["analyze_log_errors"](owner_component="integration.owner")
+        )
+
+        assert result["raw_level_counts"] == {"ERROR": 0, "WARNING": 1}
+        assert result["total_warnings"] == 1
+        assert result["observed_source_window"]["excluded_lines"] == 0
+        assert result["owner_receipt"]["owner_raw_level_counts"] == {
+            "ERROR": 0,
+            "WARNING": 1,
+        }
+        assert result["owner_receipt"]["owner_outcome"] == "OWNER_ERRORS_OBSERVED"
+
+    def test_traceback_records_are_counted_before_traceback_handling(self, mock_mcp, config_path):
+        log = Path(config_path) / "home-assistant.log"
+        log.write_text(
+            "2099-01-01 12:00:00 INFO [homeassistant.core] Starting Home Assistant\n"
+            "2099-01-01 12:01:00 ERROR [integration.owner] "
+            "Traceback (most recent call last):\n"
+            "2099-01-01 12:01:01 WARNING [integration.owner] warning inside traceback\n"
+            "2099-01-01 12:01:02 ERROR [integration.owner] ValueError: bad value\n",
+            encoding="utf-8",
+        )
+        register_log_tools(mock_mcp, config_path)
+
+        result = json.loads(
+            mock_mcp._tools["analyze_log_errors"](owner_component="integration.owner")
+        )
+
+        assert result["raw_level_counts"] == {"ERROR": 2, "WARNING": 1}
+        assert result["total_errors"] == 2
+        assert result["total_warnings"] == 1
+        assert result["total_tracebacks"] == 1
+        assert result["analysis_outcome"] == "ERRORS_OBSERVED"
+        assert result["owner_receipt"]["owner_raw_level_counts"] == {
+            "ERROR": 2,
+            "WARNING": 1,
+        }
+        assert result["owner_receipt"]["owner_outcome"] == "OWNER_ERRORS_OBSERVED"
+        assert result["owner_receipt"]["global_critical_error_count"] == 2
+        assert result["owner_receipt"]["clean_claim"] == "UNVERIFIED"
+        assert "OWNER_ERRORS_OBSERVED" in result["owner_receipt"]["clean_claim_reasons"]
+
     def test_analyze_previous_log_not_found(self, mock_mcp, config_path):
         """log_source='previous' with no log.1 file → success: False."""
         register_log_tools(mock_mcp, config_path)

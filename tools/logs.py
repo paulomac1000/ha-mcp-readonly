@@ -639,7 +639,11 @@ def _do_analyze_log_errors(
         source_meta=source_meta,
         clock=clock,
         rotated=log_source == "previous",
-        window=(since_source_time, until_source_time),
+        window=(
+            None
+            if since_source_time is None and until_source_time is None
+            else (since_source_time, until_source_time)
+        ),
     )
     excerpt_digest = session.excerpt_sha256
     target_digest = hashlib.sha256((config_path + "\0" + ha_url).encode("utf-8")).hexdigest()
@@ -701,28 +705,6 @@ def _do_analyze_log_errors(
             omitted_outside_window += 1
             continue
 
-        # Detect traceback
-        if "Traceback (most recent call last):" in line:
-            in_traceback = True
-            current_traceback = [line]
-            continue
-
-        if in_traceback:
-            current_traceback.append(line)
-            if "Error:" in line or "Exception:" in line:
-                tracebacks.append(
-                    {
-                        "error_type": line.strip().split(":")[0].strip(),
-                        "traceback_preview": "".join(current_traceback[-5:])[:500],
-                    }
-                )
-                in_traceback = False
-                current_traceback = []
-            continue
-
-        if event.unparsed:
-            continue
-
         level = event.level or ""
         component = event.component
         message = event.message
@@ -744,6 +726,29 @@ def _do_analyze_log_errors(
             warnings.append(
                 {"timestamp": ts, "level": level, "component": component, "message": message}
             )
+
+        # Detect traceback after raw severity accounting so a dated ERROR/WARNING
+        # record cannot disappear merely because it opens or continues a traceback.
+        if "Traceback (most recent call last):" in line:
+            in_traceback = True
+            current_traceback = [line]
+            continue
+
+        if in_traceback:
+            current_traceback.append(line)
+            if "Error:" in line or "Exception:" in line:
+                tracebacks.append(
+                    {
+                        "error_type": line.strip().split(":")[0].strip(),
+                        "traceback_preview": "".join(current_traceback[-5:])[:500],
+                    }
+                )
+                in_traceback = False
+                current_traceback = []
+            continue
+
+        if event.unparsed:
+            continue
 
         if "Unable to discover" in message or "Failed to refresh" in message:
             device_match = re.search(r"([\w\s-]+):", message)
