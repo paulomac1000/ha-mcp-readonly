@@ -51,8 +51,10 @@ docker() {
 }
 repo=registry.invalid/team/quarantine
 """
+    root = Path(__file__).resolve().parents[2]
     result = subprocess.run(
         ["bash", "-c", fake_registry + smoke],
+        cwd=root,
         env={
             "PATH": "/usr/bin:/bin",
             "QUARANTINE_REF": "registry.invalid/team/quarantine:changed",
