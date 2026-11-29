@@ -449,8 +449,8 @@ class HaWebSocketSession:
 
     def _send_json(self, payload: dict[str, Any], deadline: float) -> None:
         """Send one frame without letting a blocking socket outlive the deadline."""
-        wait = self._bounded_wait(deadline)
         raw = json.dumps(payload)
+        wait = self._bounded_wait(deadline)
         sock = getattr(self._connection, "socket", None)
         if sock is None or not hasattr(sock, "settimeout"):
             self._connection.send(raw)

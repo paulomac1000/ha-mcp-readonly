@@ -697,6 +697,32 @@ class TestCommandDeadlines:
             session.request("trace/list")
         assert connection.socket.timeout is None
 
+    def test_deadline_expiry_during_serialization_prevents_the_send(self) -> None:
+        clock = FakeClock()
+        connection = FakeConnection(list(AUTH_OK_SESSION))
+        connection.socket = SendTimeoutSocket()
+        real_dumps = json.dumps
+
+        def slow_dumps(payload, *args, **kwargs):
+            encoded = real_dumps(payload, *args, **kwargs)
+            if payload.get("type") == "trace/list":
+                clock.now += 1.0
+            return encoded
+
+        with patch("tools.ws_transport.time.monotonic", clock.monotonic):
+            session = HaWebSocketSession(
+                connection,
+                access_token="token-value",
+                limits=TransportLimits(command_timeout_s=0.4, session_deadline_s=2.0),
+            )
+            with patch("tools.ws_transport.json.dumps", side_effect=slow_dumps):
+                with pytest.raises(WebSocketDeadlineError):
+                    session.request("trace/list")
+            session.close()
+
+        assert [frame["type"] for frame in connection.sent] == ["auth"]
+        assert connection.socket.timeout is None
+
     def test_constructor_preserves_the_original_absolute_deadline(self) -> None:
         clock = FakeClock()
         clock.now = 103.0
