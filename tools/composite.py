@@ -785,7 +785,20 @@ def _read_include_file(path: Path) -> Any:
         return yaml.load(file, Loader=HomeAssistantLoader)  # nosec B506
 
 
-def _resolve_root_source(config_path: str, filename: str) -> tuple[Any, bool, str]:
+def _read_cached_include(path: Path, source_cache: dict[Path, Any] | None) -> Any:
+    """Read one include once per audit when a source cache is supplied."""
+    cache_key = _resolve_path(path) or path
+    if source_cache is not None and cache_key in source_cache:
+        return source_cache[cache_key]
+    data = _read_include_file(path)
+    if source_cache is not None:
+        source_cache[cache_key] = data
+    return data
+
+
+def _resolve_root_source(
+    config_path: str, filename: str, source_cache: dict[Path, Any] | None = None
+) -> tuple[Any, bool, str]:
     """Load one root YAML source and resolve its supported includes safely.
 
     Args:
@@ -800,13 +813,15 @@ def _resolve_root_source(config_path: str, filename: str) -> tuple[Any, bool, st
     if not path.exists():
         return None, False, "NOT_PRESENT"
     try:
-        data = _read_include_file(path)
+        data = _read_cached_include(path, source_cache)
     except (OSError, UnicodeError, yaml.YAMLError):
         return None, False, "FAILED"
     if data is None:
         return None, True, "SCANNED"
     root = Path(config_path).resolve()
-    resolved, complete = _resolve_package_data(data, root, root, {path.resolve()}, 0)
+    resolved, complete = _resolve_package_data(
+        data, root, root, {path.resolve()}, 0, source_cache=source_cache
+    )
     if resolved is _CYCLIC_COLLECTION:
         return None, False, "INSUFFICIENT_COVERAGE"
     if isinstance(resolved, HomeAssistantTag):
@@ -814,30 +829,45 @@ def _resolve_root_source(config_path: str, filename: str) -> tuple[Any, bool, st
     return resolved, complete, "SCANNED"
 
 
-def _read_root_mapping_ids(config_path: str, filename: str) -> frozenset[str] | None:
-    """Read the object ids a mapping-shaped root source defines.
+def _read_root_mapping_audit(
+    config_path: str, filename: str, source_cache: dict[Path, Any] | None = None
+) -> tuple[list[Any], frozenset[str] | None, str]:
+    """Read mapping records and their ids from one source snapshot.
 
     Args:
         config_path: Home Assistant configuration directory.
         filename: Root source file name.
 
     Returns:
-        The mapping keys, an empty set when the source defines nothing, or
-        ``None`` when the source could not be read as a complete mapping.
+        The mapping values, their string keys, and the coverage status.
+        ``None`` ids mean the source could not be read as a complete mapping.
     """
-    resolved, _complete, status = _resolve_root_source(config_path, filename)
-    if resolved is None:
-        return frozenset() if status in {"SCANNED", "NOT_PRESENT"} else None
-    if status != "SCANNED" or not isinstance(resolved, dict):
-        return None
-    return frozenset(key for key in resolved if isinstance(key, str) and key)
+    resolved, complete, status = _resolve_root_source(config_path, filename, source_cache)
+    if status == "NOT_PRESENT":
+        return [], frozenset(), status
+    if status != "SCANNED":
+        return [], None, status
+    if isinstance(resolved, dict):
+        records = list(resolved.values())
+        ids = frozenset(key for key in resolved if isinstance(key, str) and key)
+    elif resolved is None:
+        records, ids = [], frozenset()
+    else:
+        return [], None, "FAILED"
+    if not all(isinstance(record, dict) for record in records):
+        return records, ids, "PARTIAL"
+    return records, ids, "SCANNED" if complete else "PARTIAL"
 
 
 def _read_root_audit_yaml(
-    config_path: str, filename: str, *, mapping: bool
+    config_path: str,
+    filename: str,
+    *,
+    mapping: bool,
+    source_cache: dict[Path, Any] | None = None,
 ) -> tuple[list[Any], str]:
     """Load one root YAML source and resolve supported includes safely."""
-    resolved, complete, status = _resolve_root_source(config_path, filename)
+    resolved, complete, status = _resolve_root_source(config_path, filename, source_cache)
     if status != "SCANNED":
         return [], status
     if mapping and isinstance(resolved, dict):
@@ -883,7 +913,9 @@ def _find_blueprint_instances(value: Any) -> list[dict[str, Any]]:
         if isinstance(node, dict):
             if isinstance(node.get("use_blueprint"), dict):
                 found.append(node)
-            children: Iterable[Any] = node.values()
+            children: Iterable[Any] = (
+                value for key, value in node.items() if key != "use_blueprint"
+            )
         else:
             children = node
         for child in children:
@@ -931,6 +963,32 @@ def _substitute_blueprint_inputs(value: Any, inputs: dict[str, Any]) -> tuple[An
         return walk(value), True
     except _InputCycle:
         return value, False
+
+
+def _blueprint_has_visibility_rules(declared: Any) -> bool:
+    """Return whether metadata is cyclic or uses conditional visibility."""
+    active: set[int] = set()
+    visited: set[int] = set()
+
+    def walk(node: Any) -> bool:
+        if not isinstance(node, (dict, list)):
+            return False
+        identity = id(node)
+        if identity in active:
+            return True
+        if identity in visited:
+            return False
+        active.add(identity)
+        try:
+            if isinstance(node, dict) and "visible" in node:
+                return True
+            children = node if isinstance(node, list) else node.values()
+            return any(walk(child) for child in children)
+        finally:
+            active.discard(identity)
+            visited.add(identity)
+
+    return walk(declared)
 
 
 def _blueprint_inputs_with_defaults(declared: Any, supplied: dict[str, Any]) -> dict[str, Any]:
@@ -1067,9 +1125,13 @@ def _collect_blueprint_references(
         if not isinstance(supplied, dict):
             supplied = {}
         metadata = blueprint.get("blueprint", {})
-        inputs = _blueprint_inputs_with_defaults(
-            metadata.get("input") if isinstance(metadata, dict) else None, supplied
-        )
+        declared_inputs = metadata.get("input") if isinstance(metadata, dict) else None
+        if _blueprint_has_visibility_rules(metadata):
+            # Conditional visibility can discard supplied values. Until those
+            # rules are evaluated, references from this instance are unknown.
+            complete = False
+            continue
+        inputs = _blueprint_inputs_with_defaults(declared_inputs, supplied)
         resolved_blueprint, acyclic = _substitute_blueprint_inputs(
             {key: value for key, value in blueprint.items() if key != "blueprint"}, inputs
         )
@@ -1082,6 +1144,20 @@ def _collect_blueprint_references(
 
 
 _DEFAULT_DASHBOARD_FILE = "ui-lovelace.yaml"
+
+
+def _path_has_symlink_component(root: Path, path: Path) -> bool:
+    """Return whether any component below root is a symlink."""
+    try:
+        relative = path.relative_to(root)
+    except ValueError:
+        return True
+    current = root
+    for part in relative.parts:
+        current = current / part
+        if current.is_symlink():
+            return True
+    return False
 
 
 def _read_yaml_dashboard(config_path: str, filename: str) -> tuple[Any, bool]:
@@ -1099,7 +1175,9 @@ def _read_yaml_dashboard(config_path: str, filename: str) -> tuple[Any, bool]:
     paths = _resolve_package_include_path(root, root, filename)
     if paths is None:
         return None, False
-    _lexical, dashboard_file = paths
+    lexical, dashboard_file = paths
+    if _path_has_symlink_component(root, lexical):
+        return None, False
     try:
         dashboard_data = _read_include_file(dashboard_file)
     except (OSError, UnicodeError, yaml.YAMLError):
@@ -1110,10 +1188,11 @@ def _read_yaml_dashboard(config_path: str, filename: str) -> tuple[Any, bool]:
         dashboard_file.parent,
         {(root / "configuration.yaml").resolve(), dashboard_file},
         0,
+        reject_symlinks=True,
     )
     if resolved is None:
         return None, complete
-    if isinstance(resolved, (dict, list)):
+    if isinstance(resolved, dict):
         return resolved, complete
     return None, False
 
@@ -1136,15 +1215,24 @@ def _collect_storage_dashboards(config_path: str) -> tuple[list[Any], bool]:
     try:
         storage_files = sorted((Path(config_path).resolve() / ".storage").glob("lovelace.*"))
         for storage_file in storage_files:
-            if storage_file.is_symlink() or not storage_file.is_file():
+            if (
+                _path_has_symlink_component(Path(config_path).resolve(), storage_file)
+                or not storage_file.is_file()
+            ):
                 complete = False
                 continue
-            dashboard = load_registry(storage_file.name, config_path)
+            dashboard = load_registry(storage_file.name, config_path, use_cache=False)
+            if not isinstance(dashboard, dict):
+                complete = False
+                continue
             data = dashboard.get("data")
-            config = data.get("config") if isinstance(data, dict) else None
-            if isinstance(config, (dict, list)):
+            if not isinstance(data, dict) or "config" not in data:
+                complete = False
+                continue
+            config = data["config"]
+            if isinstance(config, dict):
                 records.append(config)
-            elif config is not None or not dashboard or not isinstance(data, dict):
+            elif config is not None:
                 complete = False
     except OSError:
         return [], False
@@ -1163,10 +1251,11 @@ def _read_dashboard_storage(name: str, config_path: str) -> tuple[dict[str, Any]
         when no such file exists, or ``None`` and ``False`` when the file exists
         but was not read as a JSON object.
     """
-    path = Path(config_path).resolve() / ".storage" / name
-    if path.is_symlink():
+    root = Path(config_path).resolve()
+    path = root / ".storage" / name
+    if _path_has_symlink_component(root, path):
         return None, False
-    data = load_registry(name, config_path)
+    data = load_registry(name, config_path, use_cache=False)
     if isinstance(data, dict) and data:
         return data, True
     return None, not path.exists()
@@ -1194,7 +1283,12 @@ def _collect_dashboard_records(
     root = Path(config_path).resolve()
     if isinstance(configuration, dict) and "lovelace" in configuration:
         value, lovelace_complete = _resolve_package_data(
-            configuration["lovelace"], root, root, {(root / "configuration.yaml").resolve()}, 0
+            configuration["lovelace"],
+            root,
+            root,
+            {(root / "configuration.yaml").resolve()},
+            0,
+            reject_symlinks=True,
         )
         complete = complete and lovelace_complete
         if isinstance(value, (dict, list)):
@@ -1207,35 +1301,58 @@ def _collect_dashboard_records(
         if isinstance(declaration, dict) and "dashboards" in declaration:
             nested = declaration["dashboards"]
             if isinstance(nested, dict):
-                declarations.extend(nested.values())
-            elif nested is not None:
+                for named in nested.values():
+                    if not isinstance(named, dict) or not named:
+                        complete = False
+                        continue
+                    declarations.append(named)
+            else:
                 complete = False
 
     storage, storage_readable = _read_dashboard_storage("lovelace", config_path)
     complete = complete and storage_readable
     if storage is not None:
-        data = storage.get("data", {})
-        default_config = data.get("config") if isinstance(data, dict) else None
-        if isinstance(default_config, (dict, list)):
-            records.append(default_config)
-        elif default_config is not None or not isinstance(data, dict):
+        data = storage.get("data")
+        if not isinstance(data, dict):
             complete = False
-        named_dashboards = data.get("dashboards", {}) if isinstance(data, dict) else {}
+            named_dashboards: Any = {}
+        else:
+            named_dashboards = data.get("dashboards", {})
+            if "config" in data:
+                default_config = data["config"]
+                if isinstance(default_config, dict):
+                    records.append(default_config)
+                elif default_config is not None:
+                    complete = False
+            elif not isinstance(named_dashboards, dict) or not named_dashboards:
+                complete = False
         if isinstance(named_dashboards, dict):
-            records.extend(named_dashboards.values())
-            declarations.extend(named_dashboards.values())
-        elif named_dashboards:
+            for declaration in named_dashboards.values():
+                if not isinstance(declaration, dict) or not declaration:
+                    complete = False
+                    continue
+                records.append(declaration)
+                declarations.append(declaration)
+        else:
             complete = False
 
     dashboards, dashboards_readable = _read_dashboard_storage("lovelace_dashboards", config_path)
     complete = complete and dashboards_readable
     if dashboards is not None:
-        items = dashboards.get("data", {}).get("items", [])
-        if isinstance(items, list):
-            records.extend(items)
-            declarations.extend(items)
-        else:
+        data = dashboards.get("data")
+        if not isinstance(data, dict):
             complete = False
+        else:
+            items = data.get("items")
+            if isinstance(items, list):
+                for item in items:
+                    if not isinstance(item, dict) or not item:
+                        complete = False
+                        continue
+                    records.append(item)
+                    declarations.append(item)
+            else:
+                complete = False
 
     for declaration in declarations:
         if not isinstance(declaration, dict):
@@ -1300,7 +1417,7 @@ class _ResolveBudget:
 
     def __init__(self) -> None:
         self.remaining = _RESOLVE_CONTAINER_BUDGET
-        self.memo: dict[int, tuple[Any, Any, bool]] = {}
+        self.memo: dict[tuple[int, Path, int, frozenset[Path]], tuple[Any, Any, bool]] = {}
         self.cycle_hits = 0
 
 
@@ -1312,6 +1429,8 @@ def _resolve_package_data(
     depth: int,
     active_collections: frozenset[int] = frozenset(),
     budget: _ResolveBudget | None = None,
+    source_cache: dict[Path, Any] | None = None,
+    reject_symlinks: bool = False,
 ) -> tuple[Any, bool]:
     """Resolve Home Assistant include directives while preserving coverage gaps.
 
@@ -1340,18 +1459,28 @@ def _resolve_package_data(
         if paths is None:
             return value, False
         lexical, target = paths
+        if reject_symlinks and _path_has_symlink_component(root, lexical):
+            return value, False
         if target in seen:
             return value, False
         next_seen = seen | {target}
         if mode == "!include":
             try:
-                data = _read_include_file(target)
+                data = _read_cached_include(target, source_cache)
             except (OSError, UnicodeError, yaml.YAMLError):
                 return value, False
             if data is None:
                 data = {}
             return _resolve_package_data(
-                data, root, lexical.parent, next_seen, depth + 1, active_collections, budget
+                data,
+                root,
+                lexical.parent,
+                next_seen,
+                depth + 1,
+                active_collections,
+                budget,
+                source_cache,
+                reject_symlinks,
             )
         try:
             target_is_dir = target.is_dir()
@@ -1382,8 +1511,11 @@ def _resolve_package_data(
                     ):
                         complete = False
                         continue
+                    if reject_symlinks and _path_has_symlink_component(root, path):
+                        complete = False
+                        continue
                     try:
-                        data = _read_include_file(resolved_path)
+                        data = _read_cached_include(resolved_path, source_cache)
                     except (OSError, UnicodeError, yaml.YAMLError):
                         complete = False
                         continue
@@ -1395,6 +1527,8 @@ def _resolve_package_data(
                         depth + 1,
                         active_collections,
                         budget,
+                        source_cache,
+                        reject_symlinks,
                     )
                     complete = complete and item_complete
                     if resolved_data is _CYCLIC_COLLECTION:
@@ -1424,8 +1558,11 @@ def _resolve_package_data(
                 ):
                     complete = False
                     continue
+                if reject_symlinks and _path_has_symlink_component(root, path):
+                    complete = False
+                    continue
                 try:
-                    data = _read_include_file(resolved_path)
+                    data = _read_cached_include(resolved_path, source_cache)
                 except (OSError, UnicodeError, yaml.YAMLError):
                     complete = False
                     continue
@@ -1437,6 +1574,8 @@ def _resolve_package_data(
                     depth + 1,
                     active_collections,
                     budget,
+                    source_cache,
+                    reject_symlinks,
                 )
                 complete = complete and item_complete
                 if resolved_data is _CYCLIC_COLLECTION:
@@ -1467,7 +1606,8 @@ def _resolve_package_data(
         if identity in active_collections:
             budget.cycle_hits += 1
             return _CYCLIC_COLLECTION, False
-        cached = budget.memo.get(identity)
+        memo_key = (identity, base_dir, depth, frozenset(seen))
+        cached = budget.memo.get(memo_key)
         if cached is not None and cached[0] is value:
             return cached[1], cached[2]
         if budget.remaining <= 0:
@@ -1481,7 +1621,15 @@ def _resolve_package_data(
             cyclic = False
             for key, item in value.items():
                 resolved_item, item_complete = _resolve_package_data(
-                    item, root, base_dir, seen, depth, next_active, budget
+                    item,
+                    root,
+                    base_dir,
+                    seen,
+                    depth,
+                    next_active,
+                    budget,
+                    source_cache,
+                    reject_symlinks,
                 )
                 complete = complete and item_complete
                 if resolved_item is _CYCLIC_COLLECTION:
@@ -1491,14 +1639,22 @@ def _resolve_package_data(
             if cyclic and not resolved_mapping:
                 return _CYCLIC_COLLECTION, False
             if budget.cycle_hits == hits_before:
-                budget.memo[identity] = (value, resolved_mapping, complete)
+                budget.memo[memo_key] = (value, resolved_mapping, complete)
             return resolved_mapping, complete
         resolved_items: list[Any] = []
         complete = True
         cyclic = False
         for item in value:
             resolved_item, item_complete = _resolve_package_data(
-                item, root, base_dir, seen, depth, next_active, budget
+                item,
+                root,
+                base_dir,
+                seen,
+                depth,
+                next_active,
+                budget,
+                source_cache,
+                reject_symlinks,
             )
             complete = complete and item_complete
             if resolved_item is _CYCLIC_COLLECTION:
@@ -1508,7 +1664,8 @@ def _resolve_package_data(
         if cyclic and not resolved_items:
             return _CYCLIC_COLLECTION, False
         if budget.cycle_hits == hits_before:
-            budget.memo[identity] = (value, resolved_items, complete)
+            budget.memo[memo_key] = (value, resolved_items, complete)
+
         return resolved_items, complete
     return value, True
 
@@ -1522,7 +1679,9 @@ def _package_scan_status(
 
 
 def _collect_package_records(
-    config_path: str, configuration: dict[str, Any] | None
+    config_path: str,
+    configuration: dict[str, Any] | None,
+    source_cache: dict[Path, Any] | None = None,
 ) -> tuple[list[dict[str, Any]], str]:
     """Collect package records from supported configuration include forms."""
     if not isinstance(configuration, dict) or "homeassistant" not in configuration:
@@ -1543,7 +1702,7 @@ def _collect_package_records(
         if target in seen:
             return [], "FAILED"
         try:
-            loaded = _read_include_file(target)
+            loaded = _read_cached_include(target, source_cache)
         except (OSError, UnicodeError, yaml.YAMLError):
             return [], "FAILED"
         if loaded is None:
@@ -1561,7 +1720,9 @@ def _collect_package_records(
         return [], "NOT_PRESENT"
     if isinstance(packages, str) and not isinstance(packages, HomeAssistantTag):
         return [], "PARTIAL"
-    packages, packages_complete = _resolve_package_data(packages, root, base_dir, seen, 0)
+    packages, packages_complete = _resolve_package_data(
+        packages, root, base_dir, seen, 0, source_cache=source_cache
+    )
     if isinstance(packages, list):
         candidates = packages
     elif isinstance(packages, dict):
@@ -1799,6 +1960,85 @@ def _collect_dynamic_references(
             _collect_dynamic_references(child, found, known, unresolved)
 
 
+def _without_blueprint_instance_inputs(data: Any, memo: dict[int, Any] | None = None) -> Any:
+    """Copy source data without supplied inputs of raw blueprint instances."""
+    if not isinstance(data, (dict, list)):
+        return data
+    known = {} if memo is None else memo
+    identity = id(data)
+    if identity in known:
+        return known[identity]
+    if isinstance(data, list):
+        items: list[Any] = []
+        known[identity] = items
+        items.extend(_without_blueprint_instance_inputs(item, known) for item in data)
+        return items
+    mapping: dict[Any, Any] = {}
+    known[identity] = mapping
+    for key, value in data.items():
+        if key == "use_blueprint" and isinstance(value, dict):
+            mapping[key] = {
+                nested_key: _without_blueprint_instance_inputs(nested_value, known)
+                for nested_key, nested_value in value.items()
+                if nested_key != "input"
+            }
+        else:
+            mapping[key] = _without_blueprint_instance_inputs(value, known)
+    return mapping
+
+
+def _extract_direct_script_calls(
+    data: Any, found: set[str], _visited: set[int] | None = None
+) -> None:
+    """Collect direct script invocations before generic action names are blanked."""
+    if not isinstance(data, (dict, list)):
+        return
+    visited = set() if _visited is None else _visited
+    identity = id(data)
+    if identity in visited:
+        return
+    visited.add(identity)
+    if isinstance(data, dict):
+        for key, value in data.items():
+            if key in {"action", "service", "perform_action"} and isinstance(value, str):
+                if re.fullmatch(r"script\.[a-z0-9_]+", value) and value not in {
+                    "script.turn_on",
+                    "script.turn_off",
+                    "script.toggle",
+                    "script.reload",
+                }:
+                    found.add(value)
+            _extract_direct_script_calls(value, found, visited)
+    else:
+        for item in data:
+            _extract_direct_script_calls(item, found, visited)
+
+
+def _extract_explicit_entity_targets(
+    data: Any, found: set[str], _visited: set[int] | None = None
+) -> None:
+    """Collect explicit entity_id targets without restricting their domain."""
+    if not isinstance(data, (dict, list)):
+        return
+    visited = set() if _visited is None else _visited
+    identity = id(data)
+    if identity in visited:
+        return
+    visited.add(identity)
+    pattern = re.compile(r"\b[a-z][a-z0-9_]*\.[a-z0-9_]+\b")
+    if isinstance(data, dict):
+        for key, value in data.items():
+            if key == "entity_id":
+                candidates = value if isinstance(value, list) else [value]
+                for candidate in candidates:
+                    if isinstance(candidate, str):
+                        found.update(pattern.findall(candidate))
+            _extract_explicit_entity_targets(value, found, visited)
+    else:
+        for item in data:
+            _extract_explicit_entity_targets(item, found, visited)
+
+
 def _extract_entities_key_references(data: Any, found: set[str]) -> None:
     """Collect entity ids listed under an ``entities`` key.
 
@@ -1930,6 +2170,27 @@ def _disabled_config_entry_ids(config_entries_registry: dict[str, Any]) -> froze
     )
 
 
+def _known_disabled_owner_ids(config_entries_registry: dict[str, Any]) -> frozenset[str]:
+    """Collect owner ids with a usable enabled-or-disabled registry record."""
+    data = config_entries_registry.get("data")
+    entries = data.get("entries") if isinstance(data, dict) else None
+    if not isinstance(entries, list):
+        return frozenset()
+    known: set[str] = set()
+    for entry in entries:
+        if not isinstance(entry, dict) or "disabled_by" not in entry:
+            continue
+        entry_id = entry.get("entry_id")
+        disabled_by = entry.get("disabled_by")
+        if (
+            isinstance(entry_id, str)
+            and entry_id
+            and (disabled_by is None or (isinstance(disabled_by, str) and disabled_by))
+        ):
+            known.add(entry_id)
+    return frozenset(known)
+
+
 def _owner_evidence_sources(reasons: list[str]) -> list[str]:
     """Name the runtime sources a classification reason relied on.
 
@@ -1941,7 +2202,9 @@ def _owner_evidence_sources(reasons: list[str]) -> list[str]:
     """
     sources: set[str] = set()
     for reason in reasons:
-        if reason.startswith(("OWNER_CONFIG_ENTRY_", "CONFIG_ENTRY_API_")):
+        if reason == "OWNER_CONFIG_ENTRY_ABSENT":
+            sources.update({"config_entries_api", "states_api"})
+        elif reason.startswith(("OWNER_CONFIG_ENTRY_", "CONFIG_ENTRY_API_")):
             sources.add("config_entries_api")
         if reason.startswith(("ENTITY_RESTORED_BY_RUNTIME", "RUNTIME_")):
             sources.add("states_api")
@@ -2002,19 +2265,23 @@ def _do_audit_config_orphans(
                 devices_by_id[device_id] = device
         entity_ids = {e.get("entity_id") for e in entities if e.get("entity_id")}
 
+        source_cache: dict[Path, Any] = {}
         automations, automations_coverage = _read_root_audit_yaml(
-            config_path, "automations.yaml", mapping=False
+            config_path, "automations.yaml", mapping=False, source_cache=source_cache
         )
-        scripts, scripts_coverage = _read_root_audit_yaml(config_path, "scripts.yaml", mapping=True)
-        scenes, scenes_coverage = _read_root_audit_yaml(config_path, "scenes.yaml", mapping=False)
+        scripts, script_source_ids, scripts_coverage = _read_root_mapping_audit(
+            config_path, "scripts.yaml", source_cache
+        )
+        scenes, scenes_coverage = _read_root_audit_yaml(
+            config_path, "scenes.yaml", mapping=False, source_cache=source_cache
+        )
         configuration, configuration_coverage = _read_configuration_root(config_path)
         root = Path(config_path).resolve()
-        script_source_ids = _read_root_mapping_ids(config_path, "scripts.yaml")
         configured_root_seen = {(root / "configuration.yaml").resolve()}
 
         for value in _labeled_configuration_values(configuration, "automation"):
             configured, configured_complete = _resolve_package_data(
-                value, root, root, set(configured_root_seen), 0
+                value, root, root, set(configured_root_seen), 0, source_cache=source_cache
             )
             if isinstance(configured, list):
                 automations.extend(configured)
@@ -2029,7 +2296,7 @@ def _do_audit_config_orphans(
             # Scripts can be defined inline or included from any file, so the
             # conventional scripts.yaml alone does not cover this source class.
             configured, configured_complete = _resolve_package_data(
-                value, root, root, set(configured_root_seen), 0
+                value, root, root, set(configured_root_seen), 0, source_cache=source_cache
             )
             if isinstance(configured, dict):
                 scripts.extend(configured.values())
@@ -2040,7 +2307,7 @@ def _do_audit_config_orphans(
 
         for value in _labeled_configuration_values(configuration, "scene"):
             configured, configured_complete = _resolve_package_data(
-                value, root, root, set(configured_root_seen), 0
+                value, root, root, set(configured_root_seen), 0, source_cache=source_cache
             )
             if isinstance(configured, list):
                 scenes.extend(configured)
@@ -2048,7 +2315,9 @@ def _do_audit_config_orphans(
                 configured_complete = False
             scenes_coverage = _configured_source_coverage(scenes_coverage, configured_complete)
 
-        packages, packages_coverage = _collect_package_records(config_path, configuration)
+        packages, packages_coverage = _collect_package_records(
+            config_path, configuration, source_cache
+        )
         templates, templates_coverage = _collect_template_records(config_path, configuration)
         dashboards, dashboards_coverage = _collect_dashboard_records(config_path, configuration)
 
@@ -2103,23 +2372,40 @@ def _do_audit_config_orphans(
         ]
         for source in all_audit_sources:
             for item in source:
-                static_item = _without_dynamic_strings(item)
+                reference_item = _without_blueprint_instance_inputs(item)
+                _extract_direct_script_calls(reference_item, referenced)
+                static_item = _without_dynamic_strings(reference_item)
                 _extract_entities_recursive(static_item, referenced)
+                _extract_explicit_entity_targets(static_item, referenced)
                 _extract_entities_key_references(static_item, referenced)
                 _collect_dynamic_references(
-                    item, dynamic_references, unresolved=unresolved_templates
+                    reference_item, dynamic_references, unresolved=unresolved_templates
                 )
-        _extract_dashboard_entities(dashboards, referenced)
+        _extract_dashboard_entities(_without_dynamic_strings(dashboards), referenced)
 
         orphan_entities = sorted(entity_ids - referenced)
 
+        entry_states: dict[str, str] | None = None
+        entry_states_complete = False
+        config_entries_observed_at: str | None = None
+        if ha_url and ha_token:
+            report = fetch_entry_state_report(ha_url, ha_token, request_fn=make_ha_request)
+            config_entries_observed_at = datetime.now(UTC).isoformat()
+            if report is not None:
+                entry_states, entry_states_complete = report
+
         never_triggered: list[dict[str, Any]] = []
+        never_triggered_degraded = False
         states_api_ok = False
         states_api_error: str | None = None
         states_degraded = False
         states_by_id: dict[str, dict[str, Any]] = {}
+        conflicted_state_ids: set[str] = set()
+        unknown_state_ids: set[str] = set()
+        states_observed_at: str | None = None
         if ha_url and ha_token:
             states_data = make_ha_request(ha_url, ha_token, "/api/states")
+            states_observed_at = datetime.now(UTC).isoformat()
             state_objects = states_data.get("data")
             if states_data.get("success") and isinstance(state_objects, list):
                 states_api_ok = True
@@ -2128,16 +2414,70 @@ def _do_audit_config_orphans(
                         states_degraded = True
                         continue
                     eid = state.get("entity_id")
-                    if not isinstance(eid, str) or not eid:
+                    if not isinstance(eid, str) or not eid or eid != eid.strip():
+                        if isinstance(eid, str) and eid.strip():
+                            canonical_id = eid.strip()
+                            unknown_state_ids.add(canonical_id)
+                            states_by_id.pop(canonical_id, None)
+                            never_triggered = [
+                                item
+                                for item in never_triggered
+                                if item.get("entity_id") != canonical_id
+                            ]
+                        states_degraded = True
+                        continue
+                    if eid in unknown_state_ids:
+                        states_by_id.pop(eid, None)
+                        never_triggered = [
+                            item for item in never_triggered if item.get("entity_id") != eid
+                        ]
+                        states_degraded = True
+                        continue
+                    state_value = state.get("state")
+                    if (
+                        not isinstance(state_value, str)
+                        or not state_value
+                        or state_value != state_value.strip()
+                    ):
+                        unknown_state_ids.add(eid)
+                        states_by_id.pop(eid, None)
+                        never_triggered = [
+                            item for item in never_triggered if item.get("entity_id") != eid
+                        ]
+                        states_degraded = True
+                        continue
+                    if eid in states_by_id:
+                        conflicted_state_ids.add(eid)
+                        unknown_state_ids.add(eid)
+                        states_by_id.pop(eid, None)
+                        never_triggered = [
+                            item for item in never_triggered if item.get("entity_id") != eid
+                        ]
                         states_degraded = True
                         continue
                     states_by_id[eid] = state
                     if eid.startswith("automation."):
-                        attrs = state.get("attributes", {})
+                        attrs = state.get("attributes")
                         if not isinstance(attrs, dict):
-                            attrs = {}
-                        lt = attrs.get("last_triggered")
-                        if not lt and state.get("state") != "unavailable":
+                            never_triggered_degraded = True
+                            continue
+                        if "last_triggered" not in attrs:
+                            never_triggered_degraded = True
+                            continue
+                        lt = attrs["last_triggered"]
+                        if lt is not None:
+                            if not isinstance(lt, str) or not lt.strip():
+                                never_triggered_degraded = True
+                                continue
+                            try:
+                                parsed_trigger = datetime.fromisoformat(lt.replace("Z", "+00:00"))
+                            except ValueError:
+                                never_triggered_degraded = True
+                                continue
+                            if parsed_trigger.tzinfo is None or parsed_trigger.utcoffset() is None:
+                                never_triggered_degraded = True
+                                continue
+                        if lt is None and state.get("state") != "unavailable":
                             never_triggered.append(
                                 {
                                     "entity_id": eid,
@@ -2196,13 +2536,6 @@ def _do_audit_config_orphans(
                         [package.get("script") for package in packages], by_key=True
                     )
                 )
-
-        entry_states: dict[str, str] | None = None
-        entry_states_complete = False
-        if ha_url and ha_token:
-            report = fetch_entry_state_report(ha_url, ha_token, request_fn=make_ha_request)
-            if report is not None:
-                entry_states, entry_states_complete = report
 
         reference_coverage = {
             "configuration_yaml": configuration_coverage,
@@ -2272,9 +2605,7 @@ def _do_audit_config_orphans(
         )
         dynamic_unresolved = sorted(dynamic_references)
         disabled_owner_ids = _disabled_config_entry_ids(entry_reg)
-        # A config entries registry that could not be read says nothing about
-        # which owners are disabled.
-        disabled_owners_known = bool(entry_reg)
+        disabled_owner_ids_known = _known_disabled_owner_ids(entry_reg)
         entity_by_id = {
             entity.get("entity_id"): entity
             for entity in entities
@@ -2299,8 +2630,9 @@ def _do_audit_config_orphans(
                     states=states_by_id if states_api_ok else None,
                     defined_ids=defined_ids,
                     disabled_owner_ids=disabled_owner_ids,
-                    disabled_owners_known=disabled_owners_known,
+                    disabled_owner_ids_known=disabled_owner_ids_known,
                     states_complete=not states_degraded,
+                    unknown_state_ids=frozenset(unknown_state_ids),
                 ),
                 entry_states_complete,
             )
@@ -2336,7 +2668,8 @@ def _do_audit_config_orphans(
                             "config_entries_api": _api_read_status(
                                 entry_states is not None, not entry_states_complete
                             ),
-                            "observed_at_utc": observed_at,
+                            "config_entries_observed_at_utc": config_entries_observed_at,
+                            "states_observed_at_utc": states_observed_at,
                         },
                     }
                 )
@@ -2442,7 +2775,7 @@ def _do_audit_config_orphans(
                 "reason": "diagnostic evidence never grants deletion or remediation authority",
             },
             "findings": findings[:500],
-            "findings_truncated": len(findings) > 500,
+            "findings_truncated": len(findings) > 500 or len(broken_references) > 100,
             "dynamic_unresolved_references": dynamic_unresolved[:100],
             "dynamic_unresolved_count": len(dynamic_references),
             "unresolved_template_count": len(unresolved_templates),
@@ -2452,7 +2785,8 @@ def _do_audit_config_orphans(
             "reference_coverage_complete": reference_coverage_complete,
             "safe_to_delete": False,
             "runtime_evidence": {
-                "observed_at_utc": observed_at,
+                "config_entries_observed_at_utc": config_entries_observed_at,
+                "states_observed_at_utc": states_observed_at,
                 "states_api": {
                     "status": _api_read_status(states_api_ok, states_degraded),
                     "entity_count": len(states_by_id),
@@ -2462,7 +2796,7 @@ def _do_audit_config_orphans(
                     "entry_count": len(entry_states or {}),
                 },
                 "note": (
-                    "owner evidence is current only for the observed_at_utc instant; "
+                    "owner and entity evidence were read at separate instants; "
                     "re-read both sources before acting on any finding"
                 ),
             },
@@ -2478,13 +2812,19 @@ def _do_audit_config_orphans(
             "never_triggered_automations": never_triggered,
             "never_triggered_count": len(never_triggered),
             "never_triggered_status": (
-                "unknown" if not states_api_ok else "degraded" if states_degraded else "complete"
+                "unknown"
+                if not states_api_ok
+                else "degraded"
+                if states_degraded or never_triggered_degraded
+                else "complete"
             ),
             "data_quality": (
                 {
                     "overall": (
                         "complete"
-                        if reference_coverage_complete and not states_degraded
+                        if reference_coverage_complete
+                        and not states_degraded
+                        and not never_triggered_degraded
                         else "partial"
                     ),
                     "states_api": "degraded" if states_degraded else "complete",

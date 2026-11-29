@@ -174,7 +174,9 @@ class TestInvestigateEntity:
 
         self.mock_registry_data = MOCK_REGISTRY_DATA
         with patch("tools.composite.load_registry") as mock_load:
-            mock_load.side_effect = lambda name, path: self.mock_registry_data.get(name, {})
+            mock_load.side_effect = lambda name, path, use_cache=True: self.mock_registry_data.get(
+                name, {}
+            )
             register_composite_tools(mock_mcp, config_path, ha_url, ha_token)
         self.mcp = mock_mcp
         self.config_path = config_path
@@ -189,7 +191,9 @@ class TestInvestigateEntity:
             patch("tools.composite.make_ha_request") as mock_request,
             patch("tools.composite._load_automations") as mock_auto,
         ):
-            mock_load.side_effect = lambda name, path: self.mock_registry_data.get(name, {})
+            mock_load.side_effect = lambda name, path, use_cache=True: self.mock_registry_data.get(
+                name, {}
+            )
             mock_request.return_value = {"success": True, "data": sample_states}
             mock_auto.return_value = (sample_automations, None)
 
@@ -209,7 +213,9 @@ class TestInvestigateEntity:
             patch("tools.composite.make_ha_request") as mock_request,
             patch("tools.composite._load_automations") as mock_auto,
         ):
-            mock_load.side_effect = lambda name, path: self.mock_registry_data.get(name, {})
+            mock_load.side_effect = lambda name, path, use_cache=True: self.mock_registry_data.get(
+                name, {}
+            )
             mock_request.return_value = {"success": True, "data": sample_states}
             mock_auto.return_value = (sample_automations, None)
 
@@ -227,7 +233,9 @@ class TestInvestigateEntity:
             patch("tools.composite.make_ha_request") as mock_request,
             patch("tools.composite._load_automations") as mock_auto,
         ):
-            mock_load.side_effect = lambda name, path: self.mock_registry_data.get(name, {})
+            mock_load.side_effect = lambda name, path, use_cache=True: self.mock_registry_data.get(
+                name, {}
+            )
             mock_request.return_value = {"success": True, "data": sample_states}
             mock_auto.return_value = (sample_automations, None)
 
@@ -246,7 +254,9 @@ class TestInvestigateEntity:
             patch("tools.composite.make_ha_request") as mock_request,
             patch("tools.composite._load_automations") as mock_auto,
         ):
-            mock_load.side_effect = lambda name, path: self.mock_registry_data.get(name, {})
+            mock_load.side_effect = lambda name, path, use_cache=True: self.mock_registry_data.get(
+                name, {}
+            )
             mock_request.return_value = {"success": True, "data": sample_states}
             mock_auto.return_value = (sample_automations, None)
 
@@ -264,7 +274,9 @@ class TestInvestigateEntity:
             patch("tools.composite.make_ha_request") as mock_request,
             patch("tools.composite._load_automations") as mock_auto,
         ):
-            mock_load.side_effect = lambda name, path: self.mock_registry_data.get(name, {})
+            mock_load.side_effect = lambda name, path, use_cache=True: self.mock_registry_data.get(
+                name, {}
+            )
             mock_request.return_value = {"success": True, "data": []}
             mock_auto.return_value = ([], None)
 
@@ -290,7 +302,9 @@ class TestInvestigateEntity:
             patch("tools.composite.make_ha_request") as mock_request,
             patch("tools.composite._load_automations") as mock_auto,
         ):
-            mock_load.side_effect = lambda name, path: self.mock_registry_data.get(name, {})
+            mock_load.side_effect = lambda name, path, use_cache=True: self.mock_registry_data.get(
+                name, {}
+            )
             mock_request.return_value = {"success": True, "data": unavailable_states}
             mock_auto.return_value = (sample_automations, None)
 
@@ -321,7 +335,9 @@ class TestInvestigateEntity:
             patch("tools.composite.make_ha_request", side_effect=ha_side_effect),
             patch("tools.composite._load_automations") as mock_auto,
         ):
-            mock_load.side_effect = lambda name, path: self.mock_registry_data.get(name, {})
+            mock_load.side_effect = lambda name, path, use_cache=True: self.mock_registry_data.get(
+                name, {}
+            )
             mock_auto.return_value = (sample_automations, None)
 
             result = await self.mcp._tools["investigate_entity"](
@@ -345,7 +361,9 @@ class TestGetEntityWithAutomations:
         self.mock_registry_data = MOCK_REGISTRY_DATA
 
         with patch("tools.composite.load_registry") as mock_load:
-            mock_load.side_effect = lambda name, path: self.mock_registry_data.get(name, {})
+            mock_load.side_effect = lambda name, path, use_cache=True: self.mock_registry_data.get(
+                name, {}
+            )
             register_composite_tools(mock_mcp, config_path, ha_url, ha_token)
 
         self.mcp = mock_mcp
@@ -358,7 +376,9 @@ class TestGetEntityWithAutomations:
             patch("tools.composite.make_ha_request") as mock_request,
             patch("tools.composite._load_automations") as mock_auto,
         ):
-            mock_load.side_effect = lambda name, path: self.mock_registry_data.get(name, {})
+            mock_load.side_effect = lambda name, path, use_cache=True: self.mock_registry_data.get(
+                name, {}
+            )
             mock_request.return_value = {"success": True, "data": sample_states}
             mock_auto.return_value = (sample_automations, None)
 
@@ -381,7 +401,9 @@ class TestGetEntityWithAutomations:
             patch("tools.composite.make_ha_request") as mock_request,
             patch("tools.composite._load_automations") as mock_auto,
         ):
-            mock_load.side_effect = lambda name, path: self.mock_registry_data.get(name, {})
+            mock_load.side_effect = lambda name, path, use_cache=True: self.mock_registry_data.get(
+                name, {}
+            )
             mock_request.return_value = {"success": True, "data": sample_states}
             mock_auto.return_value = (sample_automations, None)
 
@@ -401,7 +423,9 @@ class TestGetEntityWithAutomations:
             patch("tools.composite.make_ha_request") as mock_request,
             patch("tools.composite._load_automations") as mock_auto,
         ):
-            mock_load.side_effect = lambda name, path: self.mock_registry_data.get(name, {})
+            mock_load.side_effect = lambda name, path, use_cache=True: self.mock_registry_data.get(
+                name, {}
+            )
             mock_request.return_value = {"success": True, "data": sample_states}
             mock_auto.return_value = (sample_automations, None)
 
@@ -421,7 +445,9 @@ class TestGetEntityWithAutomations:
             patch("tools.composite.make_ha_request") as mock_request,
             patch("tools.composite._load_automations") as mock_auto,
         ):
-            mock_load.side_effect = lambda name, path: self.mock_registry_data.get(name, {})
+            mock_load.side_effect = lambda name, path, use_cache=True: self.mock_registry_data.get(
+                name, {}
+            )
             mock_request.return_value = {
                 "success": False,
                 "error": "Connection refused",
@@ -447,7 +473,9 @@ class TestGetEntityWithAutomations:
             patch("tools.composite.make_ha_request") as mock_request,
             patch("tools.composite._load_automations") as mock_auto,
         ):
-            mock_load.side_effect = lambda name, path: self.mock_registry_data.get(name, {})
+            mock_load.side_effect = lambda name, path, use_cache=True: self.mock_registry_data.get(
+                name, {}
+            )
             mock_request.return_value = {"success": True, "data": sample_states}
             mock_auto.return_value = ([], "automations.yaml not found")
 
@@ -470,7 +498,9 @@ class TestGetEntityWithAutomations:
             patch("tools.composite.make_ha_request") as mock_request,
             patch("tools.composite._load_automations") as mock_auto,
         ):
-            mock_load.side_effect = lambda name, path: self.mock_registry_data.get(name, {})
+            mock_load.side_effect = lambda name, path, use_cache=True: self.mock_registry_data.get(
+                name, {}
+            )
             mock_request.return_value = {"success": True, "data": sample_states}
             mock_auto.return_value = (sample_automations, None)
 
@@ -495,7 +525,9 @@ class TestGetAreaDiagnostic:
         self.mock_registry_data = MOCK_REGISTRY_DATA
 
         with patch("tools.composite.load_registry") as mock_load:
-            mock_load.side_effect = lambda name, path: self.mock_registry_data.get(name, {})
+            mock_load.side_effect = lambda name, path, use_cache=True: self.mock_registry_data.get(
+                name, {}
+            )
             register_composite_tools(mock_mcp, config_path, ha_url, ha_token)
 
         self.mcp = mock_mcp
@@ -507,7 +539,9 @@ class TestGetAreaDiagnostic:
             patch("tools.composite.load_registry") as mock_load,
             patch("tools.composite.make_ha_request") as mock_request,
         ):
-            mock_load.side_effect = lambda name, path: self.mock_registry_data.get(name, {})
+            mock_load.side_effect = lambda name, path, use_cache=True: self.mock_registry_data.get(
+                name, {}
+            )
             mock_request.return_value = {"success": True, "data": sample_states}
 
             result = await self.mcp._tools["get_area_diagnostic"]("living_room")
@@ -525,7 +559,9 @@ class TestGetAreaDiagnostic:
             patch("tools.composite.load_registry") as mock_load,
             patch("tools.composite.make_ha_request") as mock_request,
         ):
-            mock_load.side_effect = lambda name, path: self.mock_registry_data.get(name, {})
+            mock_load.side_effect = lambda name, path, use_cache=True: self.mock_registry_data.get(
+                name, {}
+            )
             mock_request.return_value = {"success": True, "data": sample_states}
 
             result = await self.mcp._tools["get_area_diagnostic"]("nonexistent_area")
@@ -550,7 +586,9 @@ class TestGetAreaDiagnostic:
             patch("tools.composite.make_ha_request") as mock_request,
             patch("tools.composite._load_automations") as mock_auto,
         ):
-            mock_load.side_effect = lambda name, path: self.mock_registry_data.get(name, {})
+            mock_load.side_effect = lambda name, path, use_cache=True: self.mock_registry_data.get(
+                name, {}
+            )
             mock_request.return_value = {"success": True, "data": unavailable_states}
             mock_auto.return_value = ([], None)
 
@@ -570,7 +608,9 @@ class TestGetAreaDiagnostic:
             patch("tools.composite.make_ha_request") as mock_request,
             patch("tools.composite._load_automations") as mock_auto,
         ):
-            mock_load.side_effect = lambda name, path: self.mock_registry_data.get(name, {})
+            mock_load.side_effect = lambda name, path, use_cache=True: self.mock_registry_data.get(
+                name, {}
+            )
             mock_request.return_value = {"success": True, "data": sample_states}
             mock_auto.return_value = (sample_automations, None)
 
@@ -587,7 +627,9 @@ class TestGetAreaDiagnostic:
             patch("tools.composite.load_registry") as mock_load,
             patch("tools.composite.make_ha_request") as mock_request,
         ):
-            mock_load.side_effect = lambda name, path: self.mock_registry_data.get(name, {})
+            mock_load.side_effect = lambda name, path, use_cache=True: self.mock_registry_data.get(
+                name, {}
+            )
             mock_request.return_value = {
                 "success": False,
                 "error": "Connection refused",
@@ -609,7 +651,9 @@ class TestGetAreaDiagnostic:
             patch("tools.composite.make_ha_request") as mock_request,
             patch("tools.composite._load_automations") as mock_auto,
         ):
-            mock_load.side_effect = lambda name, path: self.mock_registry_data.get(name, {})
+            mock_load.side_effect = lambda name, path, use_cache=True: self.mock_registry_data.get(
+                name, {}
+            )
             mock_request.return_value = {"success": True, "data": sample_states}
             mock_auto.return_value = ([], "automations.yaml not found")
 
@@ -631,7 +675,9 @@ class TestGetAreaDiagnostic:
             patch("tools.composite.load_registry") as mock_load,
             patch("tools.composite.make_ha_request") as mock_request,
         ):
-            mock_load.side_effect = lambda name, path: self.mock_registry_data.get(name, {})
+            mock_load.side_effect = lambda name, path, use_cache=True: self.mock_registry_data.get(
+                name, {}
+            )
             mock_request.return_value = {"success": True, "data": sample_states}
 
             result = await self.mcp._tools["get_area_diagnostic"](
@@ -814,7 +860,9 @@ class TestTokenOptimization:
         from tools.composite import register_composite_tools
 
         with patch("tools.utils.load_registry") as mock_load:
-            mock_load.side_effect = lambda name, path: MOCK_REGISTRY_DATA.get(name, {})
+            mock_load.side_effect = lambda name, path, use_cache=True: MOCK_REGISTRY_DATA.get(
+                name, {}
+            )
             register_composite_tools(mock_mcp, config_path, ha_url, ha_token)
 
         self.mcp = mock_mcp
@@ -863,7 +911,9 @@ class TestConflictDetection:
         )
 
         with patch("tools.composite.load_registry") as mock_load:
-            mock_load.side_effect = lambda name, path: self.mock_registry_data.get(name, {})
+            mock_load.side_effect = lambda name, path, use_cache=True: self.mock_registry_data.get(
+                name, {}
+            )
             register_composite_tools(mock_mcp, config_path, ha_url, ha_token)
 
         self.mcp = mock_mcp
@@ -896,7 +946,9 @@ class TestConflictDetection:
             patch("tools.composite.make_ha_request") as mock_request,
             patch("tools.composite._load_automations") as mock_auto,
         ):
-            mock_load.side_effect = lambda name, path: self.mock_registry_data.get(name, {})
+            mock_load.side_effect = lambda name, path, use_cache=True: self.mock_registry_data.get(
+                name, {}
+            )
             mock_request.return_value = {
                 "success": True,
                 "data": [
@@ -940,7 +992,9 @@ class TestConflictDetection:
             patch("tools.composite.make_ha_request") as mock_request,
             patch("tools.composite._load_automations") as mock_auto,
         ):
-            mock_load.side_effect = lambda name, path: self.mock_registry_data.get(name, {})
+            mock_load.side_effect = lambda name, path, use_cache=True: self.mock_registry_data.get(
+                name, {}
+            )
             mock_request.return_value = {
                 "success": True,
                 "data": [
@@ -981,7 +1035,9 @@ class TestConflictDetection:
             patch("tools.composite.make_ha_request") as mock_request,
             patch("tools.composite._load_automations") as mock_auto,
         ):
-            mock_load.side_effect = lambda name, path: self.mock_registry_data.get(name, {})
+            mock_load.side_effect = lambda name, path, use_cache=True: self.mock_registry_data.get(
+                name, {}
+            )
             mock_request.return_value = {
                 "success": True,
                 "data": [
@@ -1040,7 +1096,9 @@ class TestAreaAutomationMatching:
         )
 
         with patch("tools.composite.load_registry") as mock_load:
-            mock_load.side_effect = lambda name, path: self.mock_registry_data.get(name, {})
+            mock_load.side_effect = lambda name, path, use_cache=True: self.mock_registry_data.get(
+                name, {}
+            )
             register_composite_tools(mock_mcp, config_path, ha_url, ha_token)
 
         self.mcp = mock_mcp
@@ -1070,7 +1128,9 @@ class TestAreaAutomationMatching:
             patch("tools.composite.make_ha_request") as mock_request,
             patch("tools.composite._load_automations") as mock_auto,
         ):
-            mock_load.side_effect = lambda name, path: self.mock_registry_data.get(name, {})
+            mock_load.side_effect = lambda name, path, use_cache=True: self.mock_registry_data.get(
+                name, {}
+            )
             mock_request.return_value = {
                 "success": True,
                 "data": [
@@ -1116,7 +1176,9 @@ class TestAreaAutomationMatching:
             patch("tools.composite.make_ha_request") as mock_request,
             patch("tools.composite._load_automations") as mock_auto,
         ):
-            mock_load.side_effect = lambda name, path: self.mock_registry_data.get(name, {})
+            mock_load.side_effect = lambda name, path, use_cache=True: self.mock_registry_data.get(
+                name, {}
+            )
             mock_request.return_value = {
                 "success": True,
                 "data": [
@@ -1153,7 +1215,9 @@ class TestInvestigateEntityDataQuality:
 
         self.mock_registry_data = MOCK_REGISTRY_DATA
         with patch("tools.composite.load_registry") as mock_load:
-            mock_load.side_effect = lambda name, path: self.mock_registry_data.get(name, {})
+            mock_load.side_effect = lambda name, path, use_cache=True: self.mock_registry_data.get(
+                name, {}
+            )
             register_composite_tools(mock_mcp, config_path, ha_url, ha_token)
         self.mcp = mock_mcp
 
@@ -1165,7 +1229,9 @@ class TestInvestigateEntityDataQuality:
             patch("tools.composite.make_ha_request") as mock_request,
             patch("tools.composite._load_automations") as mock_auto,
         ):
-            mock_load.side_effect = lambda name, path: self.mock_registry_data.get(name, {})
+            mock_load.side_effect = lambda name, path, use_cache=True: self.mock_registry_data.get(
+                name, {}
+            )
             mock_request.return_value = {"success": True, "data": sample_states}
             mock_auto.return_value = (sample_automations, None)
 
@@ -1183,7 +1249,9 @@ class TestInvestigateEntityDataQuality:
             patch("tools.composite.make_ha_request") as mock_request,
             patch("tools.composite._load_automations") as mock_auto,
         ):
-            mock_load.side_effect = lambda name, path: self.mock_registry_data.get(name, {})
+            mock_load.side_effect = lambda name, path, use_cache=True: self.mock_registry_data.get(
+                name, {}
+            )
             mock_request.return_value = {
                 "success": False,
                 "error": "Connection refused",
@@ -1207,7 +1275,9 @@ class TestInvestigateEntityDataQuality:
             patch("tools.composite.make_ha_request") as mock_request,
             patch("tools.composite._load_automations") as mock_auto,
         ):
-            mock_load.side_effect = lambda name, path: self.mock_registry_data.get(name, {})
+            mock_load.side_effect = lambda name, path, use_cache=True: self.mock_registry_data.get(
+                name, {}
+            )
 
             def side_effect(url, token, endpoint, **kwargs):
                 if endpoint.startswith("/api/history"):
@@ -1251,7 +1321,9 @@ class TestInvestigateEntityExtended:
         )
 
         with patch("tools.composite.load_registry") as mock_load:
-            mock_load.side_effect = lambda name, path: self.mock_registry_data.get(name, {})
+            mock_load.side_effect = lambda name, path, use_cache=True: self.mock_registry_data.get(
+                name, {}
+            )
             register_composite_tools(mock_mcp, config_path, ha_url, ha_token)
 
         self.mcp = mock_mcp
@@ -1276,7 +1348,9 @@ class TestInvestigateEntityExtended:
             patch("tools.composite.make_ha_request") as mock_request,
             patch("tools.composite._load_automations") as mock_auto,
         ):
-            mock_load.side_effect = lambda name, path: self.mock_registry_data.get(name, {})
+            mock_load.side_effect = lambda name, path, use_cache=True: self.mock_registry_data.get(
+                name, {}
+            )
             mock_request.return_value = {
                 "success": True,
                 "data": [
@@ -1330,7 +1404,9 @@ class TestInvestigateEntityExtended:
             patch("tools.composite.make_ha_request") as mock_request,
             patch("tools.composite._load_automations") as mock_auto,
         ):
-            mock_load.side_effect = lambda name, path: self.mock_registry_data.get(name, {})
+            mock_load.side_effect = lambda name, path, use_cache=True: self.mock_registry_data.get(
+                name, {}
+            )
             mock_request.return_value = {
                 "success": True,
                 "data": [
@@ -1365,7 +1441,9 @@ class TestAuditConfigOrphans:
         self.mock_registry_data = MOCK_REGISTRY_DATA
 
         with patch("tools.composite.load_registry") as mock_load:
-            mock_load.side_effect = lambda name, path: self.mock_registry_data.get(name, {})
+            mock_load.side_effect = lambda name, path, use_cache=True: self.mock_registry_data.get(
+                name, {}
+            )
             register_composite_tools(mock_mcp, config_path, ha_url, ha_token)
 
         self.mcp = mock_mcp
@@ -1393,7 +1471,7 @@ class TestAuditConfigOrphans:
             patch("tools.composite.load_registry") as mock_load,
             patch("tools.composite.make_ha_request") as mock_req,
         ):
-            mock_load.side_effect = lambda name, path: reg_data.get(name, {})
+            mock_load.side_effect = lambda name, path, use_cache=True: reg_data.get(name, {})
             mock_req.return_value = {"success": True, "data": []}
 
             result = json.loads(await self.mcp._tools["audit_config_orphans"]())
@@ -1437,7 +1515,7 @@ class TestAuditConfigOrphans:
             patch("tools.composite.load_registry") as mock_load,
             patch("tools.composite.make_ha_request", side_effect=fake_request),
         ):
-            mock_load.side_effect = lambda name, path: registry.get(name, {})
+            mock_load.side_effect = lambda name, path, use_cache=True: registry.get(name, {})
             result = json.loads(await self.mcp._tools["audit_config_orphans"]())
 
         assert result["reference_coverage_complete"] is True
@@ -1484,7 +1562,7 @@ class TestAuditConfigOrphans:
             patch("tools.composite.load_registry") as mock_load,
             patch("tools.composite.make_ha_request", return_value={"success": True, "data": []}),
         ):
-            mock_load.side_effect = lambda name, path: registry.get(name, {})
+            mock_load.side_effect = lambda name, path, use_cache=True: registry.get(name, {})
             result = json.loads(await self.mcp._tools["audit_config_orphans"]())
 
         assert result["reference_source_coverage"]["dashboards_ui"] == "SCANNED"
@@ -1528,7 +1606,7 @@ class TestAuditConfigOrphans:
             patch("tools.composite.load_registry") as mock_load,
             patch("tools.composite.make_ha_request", return_value={"success": True, "data": []}),
         ):
-            mock_load.side_effect = lambda name, path: registry.get(name, {})
+            mock_load.side_effect = lambda name, path, use_cache=True: registry.get(name, {})
             result = json.loads(await self.mcp._tools["audit_config_orphans"]())
 
         assert result["reference_source_coverage"]["blueprint_instances"] == "SCANNED"
@@ -1558,7 +1636,7 @@ class TestAuditConfigOrphans:
             patch("tools.composite.load_registry") as mock_load,
             patch("tools.composite.make_ha_request", return_value={"success": True, "data": []}),
         ):
-            mock_load.side_effect = lambda name, path: registry.get(name, {})
+            mock_load.side_effect = lambda name, path, use_cache=True: registry.get(name, {})
             result = json.loads(await self.mcp._tools["audit_config_orphans"]())
 
         assert result["reference_source_coverage"]["packages"] == "SCANNED"
@@ -1593,7 +1671,7 @@ class TestAuditConfigOrphans:
             patch("tools.composite.load_registry") as mock_load,
             patch("tools.composite.make_ha_request", return_value={"success": True, "data": []}),
         ):
-            mock_load.side_effect = lambda name, path: registry.get(name, {})
+            mock_load.side_effect = lambda name, path, use_cache=True: registry.get(name, {})
             result = json.loads(await self.mcp._tools["audit_config_orphans"]())
 
         assert result["reference_source_coverage"]["packages"] == "SCANNED"
@@ -1627,7 +1705,7 @@ class TestAuditConfigOrphans:
             patch("tools.composite.load_registry") as mock_load,
             patch("tools.composite.make_ha_request", return_value={"success": True, "data": []}),
         ):
-            mock_load.side_effect = lambda name, path: registry.get(name, {})
+            mock_load.side_effect = lambda name, path, use_cache=True: registry.get(name, {})
             result = json.loads(await self.mcp._tools["audit_config_orphans"]())
 
         assert result["reference_source_coverage"]["packages"] == "SCANNED"
@@ -1662,7 +1740,7 @@ class TestAuditConfigOrphans:
             patch("tools.composite.load_registry") as mock_load,
             patch("tools.composite.make_ha_request", return_value={"success": True, "data": []}),
         ):
-            mock_load.side_effect = lambda name, path: registry.get(name, {})
+            mock_load.side_effect = lambda name, path, use_cache=True: registry.get(name, {})
             result = json.loads(await self.mcp._tools["audit_config_orphans"]())
 
         assert result["reference_source_coverage"]["packages"] == "SCANNED"
@@ -1694,7 +1772,7 @@ class TestAuditConfigOrphans:
             patch("tools.composite.load_registry") as mock_load,
             patch("tools.composite.make_ha_request", return_value={"success": True, "data": []}),
         ):
-            mock_load.side_effect = lambda name, path: registry.get(name, {})
+            mock_load.side_effect = lambda name, path, use_cache=True: registry.get(name, {})
             result = _do_audit_config_orphans(self.config_path, "", "")
 
         assert "error" not in result
@@ -1729,7 +1807,7 @@ class TestAuditConfigOrphans:
             patch("tools.composite.load_registry") as mock_load,
             patch("tools.composite.make_ha_request", return_value={"success": True, "data": []}),
         ):
-            mock_load.side_effect = lambda name, path: registry.get(name, {})
+            mock_load.side_effect = lambda name, path, use_cache=True: registry.get(name, {})
             result = _do_audit_config_orphans(self.config_path, "", "")
 
         assert "error" not in result
@@ -1769,7 +1847,7 @@ class TestAuditConfigOrphans:
             patch("tools.composite.load_registry") as mock_load,
             patch("tools.composite.make_ha_request", return_value={"success": True, "data": []}),
         ):
-            mock_load.side_effect = lambda name, path: registry.get(name, {})
+            mock_load.side_effect = lambda name, path, use_cache=True: registry.get(name, {})
             result = json.loads(await self.mcp._tools["audit_config_orphans"]())
 
         assert result["reference_source_coverage"]["packages"] == "SCANNED"
@@ -1803,7 +1881,7 @@ class TestAuditConfigOrphans:
             patch("tools.composite.load_registry") as mock_load,
             patch("tools.composite.make_ha_request", return_value={"success": True, "data": []}),
         ):
-            mock_load.side_effect = lambda name, path: registry.get(name, {})
+            mock_load.side_effect = lambda name, path, use_cache=True: registry.get(name, {})
             result = json.loads(await self.mcp._tools["audit_config_orphans"]())
 
         assert result["reference_source_coverage"]["packages"] == "SCANNED"
@@ -1825,7 +1903,7 @@ class TestAuditConfigOrphans:
             patch("tools.composite.load_registry") as mock_load,
             patch("tools.composite.make_ha_request", return_value={"success": True, "data": []}),
         ):
-            mock_load.side_effect = lambda name, path: registry.get(name, {})
+            mock_load.side_effect = lambda name, path, use_cache=True: registry.get(name, {})
             result = json.loads(await self.mcp._tools["audit_config_orphans"]())
 
         assert result["reference_source_coverage"]["packages"] in {"FAILED", "PARTIAL"}
@@ -1876,7 +1954,7 @@ class TestAuditConfigOrphans:
             patch("tools.composite.load_registry") as mock_load,
             patch("tools.composite.make_ha_request", return_value={"success": True, "data": []}),
         ):
-            mock_load.side_effect = lambda name, path: registry.get(name, {})
+            mock_load.side_effect = lambda name, path, use_cache=True: registry.get(name, {})
             result = json.loads(await self.mcp._tools["audit_config_orphans"]())
 
         assert result["reference_source_coverage"]["templates"] == "SCANNED"
@@ -1901,7 +1979,7 @@ class TestAuditConfigOrphans:
             patch("tools.composite.load_registry") as mock_load,
             patch("tools.composite.make_ha_request", return_value={"success": True, "data": []}),
         ):
-            mock_load.side_effect = lambda name, path: registry.get(name, {})
+            mock_load.side_effect = lambda name, path, use_cache=True: registry.get(name, {})
             result = json.loads(await self.mcp._tools["audit_config_orphans"]())
 
         assert result["reference_source_coverage"]["templates"] == "INSUFFICIENT_COVERAGE"
@@ -1937,7 +2015,7 @@ class TestAuditConfigOrphans:
                     return_value={"success": True, "data": []},
                 ),
             ):
-                mock_load.side_effect = lambda name, path: registry.get(name, {})
+                mock_load.side_effect = lambda name, path, use_cache=True: registry.get(name, {})
                 return json.loads(await self.mcp._tools["audit_config_orphans"]())
 
         first = await run_audit()
@@ -1976,7 +2054,7 @@ class TestAuditConfigOrphans:
             patch("tools.composite.load_registry") as mock_load,
             patch("tools.composite.make_ha_request", return_value={"success": True, "data": []}),
         ):
-            mock_load.side_effect = lambda name, path: registry.get(name, {})
+            mock_load.side_effect = lambda name, path, use_cache=True: registry.get(name, {})
             result = json.loads(await self.mcp._tools["audit_config_orphans"]())
 
         assert result["deletion_authorization"]["status"] == "DENIED"
@@ -2062,7 +2140,7 @@ class TestAuditConfigOrphans:
             patch("tools.composite.load_registry") as mock_load,
             patch("tools.composite.make_ha_request") as mock_req,
         ):
-            mock_load.side_effect = lambda name, path: reg_data.get(name, {})
+            mock_load.side_effect = lambda name, path, use_cache=True: reg_data.get(name, {})
             mock_req.return_value = {"success": True, "data": []}
 
             result = json.loads(await self.mcp._tools["audit_config_orphans"]())
@@ -2099,7 +2177,7 @@ class TestAuditConfigOrphans:
             patch("tools.composite.load_registry") as mock_load,
             patch("tools.composite.make_ha_request") as mock_req,
         ):
-            mock_load.side_effect = lambda name, path: reg_data.get(name, {})
+            mock_load.side_effect = lambda name, path, use_cache=True: reg_data.get(name, {})
             mock_req.return_value = {
                 "success": True,
                 "data": [
@@ -2107,7 +2185,7 @@ class TestAuditConfigOrphans:
                         "entity_id": "automation.test_auto",
                         "state": "on",
                         "attributes": {
-                            "last_triggered": "2024-01-01T00:00:00",
+                            "last_triggered": "2024-01-01T00:00:00+00:00",
                             "friendly_name": "Test",
                         },
                     }
@@ -2136,7 +2214,9 @@ class TestAuditConfigOrphans:
             patch("tools.composite.make_ha_request") as mock_req,
             patch("tools.composite._load_automations", return_value=(automations, None)),
         ):
-            mock_load.side_effect = lambda name, path: self.mock_registry_data.get(name, {})
+            mock_load.side_effect = lambda name, path, use_cache=True: self.mock_registry_data.get(
+                name, {}
+            )
             mock_req.return_value = {
                 "success": False,
                 "error": "Connection refused to /api/states",
@@ -2169,7 +2249,9 @@ class TestAuditConfigOrphans:
             patch("tools.composite.make_ha_request") as mock_req,
             patch("tools.composite._load_automations", return_value=(automations, None)),
         ):
-            mock_load.side_effect = lambda name, path: self.mock_registry_data.get(name, {})
+            mock_load.side_effect = lambda name, path, use_cache=True: self.mock_registry_data.get(
+                name, {}
+            )
             mock_req.return_value = {
                 "success": True,
                 "data": [
@@ -2177,7 +2259,7 @@ class TestAuditConfigOrphans:
                         "entity_id": "automation.test_auto",
                         "state": "on",
                         "attributes": {
-                            "last_triggered": "2024-01-01T00:00:00",
+                            "last_triggered": "2024-01-01T00:00:00+00:00",
                             "friendly_name": "Test",
                         },
                     }
@@ -2209,7 +2291,7 @@ class TestAuditConfigOrphans:
             patch("tools.composite.load_registry") as mock_load,
             patch("tools.composite.make_ha_request", side_effect=fake_request),
         ):
-            mock_load.side_effect = lambda name, path: registry.get(name, {})
+            mock_load.side_effect = lambda name, path, use_cache=True: registry.get(name, {})
             return json.loads(await self.mcp._tools["audit_config_orphans"]())
 
     @staticmethod
@@ -2286,7 +2368,7 @@ class TestAuditConfigOrphans:
                     {
                         "entity_id": "automation.ui_made",
                         "state": "on",
-                        "attributes": {"last_triggered": "2024-01-01T00:00:00"},
+                        "attributes": {"last_triggered": "2024-01-01T00:00:00+00:00"},
                     }
                 ],
             }
@@ -2394,7 +2476,10 @@ class TestAuditConfigOrphans:
             "runtime_sources": ["states_api"],
             "states_api": "unavailable",
             "config_entries_api": "complete",
-            "observed_at_utc": result["runtime_evidence"]["observed_at_utc"],
+            "config_entries_observed_at_utc": result["runtime_evidence"][
+                "config_entries_observed_at_utc"
+            ],
+            "states_observed_at_utc": result["runtime_evidence"]["states_observed_at_utc"],
         }
         assert result["runtime_evidence"]["states_api"] == {
             "status": "unavailable",
@@ -2671,10 +2756,18 @@ class TestAuditConfigOrphans:
         assert third["source_snapshot"]["registry_generation"] == registry_generation
 
         for report in (first, second, third):
-            observed = report["runtime_evidence"]["observed_at_utc"]
-            assert datetime.fromisoformat(observed).tzinfo is not None
+            runtime = report["runtime_evidence"]
+            for key in ("config_entries_observed_at_utc", "states_observed_at_utc"):
+                assert datetime.fromisoformat(runtime[key]).tzinfo is not None
             finding = self._finding(report, "automation.ghost")
-            assert finding["owner_evidence"]["observed_at_utc"] == observed
+            assert (
+                finding["owner_evidence"]["config_entries_observed_at_utc"]
+                == runtime["config_entries_observed_at_utc"]
+            )
+            assert (
+                finding["owner_evidence"]["states_observed_at_utc"]
+                == runtime["states_observed_at_utc"]
+            )
             assert finding["source_generation"] == report["source_snapshot"]["generation"]
 
     @pytest.mark.asyncio
@@ -3663,7 +3756,7 @@ class TestAuditConfigOrphans:
         Path(self.config_path, "automations.yaml").write_text("[]\n", encoding="utf-8")
         registry = self._registry({"entity_id": "sensor.alive", "config_entry_id": "entry_off"})
         registry["core.config_entries"] = {
-            "data": {"entries": [{"entry_id": "entry_off", "domain": "mqtt"}]}
+            "data": {"entries": [{"entry_id": "entry_off", "domain": "mqtt", "disabled_by": None}]}
         }
         responses = {
             "/api/states": {
@@ -3744,6 +3837,558 @@ class TestAuditConfigOrphans:
         second = await self._audit(self._registry())
 
         assert second["source_snapshot"]["generation"] != first["source_snapshot"]["generation"]
+
+    @pytest.mark.asyncio
+    async def test_hidden_blueprint_input_marks_coverage_partial(self):
+        Path(self.config_path, "automations.yaml").write_text(
+            yaml.dump(
+                [
+                    {
+                        "id": "motion_light",
+                        "use_blueprint": {
+                            "path": "motion_light.yaml",
+                            "input": {"light_target": {"entity_id": "light.hallway"}},
+                        },
+                    }
+                ]
+            ),
+            encoding="utf-8",
+        )
+        blueprint = Path(self.config_path, "blueprints", "automation", "motion_light.yaml")
+        blueprint.parent.mkdir(parents=True, exist_ok=True)
+        blueprint.write_text(
+            "blueprint:\n"
+            "  input:\n"
+            "    light_target:\n"
+            "      default: light.office\n"
+            "      visible: false\n"
+            "action:\n"
+            "  - service: light.turn_on\n"
+            "    target:\n"
+            "      entity_id: !input light_target\n",
+            encoding="utf-8",
+        )
+        registry = self._registry(
+            {"entity_id": "light.hallway", "config_entry_id": "entry_removed"},
+            {"entity_id": "light.office", "config_entry_id": "entry_removed"},
+        )
+
+        result = await self._audit(registry)
+
+        assert result["reference_source_coverage"]["blueprint_instances"] == "PARTIAL"
+        assert "light.hallway" not in result["reference_candidates"]
+        assert result["registry_orphan_evidenced"] == []
+
+    @pytest.mark.asyncio
+    async def test_script_mapping_is_resolved_once_per_audit(self):
+        from tools import composite
+
+        Path(self.config_path, "automations.yaml").write_text("[]\n", encoding="utf-8")
+        Path(self.config_path, "configuration.yaml").write_text(
+            "script: !include scripts.yaml\n", encoding="utf-8"
+        )
+        Path(self.config_path, "scripts.yaml").write_text(
+            "office_lights:\n"
+            "  sequence:\n"
+            "    - service: light.turn_on\n"
+            "      target:\n"
+            "        entity_id: light.office\n",
+            encoding="utf-8",
+        )
+        registry = self._registry(
+            {
+                "entity_id": "script.office_lights",
+                "platform": "script",
+                "unique_id": "office_lights",
+            }
+        )
+        original = composite._read_include_file
+        script_reads = 0
+
+        def read(path):
+            nonlocal script_reads
+            if path.name == "scripts.yaml":
+                script_reads += 1
+                if script_reads > 1:
+                    return {}
+            return original(path)
+
+        with patch("tools.composite._read_include_file", side_effect=read):
+            result = await self._audit(registry)
+
+        assert script_reads == 1
+        assert self._finding(result, "script.office_lights")["coverage"]["reasons"] == [
+            "SOURCE_DEFINITION_PRESENT"
+        ]
+        assert result["registry_orphan_evidenced"] == []
+
+    @pytest.mark.asyncio
+    async def test_package_script_include_shares_root_snapshot(self):
+        from tools import composite
+
+        Path(self.config_path, "automations.yaml").write_text("[]\n", encoding="utf-8")
+        Path(self.config_path, "configuration.yaml").write_text(
+            "homeassistant:\n  packages:\n    office:\n      script: !include scripts.yaml\n",
+            encoding="utf-8",
+        )
+        Path(self.config_path, "scripts.yaml").write_text(
+            "office_lights:\n"
+            "  sequence:\n"
+            "    - service: light.turn_on\n"
+            "      target:\n"
+            "        entity_id: light.office\n",
+            encoding="utf-8",
+        )
+        registry = self._registry(
+            {
+                "entity_id": "script.office_lights",
+                "platform": "script",
+                "unique_id": "office_lights",
+            }
+        )
+        original = composite._read_include_file
+        script_reads = 0
+
+        def read(path):
+            nonlocal script_reads
+            if path.name == "scripts.yaml":
+                script_reads += 1
+                if script_reads > 1:
+                    return {}
+            return original(path)
+
+        with patch("tools.composite._read_include_file", side_effect=read):
+            result = await self._audit(registry)
+
+        assert script_reads == 1
+        assert self._finding(result, "script.office_lights")["coverage"]["reasons"] == [
+            "SOURCE_DEFINITION_PRESENT"
+        ]
+        assert result["registry_orphan_evidenced"] == []
+
+    @pytest.mark.asyncio
+    async def test_direct_script_action_is_a_consumer_reference(self):
+        Path(self.config_path, "automations.yaml").write_text(
+            "- id: direct\n  trigger: []\n  action: script.office_lights\n",
+            encoding="utf-8",
+        )
+        registry = self._registry(
+            {
+                "entity_id": "script.office_lights",
+                "platform": "script",
+                "unique_id": "office_lights",
+            }
+        )
+
+        result = await self._audit(registry)
+
+        assert "script.office_lights" in result["reference_candidates"]
+        assert result["registry_orphan_evidenced"] == []
+
+    @pytest.mark.asyncio
+    async def test_lovelace_perform_action_script_is_a_consumer_reference(self):
+        Path(self.config_path, "automations.yaml").write_text("[]\n", encoding="utf-8")
+        office = {
+            "data": {
+                "config": {
+                    "views": [
+                        {
+                            "cards": [
+                                {
+                                    "type": "button",
+                                    "action": "perform-action",
+                                    "perform_action": "script.office_lights",
+                                }
+                            ]
+                        }
+                    ]
+                }
+            }
+        }
+        self._write_storage_file("lovelace.office", office)
+        registry = self._registry(
+            {
+                "entity_id": "script.office_lights",
+                "platform": "script",
+                "unique_id": "office_lights",
+            }
+        )
+        registry["lovelace.office"] = office
+
+        result = await self._audit(registry)
+
+        assert "script.office_lights" in result["reference_candidates"]
+        assert result["registry_orphan_evidenced"] == []
+
+    @pytest.mark.asyncio
+    async def test_generic_script_turn_on_is_not_a_direct_script_reference(self):
+        Path(self.config_path, "automations.yaml").write_text(
+            "- id: generic\n"
+            "  trigger: []\n"
+            "  action: script.turn_on\n"
+            "  target:\n"
+            "    entity_id: script.office_lights\n",
+            encoding="utf-8",
+        )
+        registry = self._registry(
+            {
+                "entity_id": "script.office_lights",
+                "platform": "script",
+                "unique_id": "office_lights",
+            }
+        )
+
+        result = await self._audit(registry)
+
+        assert "script.office_lights" in result["reference_candidates"]
+        assert "script.turn_on" not in result["reference_candidates"]
+
+    @pytest.mark.asyncio
+    async def test_explicit_notify_entity_target_is_a_consumer_reference(self):
+        Path(self.config_path, "automations.yaml").write_text(
+            "- id: notify\n"
+            "  trigger: []\n"
+            "  action:\n"
+            "    - service: notify.send_message\n"
+            "      target:\n"
+            "        entity_id: notify.my_device\n"
+            "      data:\n"
+            "        message: Test\n",
+            encoding="utf-8",
+        )
+        registry = self._registry(
+            {"entity_id": "notify.my_device", "config_entry_id": "entry_removed"}
+        )
+
+        result = await self._audit(registry)
+
+        assert "notify.my_device" in result["reference_candidates"]
+        assert result["registry_orphan_evidenced"] == []
+
+    @pytest.mark.asyncio
+    async def test_dashboard_template_literal_is_not_a_static_reference(self):
+        Path(self.config_path, "automations.yaml").write_text("[]\n", encoding="utf-8")
+        office = {
+            "data": {
+                "config": {
+                    "views": [
+                        {
+                            "cards": [
+                                {
+                                    "type": "entity",
+                                    "entity": "{{ 'light.office' if room else 'light.hallway' }}",
+                                }
+                            ]
+                        }
+                    ]
+                }
+            }
+        }
+        self._write_storage_file("lovelace.office", office)
+        registry = self._registry(
+            {"entity_id": "light.office", "config_entry_id": "entry_removed"},
+            {"entity_id": "light.hallway", "config_entry_id": "entry_removed"},
+        )
+        registry["lovelace.office"] = office
+
+        result = await self._audit(registry)
+
+        assert "light.office" not in result["reference_candidates"]
+        assert "light.hallway" not in result["reference_candidates"]
+        assert result["dynamic_unresolved_references"] == ["light.hallway", "light.office"]
+        assert self._finding(result, "light.office")["class"] == "DYNAMIC_REFERENCE_UNRESOLVED"
+
+    @pytest.mark.asyncio
+    async def test_malformed_automation_attributes_degrade_trigger_observation(self):
+        Path(self.config_path, "automations.yaml").write_text("[]\n", encoding="utf-8")
+        responses = {
+            "/api/states": {
+                "success": True,
+                "data": [{"entity_id": "automation.never", "state": "on", "attributes": None}],
+            }
+        }
+
+        result = await self._audit(self._registry(), responses)
+
+        assert result["never_triggered_automations"] == []
+        assert result["never_triggered_count"] == 0
+        assert result["never_triggered_status"] == "degraded"
+        assert result["data_quality"]["overall"] == "partial"
+        assert result["data_quality"]["states_api"] == "complete"
+
+    @pytest.mark.asyncio
+    async def test_missing_or_malformed_last_triggered_degrades_trigger_observation(self):
+        Path(self.config_path, "automations.yaml").write_text("[]\n", encoding="utf-8")
+        responses = {
+            "/api/states": {
+                "success": True,
+                "data": [
+                    {"entity_id": "automation.missing_attributes", "state": "on"},
+                    {
+                        "entity_id": "automation.empty_timestamp",
+                        "state": "on",
+                        "attributes": {"last_triggered": ""},
+                    },
+                    {
+                        "entity_id": "automation.numeric_timestamp",
+                        "state": "on",
+                        "attributes": {"last_triggered": 0},
+                    },
+                    {"entity_id": "automation.missing_timestamp", "state": "on", "attributes": {}},
+                    {
+                        "entity_id": "automation.invalid_timestamp",
+                        "state": "on",
+                        "attributes": {"last_triggered": "not-a-timestamp"},
+                    },
+                    {
+                        "entity_id": "automation.date_only_timestamp",
+                        "state": "on",
+                        "attributes": {"last_triggered": "2026-01-01"},
+                    },
+                ],
+            }
+        }
+
+        result = await self._audit(self._registry(), responses)
+
+        assert result["never_triggered_automations"] == []
+        assert result["never_triggered_status"] == "degraded"
+        assert result["data_quality"]["states_api"] == "complete"
+
+    @pytest.mark.asyncio
+    async def test_naive_timestamp_alone_degrades_trigger_observation(self):
+        Path(self.config_path, "automations.yaml").write_text("[]\n", encoding="utf-8")
+        responses = {
+            "/api/states": {
+                "success": True,
+                "data": [
+                    {
+                        "entity_id": "automation.naive",
+                        "state": "on",
+                        "attributes": {"last_triggered": "2026-01-01T00:00:00"},
+                    }
+                ],
+            }
+        }
+
+        result = await self._audit(self._registry(), responses)
+
+        assert result["never_triggered_automations"] == []
+        assert result["never_triggered_status"] == "degraded"
+
+    @pytest.mark.asyncio
+    async def test_state_row_without_state_cannot_supply_restored_evidence(self):
+        Path(self.config_path, "automations.yaml").write_text("[]\n", encoding="utf-8")
+        registry = self._registry(
+            {"entity_id": "sensor.missing_state", "config_entry_id": "entry_failed"}
+        )
+        responses = {
+            "/api/states": {
+                "success": True,
+                "data": [
+                    {
+                        "entity_id": "sensor.missing_state",
+                        "attributes": {"restored": True},
+                    }
+                ],
+            },
+            "/api/config/config_entries/entry": {
+                "success": True,
+                "data": [{"entry_id": "entry_failed", "state": "setup_error"}],
+            },
+        }
+
+        result = await self._audit(registry, responses)
+
+        assert result["registry_orphan_evidenced"] == []
+        assert self._finding(result, "sensor.missing_state")["coverage"]["reasons"] == [
+            "OWNER_CONFIG_ENTRY_SETUP_ERROR",
+            "RUNTIME_STATE_ID_UNKNOWN",
+        ]
+
+    @pytest.mark.parametrize("padded_first", [False, True])
+    @pytest.mark.asyncio
+    async def test_padded_state_row_suppresses_canonical_trigger_observation(self, padded_first):
+        Path(self.config_path, "automations.yaml").write_text("[]\n", encoding="utf-8")
+        padded = {
+            "entity_id": " automation.padded ",
+            "state": "on",
+            "attributes": {"last_triggered": None},
+        }
+        canonical = {
+            "entity_id": "automation.padded",
+            "state": "on",
+            "attributes": {"last_triggered": None},
+        }
+        rows = [padded, canonical] if padded_first else [canonical, padded]
+        responses = {"/api/states": {"success": True, "data": rows}}
+
+        result = await self._audit(self._registry(), responses)
+
+        assert result["never_triggered_automations"] == []
+        assert result["never_triggered_status"] == "degraded"
+        assert result["runtime_evidence"]["states_api"]["status"] == "degraded"
+
+    @pytest.mark.asyncio
+    async def test_padded_and_conflicting_state_rows_do_not_prove_absence(self):
+        Path(self.config_path, "automations.yaml").write_text("[]\n", encoding="utf-8")
+        registry = self._registry(
+            {"entity_id": "sensor.padded", "config_entry_id": "entry_removed"},
+            {"entity_id": "sensor.conflict", "config_entry_id": "entry_removed"},
+        )
+        responses = {
+            "/api/states": {
+                "success": True,
+                "data": [
+                    {"entity_id": " sensor.padded ", "state": "on", "attributes": {}},
+                    {"entity_id": "sensor.conflict", "state": "on", "attributes": {}},
+                    {
+                        "entity_id": "sensor.conflict",
+                        "state": "unavailable",
+                        "attributes": {"restored": True},
+                    },
+                ],
+            }
+        }
+
+        result = await self._audit(registry, responses)
+
+        assert result["registry_orphan_evidenced"] == []
+        assert result["runtime_evidence"]["states_api"]["status"] == "degraded"
+        assert self._finding(result, "sensor.padded")["coverage"]["reasons"] == [
+            "RUNTIME_STATE_ID_UNKNOWN"
+        ]
+        assert self._finding(result, "sensor.conflict")["coverage"]["reasons"] == [
+            "RUNTIME_STATE_ID_UNKNOWN"
+        ]
+
+    @pytest.mark.asyncio
+    async def test_malformed_disable_registry_keeps_restored_owner_candidate(self):
+        Path(self.config_path, "automations.yaml").write_text("[]\n", encoding="utf-8")
+        registry = self._registry({"entity_id": "sensor.zombie", "config_entry_id": "entry_off"})
+        registry["core.config_entries"] = {"data": {"entries": None}}
+        responses = {
+            "/api/states": {
+                "success": True,
+                "data": [
+                    {
+                        "entity_id": "sensor.zombie",
+                        "state": "unavailable",
+                        "attributes": {"restored": True},
+                    }
+                ],
+            },
+            "/api/config/config_entries/entry": {
+                "success": True,
+                "data": [{"entry_id": "entry_off", "state": "not_loaded"}],
+            },
+        }
+
+        result = await self._audit(registry, responses)
+
+        assert result["registry_orphan_evidenced"] == []
+        assert self._finding(result, "sensor.zombie")["coverage"]["reasons"] == [
+            "ENTITY_RESTORED_BY_RUNTIME",
+            "OWNER_DISABLED_STATUS_UNKNOWN",
+        ]
+
+    @pytest.mark.asyncio
+    async def test_missing_reference_cap_reports_truncation(self):
+        Path(self.config_path, "automations.yaml").write_text(
+            yaml.dump(
+                [
+                    {
+                        "id": "many",
+                        "trigger": [],
+                        "action": [
+                            {
+                                "service": "light.turn_on",
+                                "target": {"entity_id": f"light.missing_{index}"},
+                            }
+                            for index in range(101)
+                        ],
+                    }
+                ]
+            ),
+            encoding="utf-8",
+        )
+
+        result = await self._audit(self._registry())
+
+        assert result["broken_reference_count"] == 101
+        assert len(result["broken_references"]) == 100
+        assert result["findings_truncated"] is True
+
+    @pytest.mark.asyncio
+    async def test_entity_state_is_read_after_owner_state(self):
+        Path(self.config_path, "automations.yaml").write_text("[]\n", encoding="utf-8")
+        registry = self._registry({"entity_id": "sensor.zombie", "config_entry_id": "entry_loaded"})
+        owner_read = False
+
+        def fake_request(_url, _token, endpoint, **_kwargs):
+            nonlocal owner_read
+            if endpoint == "/api/config/config_entries/entry":
+                owner_read = True
+                return {"success": True, "data": [{"entry_id": "entry_loaded", "state": "loaded"}]}
+            if endpoint == "/api/states":
+                if owner_read:
+                    return {
+                        "success": True,
+                        "data": [{"entity_id": "sensor.zombie", "state": "on", "attributes": {}}],
+                    }
+                return {
+                    "success": True,
+                    "data": [
+                        {
+                            "entity_id": "sensor.zombie",
+                            "state": "unavailable",
+                            "attributes": {"restored": True},
+                        }
+                    ],
+                }
+            return {"success": True, "data": []}
+
+        with (
+            patch("tools.composite.load_registry") as mock_load,
+            patch("tools.composite.make_ha_request", side_effect=fake_request),
+        ):
+            mock_load.side_effect = lambda name, path, use_cache=True: registry.get(name, {})
+            result = json.loads(await self.mcp._tools["audit_config_orphans"]())
+
+        assert result["registry_orphan_evidenced"] == []
+        assert self._finding(result, "sensor.zombie")["coverage"]["reasons"] == [
+            "RUNTIME_ENTITY_PRESENT",
+            "OWNER_CONFIG_ENTRY_LOADED",
+        ]
+
+    @pytest.mark.asyncio
+    async def test_runtime_evidence_has_source_specific_observation_times(self):
+        Path(self.config_path, "automations.yaml").write_text("[]\n", encoding="utf-8")
+        registry = self._registry(
+            {"entity_id": "sensor.registry_zombie", "config_entry_id": "entry_removed"}
+        )
+        owner_time = "2026-11-29T18:00:00+00:00"
+        state_time = "2026-11-29T18:00:01+00:00"
+        source_time = "2026-11-29T18:00:02+00:00"
+
+        from datetime import datetime
+
+        with patch("tools.composite.datetime") as mock_datetime:
+            mock_datetime.now.side_effect = [
+                datetime.fromisoformat(owner_time),
+                datetime.fromisoformat(state_time),
+                datetime.fromisoformat(source_time),
+            ]
+            result = await self._audit(registry)
+
+        runtime = result["runtime_evidence"]
+        assert runtime["config_entries_observed_at_utc"] == owner_time
+        assert runtime["states_observed_at_utc"] == state_time
+        assert "observed_at_utc" not in runtime
+        finding = self._finding(result, "sensor.registry_zombie")
+        assert finding["owner_evidence"]["config_entries_observed_at_utc"] == owner_time
+        assert finding["owner_evidence"]["states_observed_at_utc"] == state_time
+        assert "observed_at_utc" not in finding["owner_evidence"]
 
     @pytest.mark.asyncio
     async def test_exception_handler(self):
@@ -4508,6 +5153,63 @@ class TestAuditCoverageHelpers:
 
         assert found == {"light.living_room"}
 
+    def test_cyclic_blueprint_input_metadata_downgrades_coverage(self):
+        from tools.composite import _blueprint_has_visibility_rules
+
+        declared: dict[str, object] = {}
+        declared["loop"] = {"input": declared}
+
+        assert _blueprint_has_visibility_rules(declared) is True
+
+    def test_cyclic_blueprint_default_metadata_downgrades_coverage(self, tmp_path):
+        from tools.composite import _collect_blueprint_references
+
+        blueprint = tmp_path / "blueprints" / "automation" / "cyclic.yaml"
+        blueprint.parent.mkdir(parents=True)
+        blueprint.write_text(
+            "blueprint:\n  input:\n    unused: &unused\n      default: *unused\naction: []\n",
+            encoding="utf-8",
+        )
+
+        records, status = _collect_blueprint_references(
+            str(tmp_path), [{"use_blueprint": {"path": "cyclic.yaml"}}], "automation"
+        )
+
+        assert records == []
+        assert status == "PARTIAL"
+
+    def test_cyclic_blueprint_header_sibling_downgrades_coverage(self, tmp_path):
+        from tools.composite import _collect_blueprint_references
+
+        blueprint = tmp_path / "blueprints" / "automation" / "cyclic.yaml"
+        blueprint.parent.mkdir(parents=True)
+        blueprint.write_text(
+            "blueprint:\n"
+            "  description: &description\n"
+            "    loop: *description\n"
+            "  input: {}\n"
+            "action: []\n",
+            encoding="utf-8",
+        )
+
+        records, status = _collect_blueprint_references(
+            str(tmp_path), [{"use_blueprint": {"path": "cyclic.yaml"}}], "automation"
+        )
+
+        assert records == []
+        assert status == "PARTIAL"
+
+    def test_blueprint_discovery_ignores_supplied_input_subtrees(self):
+        from tools.composite import _find_blueprint_instances
+
+        nested = {"use_blueprint": {"path": "nested.yaml"}}
+        outer = {
+            "id": "outer",
+            "use_blueprint": {"path": "outer.yaml", "input": {"unused": nested}},
+        }
+
+        assert _find_blueprint_instances([outer]) == [outer]
+
     def test_blueprint_instance_discovery_visits_each_shared_node_once(self):
         from tools.composite import _find_blueprint_instances
 
@@ -4607,6 +5309,204 @@ class TestAuditCoverageHelpers:
             "motion_entity": "binary_sensor.motion"
         }
 
+    def test_yaml_dashboard_symlink_is_not_followed_even_inside_root(self, tmp_path):
+        from tools.composite import _read_yaml_dashboard
+
+        target = tmp_path / "shared.yaml"
+        target.write_text("views: []\n", encoding="utf-8")
+        (tmp_path / "dashboard.yaml").symlink_to(target)
+
+        assert _read_yaml_dashboard(str(tmp_path), "dashboard.yaml") == (None, False)
+
+    def test_yaml_dashboard_parent_symlink_is_not_followed(self, tmp_path):
+        from tools.composite import _read_yaml_dashboard
+
+        real = tmp_path / "shared"
+        real.mkdir()
+        (real / "office.yaml").write_text("views: []\n", encoding="utf-8")
+        (tmp_path / "dashboards").symlink_to(real, target_is_directory=True)
+
+        assert _read_yaml_dashboard(str(tmp_path), "dashboards/office.yaml") == (None, False)
+
+    def test_missing_dashboard_index_items_downgrades_coverage(self, tmp_path):
+        from tools.composite import _collect_dashboard_records
+
+        storage = tmp_path / ".storage"
+        storage.mkdir()
+        (storage / "lovelace_dashboards").write_text(json.dumps({"data": {}}), encoding="utf-8")
+
+        records, status = _collect_dashboard_records(str(tmp_path), None)
+
+        assert records == []
+        assert status == "PARTIAL"
+
+    def test_malformed_dashboard_index_downgrades_coverage(self, tmp_path):
+        from tools.composite import _collect_dashboard_records
+
+        with patch(
+            "tools.composite._read_dashboard_storage",
+            side_effect=[(None, True), ({"data": None}, True)],
+        ):
+            records, status = _collect_dashboard_records(str(tmp_path), None)
+
+        assert records == []
+        assert status == "PARTIAL"
+
+    def test_falsey_malformed_dashboard_declarations_downgrade_coverage(self, tmp_path):
+        from tools.composite import _collect_dashboard_records
+
+        with patch(
+            "tools.composite._read_dashboard_storage",
+            side_effect=[
+                ({"data": {"config": None, "dashboards": []}}, True),
+                ({"data": {"items": [{}]}}, True),
+            ],
+        ):
+            records, status = _collect_dashboard_records(str(tmp_path), None)
+
+        assert status == "PARTIAL"
+        assert records == []
+
+    def test_dashboard_directory_include_rejects_symlinked_files(self, tmp_path):
+        from tools.composite import _read_yaml_dashboard
+
+        parts = tmp_path / "dashboard_parts"
+        parts.mkdir()
+        (parts / "views.yaml").write_text("views: []\n", encoding="utf-8")
+        (parts / "linked.yaml").symlink_to(parts / "views.yaml")
+        (tmp_path / "office.yaml").write_text(
+            "views: !include_dir_list dashboard_parts\n", encoding="utf-8"
+        )
+
+        data, complete = _read_yaml_dashboard(str(tmp_path), "office.yaml")
+
+        assert data == {"views": [{"views": []}]}
+        assert complete is False
+
+    def test_dashboard_named_directory_include_rejects_symlinked_files(self, tmp_path):
+        from tools.composite import _read_yaml_dashboard
+
+        parts = tmp_path / "dashboard_parts"
+        parts.mkdir()
+        (parts / "office.yaml").write_text("views: []\n", encoding="utf-8")
+        (parts / "linked.yaml").symlink_to(parts / "office.yaml")
+        (tmp_path / "office.yaml").write_text(
+            "views: !include_dir_named dashboard_parts\n", encoding="utf-8"
+        )
+
+        data, complete = _read_yaml_dashboard(str(tmp_path), "office.yaml")
+
+        assert data == {"views": {"office": {"views": []}}}
+        assert complete is False
+
+    def test_top_level_list_dashboard_is_incomplete(self, tmp_path):
+        from tools.composite import _read_yaml_dashboard
+
+        (tmp_path / "office.yaml").write_text("[]\n", encoding="utf-8")
+
+        assert _read_yaml_dashboard(str(tmp_path), "office.yaml") == (None, False)
+
+    def test_empty_named_dashboard_declaration_downgrades_coverage(self, tmp_path):
+        from tools.composite import _collect_dashboard_records
+
+        with patch(
+            "tools.composite._read_dashboard_storage",
+            side_effect=[
+                ({"data": {"config": None, "dashboards": {"office": {}}}}, True),
+                (None, True),
+            ],
+        ):
+            records, status = _collect_dashboard_records(str(tmp_path), None)
+
+        assert records == []
+        assert status == "PARTIAL"
+
+    def test_empty_named_yaml_dashboard_declaration_downgrades_coverage(self, tmp_path):
+        from tools.composite import _collect_dashboard_records
+
+        records, status = _collect_dashboard_records(
+            str(tmp_path), {"lovelace": {"dashboards": {"office": {}}}}
+        )
+
+        assert records == []
+        assert status == "PARTIAL"
+
+    def test_nested_dashboard_include_parent_symlink_is_not_followed(self, tmp_path):
+        from tools.composite import _read_yaml_dashboard
+
+        real = tmp_path / "shared"
+        real.mkdir()
+        (real / "views.yaml").write_text("views: []\n", encoding="utf-8")
+        (tmp_path / "dashboards").symlink_to(real, target_is_directory=True)
+        (tmp_path / "office.yaml").write_text(
+            "views: !include dashboards/views.yaml\n", encoding="utf-8"
+        )
+
+        data, complete = _read_yaml_dashboard(str(tmp_path), "office.yaml")
+
+        assert data == {"views": HomeAssistantTag("include", "dashboards/views.yaml")}
+        assert complete is False
+
+    def test_missing_owner_provenance_names_both_runtime_sources(self):
+        from tools.composite import _owner_evidence_sources
+
+        assert _owner_evidence_sources(["OWNER_CONFIG_ENTRY_ABSENT"]) == [
+            "config_entries_api",
+            "states_api",
+        ]
+
+    def test_malformed_storage_dashboard_envelopes_downgrade_coverage(self, tmp_path):
+        from tools.composite import _collect_storage_dashboards
+
+        storage = tmp_path / ".storage"
+        storage.mkdir()
+        (storage / "lovelace.missing_config").write_text(json.dumps({"data": {}}), encoding="utf-8")
+        (storage / "lovelace.list_config").write_text(
+            json.dumps({"data": {"config": []}}), encoding="utf-8"
+        )
+        (storage / "lovelace.non_object").write_text("[]", encoding="utf-8")
+
+        records, complete = _collect_storage_dashboards(str(tmp_path))
+
+        assert records == []
+        assert complete is False
+
+    def test_dashboard_storage_read_bypasses_cache(self, tmp_path):
+        from tools.composite import _read_dashboard_storage
+        from tools.utils import load_registry
+
+        storage = tmp_path / ".storage"
+        storage.mkdir()
+        path = storage / "lovelace.office"
+        path.write_text(json.dumps({"data": {"config": {"entity": "light.old"}}}), encoding="utf-8")
+        assert load_registry("lovelace.office", str(tmp_path))["data"]["config"] == {
+            "entity": "light.old"
+        }
+        path.write_text(json.dumps({"data": {"config": {"entity": "light.new"}}}), encoding="utf-8")
+
+        data, readable = _read_dashboard_storage("lovelace.office", str(tmp_path))
+
+        assert readable is True
+        assert data["data"]["config"] == {"entity": "light.new"}
+
+    def test_storage_dashboard_collection_bypasses_cache(self, tmp_path):
+        from tools.composite import _collect_storage_dashboards
+        from tools.utils import load_registry
+
+        storage = tmp_path / ".storage"
+        storage.mkdir()
+        path = storage / "lovelace.office"
+        path.write_text(json.dumps({"data": {"config": {"entity": "light.old"}}}), encoding="utf-8")
+        assert load_registry("lovelace.office", str(tmp_path))["data"]["config"] == {
+            "entity": "light.old"
+        }
+        path.write_text(json.dumps({"data": {"config": {"entity": "light.new"}}}), encoding="utf-8")
+
+        records, complete = _collect_storage_dashboards(str(tmp_path))
+
+        assert complete is True
+        assert records == [{"entity": "light.new"}]
+
     def test_unresolved_blueprint_input_is_detected(self):
         from tools.composite import _has_unresolved_input
 
@@ -4664,6 +5564,79 @@ class TestAuditCoverageHelpers:
             assert node["left"] is node["right"]
             node = node["left"]
         assert node == {"entity_id": "light.living_room"}
+
+    def test_cached_include_resolution_uses_lexical_directory_context(self, tmp_path):
+        from tools.composite import _resolve_package_data
+
+        shared = tmp_path / "shared"
+        shared.mkdir()
+        (shared / "room.yaml").write_text("automation: !include child.yaml\n", encoding="utf-8")
+        for directory, entity_id in (("one", "light.office"), ("two", "light.hallway")):
+            alias_dir = tmp_path / directory
+            alias_dir.mkdir()
+            (alias_dir / "room.yaml").symlink_to(shared / "room.yaml")
+            (alias_dir / "child.yaml").write_text(
+                yaml.dump([{"id": directory, "entity_id": entity_id}]), encoding="utf-8"
+            )
+
+        resolved, complete = _resolve_package_data(
+            [
+                HomeAssistantTag("include", "one/room.yaml"),
+                HomeAssistantTag("include", "two/room.yaml"),
+            ],
+            tmp_path,
+            tmp_path,
+            set(),
+            0,
+            source_cache={},
+        )
+
+        assert complete is True
+        assert resolved == [
+            {"automation": [{"id": "one", "entity_id": "light.office"}]},
+            {"automation": [{"id": "two", "entity_id": "light.hallway"}]},
+        ]
+
+    @pytest.mark.parametrize("deep_first", [False, True])
+    def test_cached_include_resolution_respects_depth_and_ancestry(self, tmp_path, deep_first):
+        from tools import composite
+        from tools.composite import (
+            _MAX_PACKAGE_INCLUDE_DEPTH,
+            _resolve_package_data,
+            _ResolveBudget,
+        )
+
+        (tmp_path / "child.yaml").write_text("value: child\n", encoding="utf-8")
+        shared = {"child": HomeAssistantTag("include", "child.yaml")}
+        cache: dict[Path, object] = {}
+        budget = _ResolveBudget()
+
+        def resolve(depth, seen):
+            return _resolve_package_data(
+                shared,
+                tmp_path,
+                tmp_path,
+                seen,
+                depth,
+                budget=budget,
+                source_cache=cache,
+            )
+
+        if deep_first:
+            deep, deep_complete = resolve(_MAX_PACKAGE_INCLUDE_DEPTH - 1, set())
+            shallow, shallow_complete = resolve(0, set())
+        else:
+            shallow, shallow_complete = resolve(0, set())
+            deep, deep_complete = resolve(_MAX_PACKAGE_INCLUDE_DEPTH - 1, set())
+
+        assert shallow == {"child": {"value": "child"}}
+        assert shallow_complete is True
+        assert deep is composite._CYCLIC_COLLECTION
+        assert deep_complete is False
+
+        blocked, blocked_complete = resolve(0, {(tmp_path / "child.yaml").resolve()})
+        assert blocked == {"child": HomeAssistantTag("include", "child.yaml")}
+        assert blocked_complete is False
 
     def test_template_include_does_not_expand_shared_aliases(self, tmp_path):
         from tools.composite import _collect_template_records
@@ -4856,7 +5829,13 @@ class TestAuditCoverageHelpers:
                 "tools.composite.make_ha_request",
                 return_value={
                     "success": True,
-                    "data": [{"entity_id": "automation.idle", "state": "on", "attributes": {}}],
+                    "data": [
+                        {
+                            "entity_id": "automation.idle",
+                            "state": "on",
+                            "attributes": {"last_triggered": None},
+                        }
+                    ],
                 },
             ),
             patch("tools.composite._load_automations", return_value=([], None)),
