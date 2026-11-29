@@ -20,6 +20,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Orphan-audit results include a deterministic source generation and an explicit `deletion_authorization: DENIED` receipt; neither candidate nor evidenced findings grant cleanup authority.
 
 ### Fixed
+- Execution trace evidence now shares the invocation deadline across connection setup, blocking frame sends, authentication, and all WebSocket reads, reports `DEADLINE_EXCEEDED` distinctly, rejects malformed UTC normalization and non-string domains, fails closed on trace identity conflicts, and reports credential authentication without claiming the handshake proves token class.
+- Execution trace evidence uses Home Assistant's official `get_config` WebSocket command and includes a sanitized real-HA cassette covering administrator trace reads, stable replay, and non-administrator denial.
+- Hostname resolution releases the same bounded semaphore it acquired, preventing resolver work that outlives its caller from corrupting another request's capacity accounting.
 - Template coverage resolves bounded nested `!include` and directory include forms, including `!include_dir_merge_list`, and reports inaccessible or unsupported required sources as insufficient coverage instead of a completed scan.
 - Source generation hashing, include resolution, and every static reference walk handle cyclic and shared YAML aliases by visiting each node once rather than expanding alias trees. Include resolution is additionally bounded by a per-source container budget and reports incomplete coverage when the budget runs out. The source generation digest tags each node with its kind, so an empty mapping, an empty sequence, and an equal-looking scalar never share a digest.
 

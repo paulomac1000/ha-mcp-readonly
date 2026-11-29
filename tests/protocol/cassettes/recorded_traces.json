@@ -1,0 +1,163 @@
+{
+  "provenance": {
+    "source": "real Home Assistant OS 18.4 Supervisor lab",
+    "ha_version": "2026.11.3",
+    "recorded_at": "2026-11-28T22:05:59.042251+00:00",
+    "sanitization": "Synthetic lab automation only. Tokens, passwords, user records, network addresses, production data, and the triggering user_id were removed. The recorded command shapes and trace evidence are preserved."
+  },
+  "websocket": {
+    "get_config": {
+      "allowlist_external_dirs": ["/config/www", "/media"],
+      "allowlist_external_urls": [],
+      "components": ["automation", "config", "default_config", "frontend", "homeassistant", "http", "logger", "onboarding", "recorder", "script", "trace", "websocket_api"],
+      "config_dir": "/config",
+      "config_source": "default",
+      "country": null,
+      "currency": "EUR",
+      "debug": false,
+      "elevation": 0,
+      "external_url": null,
+      "internal_url": null,
+      "language": "en",
+      "latitude": 0,
+      "location_name": "Home",
+      "logging": {"log_file_disabled_reason": null},
+      "longitude": 0,
+      "radius": 100,
+      "recovery_mode": false,
+      "safe_mode": false,
+      "state": "RUNNING",
+      "time_zone": "UTC",
+      "unit_system": {
+        "accumulated_precipitation": "mm",
+        "area": "m²",
+        "length": "km",
+        "mass": "g",
+        "pressure": "Pa",
+        "temperature": "°C",
+        "volume": "L",
+        "wind_speed": "m/s"
+      },
+      "version": "2026.11.3",
+      "whitelist_external_dirs": ["/config/www", "/media"]
+    },
+    "trace/list": [
+      {
+        "domain": "automation",
+        "error": "Action logger.log not found",
+        "item_id": "lab_qualification_automation",
+        "last_step": "action/0",
+        "run_id": "6993d4f9df3ce854d6d2ffde68d00c95",
+        "script_execution": "error",
+        "state": "stopped",
+        "timestamp": {
+          "finish": "2026-11-28T22:05:58.996032+00:00",
+          "start": "2026-11-28T22:05:58.992694+00:00"
+        },
+        "trigger": "event 'lab_qualification_event'"
+      }
+    ],
+    "trace/get": {
+      "blueprint_inputs": null,
+      "config": {
+        "actions": [{"action": "logger.log", "data": {"message": "lab qualification executed"}}],
+        "alias": "Lab qualification automation",
+        "conditions": [],
+        "description": "Synthetic automation for read-only trace qualification",
+        "id": "lab_qualification_automation",
+        "triggers": [{"event_type": "lab_qualification_event", "trigger": "event"}]
+      },
+      "context": {
+        "id": "01M8J335AG4N71DHX1N1WRC4R9",
+        "parent_id": "01M8J335AGYR4MB6A8WQWWQKCT",
+        "user_id": null
+      },
+      "domain": "automation",
+      "error": "Action logger.log not found",
+      "item_id": "lab_qualification_automation",
+      "last_step": "action/0",
+      "run_id": "6993d4f9df3ce854d6d2ffde68d00c95",
+      "script_execution": "error",
+      "state": "stopped",
+      "timestamp": {
+        "finish": "2026-11-28T22:05:58.996032+00:00",
+        "start": "2026-11-28T22:05:58.992694+00:00"
+      },
+      "trace": {
+        "action/0": [
+          {
+            "changed_variables": {
+              "context": {
+                "id": "01M8J335AG4N71DHX1N1WRC4R9",
+                "parent_id": "01M8J335AGYR4MB6A8WQWWQKCT",
+                "user_id": null
+              }
+            },
+            "error": "Action logger.log not found",
+            "path": "action/0",
+            "result": {
+              "params": {
+                "domain": "logger",
+                "service": "log",
+                "service_data": {"message": "lab qualification executed"},
+                "target": {}
+              },
+              "running_script": false
+            },
+            "timestamp": "2026-11-28T22:05:58.993414+00:00"
+          }
+        ],
+        "trigger/0": [
+          {
+            "changed_variables": {
+              "this": {
+                "attributes": {
+                  "current": 0,
+                  "friendly_name": "Lab qualification automation",
+                  "id": "lab_qualification_automation",
+                  "last_triggered": null,
+                  "mode": "single"
+                },
+                "context": {
+                  "id": "01M8J2X29Q6RCJAPV6TS3YGPHB",
+                  "parent_id": null,
+                  "user_id": null
+                },
+                "entity_id": "automation.lab_qualification_automation",
+                "last_changed": "2026-11-28T22:02:39.287773+00:00",
+                "last_reported": "2026-11-28T22:02:39.288018+00:00",
+                "last_updated": "2026-11-28T22:02:39.287773+00:00",
+                "state": "on"
+              },
+              "trigger": {
+                "alias": null,
+                "description": "event 'lab_qualification_event'",
+                "event": {
+                  "context": {
+                    "id": "01M8J335AGYR4MB6A8WQWWQKCT",
+                    "parent_id": null,
+                    "user_id": null
+                  },
+                  "data": {},
+                  "event_type": "lab_qualification_event",
+                  "origin": "LOCAL",
+                  "time_fired": "2026-11-28T22:05:58.992358+00:00"
+                },
+                "id": "0",
+                "idx": "0",
+                "platform": "event"
+              }
+            },
+            "path": "trigger/0",
+            "timestamp": "2026-11-28T22:05:58.992880+00:00"
+          }
+        ]
+      },
+      "trigger": "event 'lab_qualification_event'"
+    },
+    "nonadmin_trace/list": {
+      "code": "unauthorized",
+      "message": "Unauthorized"
+    }
+  }
+}
