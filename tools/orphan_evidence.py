@@ -48,7 +48,12 @@ _OWNER_ABSENT_API_STATES = frozenset(
 _PROMOTION_BLOCKING_REASONS = frozenset(
     {
         "RUNTIME_ENTITY_PRESENT",
+        "RUNTIME_STATE_ID_UNKNOWN",
         "SOURCE_DEFINITION_PRESENT",
+        "CONFIG_ENTRY_API_UNAVAILABLE",
+        "CONFIG_ENTRY_API_DEGRADED",
+        "OWNER_DISABLED_STATUS_UNKNOWN",
+        "OWNER_CONFIG_ENTRY_STATE_UNKNOWN",
         "OWNER_CONFIG_ENTRY_FAILED_UNLOAD",
         "OWNER_CONFIG_ENTRY_SETUP_RETRY",
         "OWNER_CONFIG_ENTRY_SETUP_IN_PROGRESS",
@@ -80,22 +85,36 @@ class RuntimeEvidence:
         disabled_owner_ids: Config entry ids recorded as disabled. A disabled
             owner still exists, so nothing observed about it is evidence.
         disabled_owners_known: Whether the registry that records disabled
-            config entries could be read.
+            config entries could be read. Used when per-owner status is absent.
+        disabled_owner_ids_known: Owner ids with a usable enabled-or-disabled
+            registry record. When set, it takes precedence over the global flag.
         states_complete: Whether every row of the states response was usable.
             Rows that had to be discarded may have held the entity.
+        unknown_state_ids: Entity ids whose rows were malformed or conflicting.
+            These ids cannot support absence or restored-state evidence.
     """
 
     states: Mapping[str, Mapping[str, Any]] | None
     defined_ids: Mapping[str, frozenset[str]]
     disabled_owner_ids: frozenset[str] = frozenset()
     disabled_owners_known: bool = True
+    disabled_owner_ids_known: frozenset[str] | None = None
     states_complete: bool = True
+    unknown_state_ids: frozenset[str] = frozenset()
 
 
 def source_coverage_complete(
     coverage: Mapping[str, str], dynamic_unresolved: Sequence[str]
 ) -> bool:
-    """Return True only when every required source was actually checked."""
+    """Return True only when every required source was actually checked.
+
+    Args:
+        coverage: Per-source scan status.
+        dynamic_unresolved: Entity ids that only dynamic references could resolve.
+
+    Returns:
+        Whether no source or dynamic-reference gap remains.
+    """
     if dynamic_unresolved:
         return False
     return all(status in _COMPLETE_SOURCE_STATUSES for status in coverage.values())
@@ -105,7 +124,15 @@ def resolve_owner_identity(
     entity: Mapping[str, Any],
     devices_by_id: Mapping[str, Mapping[str, Any]],
 ) -> OwnerIdentity:
-    """Resolve positive owner identity without inferring runtime lifecycle."""
+    """Resolve positive owner identity without inferring runtime lifecycle.
+
+    Args:
+        entity: Entity registry entry.
+        devices_by_id: Device registry entries keyed by device id.
+
+    Returns:
+        The supported owner identity, or an unattributed identity.
+    """
     config_entry_id = entity.get("config_entry_id")
     if isinstance(config_entry_id, str) and config_entry_id:
         return OwnerIdentity(
@@ -122,7 +149,11 @@ def resolve_owner_identity(
             entries = device.get("config_entries")
             if isinstance(entries, list):
                 valid = sorted({value for value in entries if isinstance(value, str) and value})
-                if len(valid) == 1:
+                if (
+                    entries
+                    and all(isinstance(value, str) and value for value in entries)
+                    and len(valid) == 1
+                ):
                     return OwnerIdentity(
                         kind="device_config_entry",
                         owner_id=valid[0],
@@ -205,13 +236,22 @@ def classify_registry_entity(
         return REGISTRY_ORPHAN_CANDIDATE, owner, ["ENTITY_DISABLED"]
 
     disabled_owner_ids = runtime.disabled_owner_ids if runtime is not None else frozenset()
-    disabled_owners_known = runtime.disabled_owners_known if runtime is not None else True
+    if runtime is not None and runtime.disabled_owner_ids_known is not None:
+        disabled_owners_known = (
+            owner.config_entry_id in runtime.disabled_owner_ids_known
+            if owner.config_entry_id is not None
+            else False
+        )
+    else:
+        disabled_owners_known = runtime.disabled_owners_known if runtime is not None else True
 
     stale: list[str] = []
     gaps: list[str] = []
     state: Mapping[str, Any] | None = None
     state_known = False
-    if runtime is not None and runtime.states is not None:
+    if runtime is not None and entity_id in runtime.unknown_state_ids:
+        gaps.append("RUNTIME_STATE_ID_UNKNOWN")
+    elif runtime is not None and runtime.states is not None:
         state = runtime.states.get(entity_id)
         if isinstance(state, Mapping):
             state_known = True
@@ -245,6 +285,8 @@ def classify_registry_entity(
     if owner.config_entry_id is not None:
         if entry_states is None:
             gaps.append("CONFIG_ENTRY_API_UNAVAILABLE")
+        elif not entry_states_complete:
+            gaps.append("CONFIG_ENTRY_API_DEGRADED")
         else:
             owner_state = entry_states.get(owner.config_entry_id)
             if owner_state in _OWNER_ABSENT_API_STATES:
@@ -261,8 +303,16 @@ def classify_registry_entity(
                     stale.append("OWNER_CONFIG_ENTRY_ABSENT")
                 # Otherwise the runtime has the object or could not be read:
                 # the missing API row alone is not evidence.
-            else:
+            elif owner_state in {
+                "loaded",
+                "failed_unload",
+                "setup_retry",
+                "setup_in_progress",
+                "unload_in_progress",
+            }:
                 gaps.append(f"OWNER_CONFIG_ENTRY_{owner_state.upper()}")
+            else:
+                gaps.append("OWNER_CONFIG_ENTRY_STATE_UNKNOWN")
 
     if owner.config_entry_id is not None and owner.config_entry_id in disabled_owner_ids:
         return REGISTRY_ORPHAN_CANDIDATE, owner, ["OWNER_CONFIG_ENTRY_DISABLED"]
@@ -276,6 +326,15 @@ def classify_registry_entity(
 
 
 def stable_finding_id(finding_class: str, subject: str, owner_id: str) -> str:
-    """Build a finding identity scoped to subject and owner, not config path."""
+    """Build a finding identity scoped to subject and owner, not config path.
+
+    Args:
+        finding_class: Classification attached to the finding.
+        subject: Entity or source identifier.
+        owner_id: Resolved owner identifier.
+
+    Returns:
+        A stable SHA-256 finding identifier.
+    """
     payload = f"{finding_class}\0{subject}\0{owner_id}".encode()
     return hashlib.sha256(payload).hexdigest()

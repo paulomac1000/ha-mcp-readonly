@@ -6,6 +6,7 @@ from tools.orphan_evidence import (
     REGISTRY_ORPHAN_EVIDENCED,
     RuntimeEvidence,
     classify_registry_entity,
+    resolve_owner_identity,
     source_coverage_complete,
     stable_finding_id,
 )
@@ -365,3 +366,113 @@ def test_unknown_disabled_status_blocks_not_loaded_evidence():
     finding, _owner, reasons = classify(entity, {"entry_off": "setup_error"}, runtime)
     assert finding == REGISTRY_ORPHAN_EVIDENCED
     assert reasons == ["OWNER_CONFIG_ENTRY_SETUP_ERROR"]
+
+
+def test_restored_entity_with_unknown_disabled_owner_stays_candidate():
+    entity = {"entity_id": "sensor.dormant", "config_entry_id": "entry_off"}
+    runtime = RuntimeEvidence(
+        states={"sensor.dormant": {"attributes": {"restored": True}}},
+        defined_ids={},
+        disabled_owners_known=False,
+    )
+
+    finding, _owner, reasons = classify(entity, {"entry_off": "not_loaded"}, runtime)
+
+    assert finding == REGISTRY_ORPHAN_CANDIDATE
+    assert reasons == ["ENTITY_RESTORED_BY_RUNTIME", "OWNER_DISABLED_STATUS_UNKNOWN"]
+
+
+def test_restored_entity_with_unavailable_owner_api_stays_candidate():
+    entity = {"entity_id": "sensor.zombie", "config_entry_id": "entry_unknown"}
+    runtime = RuntimeEvidence(
+        states={"sensor.zombie": {"attributes": {"restored": True}}},
+        defined_ids={},
+    )
+
+    finding, _owner, reasons = classify(entity, None, runtime)
+
+    assert finding == REGISTRY_ORPHAN_CANDIDATE
+    assert reasons == ["ENTITY_RESTORED_BY_RUNTIME", "CONFIG_ENTRY_API_UNAVAILABLE"]
+
+
+def test_restored_entity_omitted_from_degraded_owner_read_stays_candidate():
+    entity = {"entity_id": "sensor.zombie", "config_entry_id": "entry_unknown"}
+    runtime = RuntimeEvidence(
+        states={"sensor.zombie": {"attributes": {"restored": True}}},
+        defined_ids={},
+    )
+
+    finding, _owner, reasons = classify(entity, {}, runtime, entry_states_complete=False)
+
+    assert finding == REGISTRY_ORPHAN_CANDIDATE
+    assert reasons == ["ENTITY_RESTORED_BY_RUNTIME", "CONFIG_ENTRY_API_DEGRADED"]
+
+
+def test_unknown_state_id_blocks_positive_owner_evidence():
+    entity = {"entity_id": "sensor.unknown", "config_entry_id": "entry_failed"}
+    runtime = RuntimeEvidence(
+        states={},
+        defined_ids={},
+        states_complete=False,
+        unknown_state_ids=frozenset({"sensor.unknown"}),
+    )
+
+    finding, _owner, reasons = classify(entity, {"entry_failed": "setup_error"}, runtime)
+
+    assert finding == REGISTRY_ORPHAN_CANDIDATE
+    assert reasons == ["OWNER_CONFIG_ENTRY_SETUP_ERROR", "RUNTIME_STATE_ID_UNKNOWN"]
+
+
+def test_restored_entity_with_conflicting_owner_rows_stays_candidate():
+    entity = {"entity_id": "sensor.zombie", "config_entry_id": "entry_unknown"}
+    runtime = RuntimeEvidence(
+        states={"sensor.zombie": {"attributes": {"restored": True}}},
+        defined_ids={},
+    )
+
+    finding, _owner, reasons = classify(
+        entity,
+        {"entry_unknown": "not_loaded"},
+        runtime,
+        entry_states_complete=False,
+    )
+
+    assert finding == REGISTRY_ORPHAN_CANDIDATE
+    assert reasons == ["ENTITY_RESTORED_BY_RUNTIME", "CONFIG_ENTRY_API_DEGRADED"]
+
+
+def test_restored_entity_with_unknown_owner_state_stays_candidate():
+    entity = {"entity_id": "sensor.zombie", "config_entry_id": "entry_unknown"}
+    runtime = RuntimeEvidence(
+        states={"sensor.zombie": {"attributes": {"restored": True}}},
+        defined_ids={},
+    )
+
+    finding, _owner, reasons = classify(entity, {"entry_unknown": "new_state"}, runtime)
+
+    assert finding == REGISTRY_ORPHAN_CANDIDATE
+    assert reasons == ["ENTITY_RESTORED_BY_RUNTIME", "OWNER_CONFIG_ENTRY_STATE_UNKNOWN"]
+
+
+def test_device_owner_requires_every_config_entry_to_be_usable():
+    entity = {"entity_id": "sensor.shared", "device_id": "device_shared"}
+    devices = {
+        "device_shared": {"config_entries": ["entry_a", None]},
+    }
+
+    owner = resolve_owner_identity(entity, devices)
+
+    assert owner.kind == "unattributed"
+    assert owner.config_entry_id is None
+
+
+def test_device_owner_accepts_a_valid_singleton_config_entry():
+    entity = {"entity_id": "sensor.shared", "device_id": "device_shared"}
+    devices = {
+        "device_shared": {"config_entries": ["entry_a"]},
+    }
+
+    owner = resolve_owner_identity(entity, devices)
+
+    assert owner.kind == "device_config_entry"
+    assert owner.config_entry_id == "entry_a"
