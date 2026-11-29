@@ -293,6 +293,25 @@ def test_live_entity_blocks_promotion_under_a_not_loaded_owner():
     assert reasons == ["OWNER_CONFIG_ENTRY_NOT_LOADED", "RUNTIME_ENTITY_PRESENT"]
 
 
+def test_source_definition_blocks_promotion_under_an_absent_owner():
+    entity = {
+        "entity_id": "automation.defined",
+        "platform": "automation",
+        "unique_id": "auto1",
+        "config_entry_id": "entry_off",
+    }
+    runtime = RuntimeEvidence(states={}, defined_ids={"automation": frozenset({"auto1"})})
+
+    for owner_state in ("not_loaded", "failed"):
+        finding, _owner, reasons = classify(entity, {"entry_off": owner_state}, runtime)
+
+        assert finding == REGISTRY_ORPHAN_CANDIDATE
+        assert reasons == [
+            f"OWNER_CONFIG_ENTRY_{owner_state.upper()}",
+            "SOURCE_DEFINITION_PRESENT",
+        ]
+
+
 def test_transitional_owner_blocks_restored_evidence():
     entity = {"entity_id": "sensor.zombie", "config_entry_id": "entry_retry"}
     runtime = RuntimeEvidence(
