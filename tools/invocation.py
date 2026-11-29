@@ -65,6 +65,11 @@ def set_process_principal(principal: Principal) -> None:
     _current_principal.set(principal)
 
 
+def current_deadline_monotonic() -> float | None:
+    """Return the original absolute invocation deadline, when one is active."""
+    return _current_deadline.get()
+
+
 def remaining_budget_seconds() -> float | None:
     """Return the remaining invocation budget for nested I/O operations."""
     deadline = _current_deadline.get()
