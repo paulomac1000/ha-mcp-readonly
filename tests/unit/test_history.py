@@ -923,6 +923,76 @@ class TestCurrentStateCorrelation:
         assert second["recorder_qualification"]["backend_calls"] == 1
 
     @pytest.mark.asyncio
+    async def test_unchanged_entity_matches_its_baseline(self, mock_mcp, ha_url, ha_token):
+        now = datetime.now(UTC)
+        baseline_only = [
+            [
+                {
+                    "entity_id": "switch.one",
+                    "state": "off",
+                    "last_changed": (now - timedelta(minutes=3)).isoformat(),
+                }
+            ]
+        ]
+
+        data = await self._run(
+            mock_mcp,
+            ha_url,
+            ha_token,
+            _history_and_states(
+                baseline_only,
+                current_states={"switch.one": self._current_state("off")},
+            ),
+        )
+
+        observation = data["current_state"]["entities"][0]
+        assert observation["relation_to_window"] == "MATCHES_BASELINE_BEFORE_WINDOW"
+
+    @pytest.mark.asyncio
+    async def test_no_historical_state_is_explicit(self, mock_mcp, ha_url, ha_token):
+        data = await self._run(
+            mock_mcp,
+            ha_url,
+            ha_token,
+            _history_and_states(
+                [],
+                current_states={"switch.one": self._current_state("on")},
+            ),
+        )
+
+        observation = data["current_state"]["entities"][0]
+        assert observation["relation_to_window"] == "NO_HISTORICAL_STATE"
+
+    @pytest.mark.asyncio
+    async def test_retention_is_partial_when_the_first_sample_is_inside_the_window(
+        self, mock_mcp, ha_url, ha_token
+    ):
+        register_history_tools(mock_mcp, ha_url, ha_token)
+        with patch("tools.history.make_ha_request") as mock_request:
+            mock_request.side_effect = _history_and_states(
+                [
+                    [
+                        {
+                            "entity_id": "switch.one",
+                            "state": "on",
+                            "last_changed": "2026-01-01T00:30:00+00:00",
+                        }
+                    ]
+                ],
+                current_states={},
+            )
+            result = await mock_mcp._tools["get_recent_state_changes"](
+                entity_ids="switch.one",
+                start_utc="2026-01-01T00:00:00+00:00",
+                end_utc="2026-01-01T01:00:00+00:00",
+            )
+
+        data = json.loads(result)
+
+        assert data["covered_utc_window"]["retention_coverage"] == "PARTIAL"
+        assert data["covered_utc_window"]["earliest_sample_utc"] == "2026-01-01T00:30:00+00:00"
+
+    @pytest.mark.asyncio
     async def test_registry_existence_is_reported(self, mock_mcp, ha_url, ha_token, tmp_path):
         storage = tmp_path / ".storage"
         storage.mkdir()

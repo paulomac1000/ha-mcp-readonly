@@ -351,6 +351,7 @@ def _correlate_current_states(
     ha_token: str,
     entity_ids: tuple[str, ...],
     last_observed: dict[str, str],
+    baseline_states: dict[str, str],
     end_time: datetime,
     registry_entities: set[str] | None,
 ) -> tuple[list[dict[str, Any]], bool, int]:
@@ -361,6 +362,9 @@ def _correlate_current_states(
         ha_token: Home Assistant access token.
         entity_ids: Resolved entity selection, already bounded.
         last_observed: Last in-window state per entity from the timeline.
+        baseline_states: Last pre-window state per entity. An entity that did
+            not change inside the window has only this as its historical
+            comparison.
         end_time: Requested UTC window end.
         registry_entities: Entity ids the registry knows, or ``None`` when the
             registry cannot be trusted.
@@ -400,14 +404,22 @@ def _correlate_current_states(
             else None
         )
         last_seen = last_observed.get(entity_id)
+        baseline_seen = baseline_states.get(entity_id)
         if not isinstance(state_value, str) or state_value in {"unavailable", "unknown"}:
             relation = "CURRENTLY_UNAVAILABLE"
         elif last_seen is not None and state_value == last_seen:
             relation = "MATCHES_LAST_OBSERVED_IN_WINDOW"
+        elif last_seen is None and baseline_seen is not None and state_value == baseline_seen:
+            # No in-window change exists, so the pre-window baseline is the
+            # historical state the live state still matches.
+            relation = "MATCHES_BASELINE_BEFORE_WINDOW"
         elif last_changed is not None and last_changed.astimezone(UTC) > end_time:
             relation = "CHANGED_AFTER_WINDOW"
-        else:
+        elif last_seen is not None or baseline_seen is not None:
             relation = "DIFFERS_FROM_LAST_OBSERVED"
+        else:
+            # Without any historical state a difference cannot be claimed.
+            relation = "NO_HISTORICAL_STATE"
         observations.append(
             {
                 "entity_id": entity_id,
@@ -566,6 +578,7 @@ def _do_get_recent_state_changes(
     row_kinds: Counter[str] = Counter()
     original_index = 0
     earliest_sample_utc: datetime | None = None
+    baseline_states: dict[str, str] = {}
 
     for entity_history in history_data:
         if not isinstance(entity_history, list) or not entity_history:
@@ -603,6 +616,7 @@ def _do_get_recent_state_changes(
             if ts < start_time:
                 prev_state = to_state
                 previous_identity = (entity_id, ts.isoformat(), to_state)
+                baseline_states[entity_id] = to_state
                 row_kinds["baseline"] += 1
                 continue
             if ts > end_time:
@@ -684,7 +698,13 @@ def _do_get_recent_state_changes(
         current_state_calls = 0
     else:
         observations, all_observed, current_state_calls = _correlate_current_states(
-            ha_url, ha_token, request_entities, last_observed, end_time, registry_entities
+            ha_url,
+            ha_token,
+            request_entities,
+            last_observed,
+            baseline_states,
+            end_time,
+            registry_entities,
         )
         current_state = {
             "status": "COMPLETE" if all_observed else "PARTIAL",
@@ -748,7 +768,7 @@ def _do_get_recent_state_changes(
                 "UNKNOWN_NO_SAMPLES"
                 if earliest_sample_utc is None
                 else "COVERS_REQUESTED_WINDOW"
-                if row_kinds.get("baseline", 0) > 0
+                if earliest_sample_utc <= start_time
                 else "PARTIAL"
             ),
             "earliest_sample_utc": earliest_sample_utc.isoformat() if earliest_sample_utc else None,
