@@ -9,6 +9,7 @@ Provides tools for analyzing entity history:
 import hashlib
 import json
 import logging
+import re
 from collections import Counter, defaultdict
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -33,6 +34,10 @@ from tools.utils import (
 _logger = logging.getLogger(__name__)
 
 TOOLS_VERSION = "1.0.0"
+
+# Entity ids are interpolated into an authenticated /api/states/<id> path, so
+# only Home Assistant's lowercase domain.object_id shape may be fetched live.
+_LIVE_ENTITY_ID = re.compile(r"^[a-z0-9_]+\.[a-z0-9_]+$")
 
 # =============================================================================
 # CONFIG
@@ -375,7 +380,27 @@ def _correlate_current_states(
     """
     observations: list[dict[str, Any]] = []
     all_observed = True
+
+    def registry_view(entity_id: str) -> str | None:
+        if registry_entities is None:
+            return None
+        return "EXISTS_IN_REGISTRY" if entity_id in registry_entities else "NOT_IN_REGISTRY"
+
     for entity_id in entity_ids:
+        if not _LIVE_ENTITY_ID.fullmatch(entity_id):
+            # The id is interpolated into the state path; an id outside the
+            # Home Assistant shape is never fetched live.
+            all_observed = False
+            observations.append(
+                {
+                    "entity_id": entity_id,
+                    "observation": "INVALID_ENTITY_ID",
+                    "state": None,
+                    "relation_to_window": None,
+                    "registry": registry_view(entity_id),
+                }
+            )
+            continue
         result = make_ha_request(ha_url, ha_token, f"/api/states/{entity_id}")
         if not result.get("success") or not isinstance(result.get("data"), dict):
             all_observed = False
@@ -385,19 +410,28 @@ def _correlate_current_states(
                     "observation": "CURRENT_STATE_UNAVAILABLE",
                     "state": None,
                     "relation_to_window": None,
-                    "registry": (
-                        "EXISTS_IN_REGISTRY"
-                        if registry_entities is not None and entity_id in registry_entities
-                        else "NOT_IN_REGISTRY"
-                        if registry_entities is not None
-                        else None
-                    ),
+                    "registry": registry_view(entity_id),
                     "error_code": result.get("error_code"),
                 }
             )
             continue
         row = result["data"]
         state_value = row.get("state")
+        if row.get("entity_id") != entity_id or not isinstance(state_value, str):
+            # A malformed or misbound payload is not an observation of this
+            # entity and cannot stand in for its absence or presence.
+            all_observed = False
+            observations.append(
+                {
+                    "entity_id": entity_id,
+                    "observation": "CURRENT_STATE_UNAVAILABLE",
+                    "state": None,
+                    "relation_to_window": None,
+                    "registry": registry_view(entity_id),
+                    "reason": "MALFORMED_STATE_ROW",
+                }
+            )
+            continue
         last_changed = (
             _parse_timestamp(row.get("last_changed"))
             if isinstance(row.get("last_changed"), str)
@@ -405,7 +439,7 @@ def _correlate_current_states(
         )
         last_seen = last_observed.get(entity_id)
         baseline_seen = baseline_states.get(entity_id)
-        if not isinstance(state_value, str) or state_value in {"unavailable", "unknown"}:
+        if state_value in {"unavailable", "unknown"}:
             relation = "CURRENTLY_UNAVAILABLE"
         elif last_seen is not None and state_value == last_seen:
             relation = "MATCHES_LAST_OBSERVED_IN_WINDOW"
@@ -429,13 +463,7 @@ def _correlate_current_states(
                 "last_updated": row.get("last_updated"),
                 "last_reported": row.get("last_reported"),
                 "relation_to_window": relation,
-                "registry": (
-                    "EXISTS_IN_REGISTRY"
-                    if registry_entities is not None and entity_id in registry_entities
-                    else "NOT_IN_REGISTRY"
-                    if registry_entities is not None
-                    else None
-                ),
+                "registry": registry_view(entity_id),
             }
         )
     return observations, all_observed, len(entity_ids)
@@ -579,6 +607,10 @@ def _do_get_recent_state_changes(
     original_index = 0
     earliest_sample_utc: datetime | None = None
     baseline_states: dict[str, str] = {}
+    # Per-entity last in-window state, tracked during chronological
+    # reconstruction so equal timestamps follow source order rather than the
+    # descending display sort.
+    last_observed: dict[str, str] = {}
 
     for entity_history in history_data:
         if not isinstance(entity_history, list) or not entity_history:
@@ -643,6 +675,7 @@ def _do_get_recent_state_changes(
             original_index += 1
             entity_counts[entity_id] += 1
             row_kinds[row_kind] += 1
+            last_observed[entity_id] = to_state
             prev_state = to_state
             previous_identity = identity
 
@@ -669,18 +702,19 @@ def _do_get_recent_state_changes(
         return _error_response(
             f"Resolved history selection exceeds the {MAX_CURSOR_ENTITIES}-entity backend bound"
         )
-
-    # changes_list is sorted newest-first, so the first row seen per entity is
-    # its last observed in-window state.
-    last_observed: dict[str, str] = {}
-    for change in changes_list:
-        last_observed.setdefault(change["entity_id"], change["to_state"])
-
-    registry_status, registry_entities = _entity_registry_view(config_path)
+    # Live lookups follow the domain filter even when an explicit entity
+    # selection conflicts with it; the frozen cursor request is unchanged.
+    live_entities = tuple(
+        entity_id
+        for entity_id in request_entities
+        if not domain_list or entity_id.split(".", 1)[0] in domain_list
+    )
 
     if cursor is not None:
-        # Continuation pages only re-slice the frozen timeline; current state
-        # is live and would make pages non-comparable.
+        # Continuation pages only re-slice the frozen timeline; live reads
+        # would make pages non-comparable.
+        registry_status = "NOT_QUERIED"
+        registry_entities = None
         current_state: dict[str, Any] = {
             "status": "NOT_QUERIED",
             "reason": "CONTINUATION_PAGE",
@@ -688,29 +722,33 @@ def _do_get_recent_state_changes(
             "entities": [],
         }
         current_state_calls = 0
-    elif not request_entities:
-        current_state = {
-            "status": "NOT_QUERIED",
-            "reason": "NO_RESOLVED_ENTITIES",
-            "observed_at_utc": None,
-            "entities": [],
-        }
-        current_state_calls = 0
     else:
-        observations, all_observed, current_state_calls = _correlate_current_states(
-            ha_url,
-            ha_token,
-            request_entities,
-            last_observed,
-            baseline_states,
-            end_time,
-            registry_entities,
-        )
-        current_state = {
-            "status": "COMPLETE" if all_observed else "PARTIAL",
-            "observed_at_utc": datetime.now(UTC).isoformat(),
-            "entities": observations,
-        }
+        registry_status, registry_entities = _entity_registry_view(config_path)
+        if not live_entities:
+            current_state = {
+                "status": "NOT_QUERIED",
+                "reason": (
+                    "NO_RESOLVED_ENTITIES" if not request_entities else "EXCLUDED_BY_DOMAIN_FILTER"
+                ),
+                "observed_at_utc": None,
+                "entities": [],
+            }
+            current_state_calls = 0
+        else:
+            observations, all_observed, current_state_calls = _correlate_current_states(
+                ha_url,
+                ha_token,
+                live_entities,
+                last_observed,
+                baseline_states,
+                end_time,
+                registry_entities,
+            )
+            current_state = {
+                "status": "COMPLETE" if all_observed else "PARTIAL",
+                "observed_at_utc": datetime.now(UTC).isoformat(),
+                "entities": observations,
+            }
 
     request = HistoryCursorRequest(
         entity_ids=request_entities,
