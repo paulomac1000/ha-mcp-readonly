@@ -465,25 +465,6 @@ def load_registry(
     return load_registry_with_status(registry_name, config_path, use_cache=use_cache)[0]
 
 
-def registry_read_succeeded(registry_name: str, config_path: str | None) -> bool:
-    """Return whether a registry file could be read as JSON, without caching."""
-    if registry_name in BLOCKED_REGISTRIES or any(
-        registry_name.startswith(prefix) for prefix in ("auth_provider.",)
-    ):
-        return True
-    if config_path is None:
-        return True
-    path = Path(config_path) / ".storage" / registry_name
-    if not path.exists():
-        return True
-    try:
-        with path.open(encoding="utf-8") as fh:
-            json.load(fh)
-    except (OSError, UnicodeError, json.JSONDecodeError, KeyError):
-        return False
-    return True
-
-
 def load_registry_with_status(
     registry_name: str,
     config_path: str | None,
@@ -503,7 +484,9 @@ def load_registry_with_status(
         return RegistryPayload(), True
 
     if config_path is None:
-        return RegistryPayload(), True
+        payload = RegistryPayload()
+        payload.present = False
+        return payload, True
 
     cache_key = f"{config_path}/{registry_name}"
     now = time.time()
@@ -526,6 +509,14 @@ def load_registry_with_status(
 
         with open(path, encoding="utf-8") as fh:
             data = json.load(fh)
+
+        if not isinstance(data, dict):
+            # A registry is a JSON object. Anything else is a malformed source
+            # and must not be mistaken for a valid empty registry.
+            logger.warning(f"Registry {registry_name} is not a JSON object")
+            payload = RegistryPayload()
+            payload.readable = False
+            return payload, False
 
         payload = RegistryPayload(data)
         payload.readable = True

@@ -459,6 +459,91 @@ class TestGetRegistryCacheStats:
         assert stats["hit_rate_percent"] == 0.0
 
 
+class TestRegistryPayloadStatus:
+    """The read status travels with the same payload that carries the data."""
+
+    @staticmethod
+    def _write(tmp_path, name, content):
+        storage = tmp_path / ".storage"
+        storage.mkdir(exist_ok=True)
+        path = storage / name
+        if isinstance(content, bytes):
+            path.write_bytes(content)
+        else:
+            path.write_text(content, encoding="utf-8")
+        return path
+
+    def test_absent_source_is_not_present_and_is_not_cached(self, tmp_path):
+        from tools.utils import load_registry_with_status
+
+        payload, readable = load_registry_with_status("core.entity_registry", str(tmp_path))
+
+        assert readable is True
+        assert payload == {}
+        assert payload.present is False
+        assert payload.readable is True
+
+        self._write(tmp_path, "core.entity_registry", '{"data": {"entities": []}}')
+        payload, readable = load_registry_with_status("core.entity_registry", str(tmp_path))
+
+        assert readable is True
+        assert payload.present is True
+        assert payload.readable is True
+        assert payload == {"data": {"entities": []}}
+
+    def test_unreadable_source_is_not_cached(self, tmp_path):
+        from tools.utils import load_registry_with_status
+
+        path = self._write(tmp_path, "core.entity_registry", b'{"data": "\xff"}')
+        payload, readable = load_registry_with_status("core.entity_registry", str(tmp_path))
+
+        assert readable is False
+        assert payload == {}
+        assert payload.readable is False
+
+        path.write_text('{"data": {"entities": []}}', encoding="utf-8")
+        payload, readable = load_registry_with_status("core.entity_registry", str(tmp_path))
+
+        assert readable is True
+        assert payload == {"data": {"entities": []}}
+
+    @pytest.mark.parametrize(
+        "document",
+        ['["not", "an", "object"]', "null", '[["data", {"entities": []}]]'],
+    )
+    def test_non_object_document_is_unreadable(self, tmp_path, document):
+        from tools.utils import load_registry_with_status
+
+        self._write(tmp_path, "core.entity_registry", document)
+        payload, readable = load_registry_with_status("core.entity_registry", str(tmp_path))
+
+        assert readable is False
+        assert payload == {}
+        assert payload.readable is False
+
+    def test_missing_config_path_has_no_source(self):
+        from tools.utils import load_registry_with_status
+
+        payload, readable = load_registry_with_status("core.entity_registry", None)
+
+        assert readable is True
+        assert payload == {}
+        assert payload.present is False
+
+    def test_cached_payload_keeps_its_read_status(self, tmp_path):
+        from tools.utils import load_registry_with_status
+
+        self._write(tmp_path, "core.entity_registry", '{"data": {"entities": []}}')
+        first, first_readable = load_registry_with_status("core.entity_registry", str(tmp_path))
+        second, second_readable = load_registry_with_status("core.entity_registry", str(tmp_path))
+
+        assert first_readable is True
+        assert second_readable is True
+        assert first.present is True
+        assert first.readable is True
+        assert second is first
+
+
 class TestLoadRegistryErrors:
     """Tests for error paths in load_registry."""
 
