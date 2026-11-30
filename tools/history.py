@@ -454,6 +454,21 @@ def _correlate_current_states(
         last_changed = (
             _parse_timestamp(raw_last_changed) if isinstance(raw_last_changed, str) else None
         )
+        if last_changed is None:
+            # Provenance requires a real, timezone-aware instant; without one
+            # the observation cannot be placed relative to the window.
+            all_observed = False
+            observations.append(
+                {
+                    "entity_id": entity_id,
+                    "observation": "CURRENT_STATE_UNAVAILABLE",
+                    "state": None,
+                    "relation_to_window": None,
+                    "registry": registry_view(entity_id),
+                    "reason": "MALFORMED_STATE_ROW",
+                }
+            )
+            continue
         last_seen = last_observed.get(entity_id)
         baseline_seen = baseline_states.get(entity_id)
         if state_value in {"unavailable", "unknown"}:

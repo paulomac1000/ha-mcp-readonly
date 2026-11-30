@@ -1011,6 +1011,23 @@ class TestCurrentStateCorrelation:
         assert observation["reason"] == "MALFORMED_STATE_ROW"
 
     @pytest.mark.asyncio
+    async def test_unparseable_last_changed_is_malformed(self, mock_mcp, ha_url, ha_token):
+        data = await self._run(
+            mock_mcp,
+            ha_url,
+            ha_token,
+            _history_and_states(
+                self._history(),
+                current_states={"switch.one": self._current_state("on", last_changed="not-a-time")},
+            ),
+        )
+
+        assert data["current_state"]["status"] == "PARTIAL"
+        observation = data["current_state"]["entities"][0]
+        assert observation["observation"] == "CURRENT_STATE_UNAVAILABLE"
+        assert observation["reason"] == "MALFORMED_STATE_ROW"
+
+    @pytest.mark.asyncio
     async def test_misbound_live_state_row_is_not_an_observation(self, mock_mcp, ha_url, ha_token):
         data = await self._run(
             mock_mcp,
