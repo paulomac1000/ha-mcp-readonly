@@ -163,6 +163,44 @@ def _parse_start(value: Any) -> datetime | None:
         return None
 
 
+def _validate_common(
+    domain: Any, item_id: Any, run_id: Any, limit: Any
+) -> tuple[str, str, str | None, int] | str:
+    """Validate the identity and bound fields shared by every trace collection path.
+
+    Args:
+        domain: Requested trace domain.
+        item_id: Requested exact configuration identifier.
+        run_id: Optional exact run identifier.
+        limit: Requested maximum number of runs.
+
+    Returns:
+        Tuple of canonical (domain, item_id, run_id, limit) on success, or a
+        serialized error string.
+    """
+    if not isinstance(domain, str) or domain not in TRACE_DOMAINS:
+        return _error(
+            "INVALID_ARGUMENTS",
+            "domain must be 'automation' or 'script'",
+            suggestion="use domain='automation' or domain='script'",
+        )
+    if not isinstance(item_id, str) or not item_id.strip():
+        return _error("INVALID_ARGUMENTS", "item_id must be a non-empty string")
+    if run_id is not None and (not isinstance(run_id, str) or not run_id.strip()):
+        return _error("INVALID_ARGUMENTS", "run_id must be a non-empty string when provided")
+    if isinstance(limit, bool) or not isinstance(limit, int) or not MIN_LIMIT <= limit <= MAX_LIMIT:
+        return _error(
+            "INVALID_ARGUMENTS",
+            f"limit must be an integer between {MIN_LIMIT} and {MAX_LIMIT}",
+        )
+    return (
+        str(domain),
+        item_id.strip(),
+        run_id.strip() if isinstance(run_id, str) else None,
+        int(limit),
+    )
+
+
 def _validate(
     domain: Any, item_id: Any, run_id: Any, hours: Any, limit: Any
 ) -> tuple[str, str, str | None, int, int] | str:
@@ -179,33 +217,16 @@ def _validate(
         Tuple of canonical (domain, item_id, run_id, hours, limit) on success,
         or a serialized error string.
     """
-    if not isinstance(domain, str) or domain not in TRACE_DOMAINS:
-        return _error(
-            "INVALID_ARGUMENTS",
-            "domain must be 'automation' or 'script'",
-            suggestion="use domain='automation' or domain='script'",
-        )
-    if not isinstance(item_id, str) or not item_id.strip():
-        return _error("INVALID_ARGUMENTS", "item_id must be a non-empty string")
-    if run_id is not None and (not isinstance(run_id, str) or not run_id.strip()):
-        return _error("INVALID_ARGUMENTS", "run_id must be a non-empty string when provided")
+    common = _validate_common(domain, item_id, run_id, limit)
+    if isinstance(common, str):
+        return common
     if isinstance(hours, bool) or not isinstance(hours, int) or not MIN_HOURS <= hours <= MAX_HOURS:
         return _error(
             "INVALID_ARGUMENTS",
             f"hours must be an integer between {MIN_HOURS} and {MAX_HOURS}",
         )
-    if isinstance(limit, bool) or not isinstance(limit, int) or not MIN_LIMIT <= limit <= MAX_LIMIT:
-        return _error(
-            "INVALID_ARGUMENTS",
-            f"limit must be an integer between {MIN_LIMIT} and {MAX_LIMIT}",
-        )
-    return (
-        str(domain),
-        item_id.strip(),
-        run_id.strip() if isinstance(run_id, str) else None,
-        int(hours),
-        int(limit),
-    )
+    canonical_domain, canonical_item_id, canonical_run_id, canonical_limit = common
+    return canonical_domain, canonical_item_id, canonical_run_id, int(hours), canonical_limit
 
 
 def _bounded_trigger(trigger: Any) -> Any:
@@ -383,7 +404,6 @@ def _select_runs(
     run_id: str | None,
     domain: str,
     item_id: str,
-    hours: int,
     limit: int,
     window_start: datetime,
     now: datetime,
@@ -400,7 +420,6 @@ def _select_runs(
         run_id: The explicit run identifier when one was requested.
         domain: Canonical trace domain.
         item_id: Exact configuration identifier.
-        hours: Requested lookback window in hours.
         limit: Maximum number of runs to return.
         window_start: Lower bound of the requested window.
         now: Upper bound of the requested window.
@@ -448,7 +467,7 @@ def _select_runs(
     if not selected:
         raise _TraceFailure(
             "TRACE_NOT_RETAINED",
-            f"no {domain} runs for {item_id!r} are retained in the last {hours} hours",
+            f"no {domain} runs for {item_id!r} are retained in the requested window",
             suggestion=(
                 "traces are retained only for recent executions; widen "
                 "the window or trigger the automation once"
@@ -534,7 +553,7 @@ def _build_response(
     domain: str,
     item_id: str,
     run_id: str | None,
-    hours: int,
+    hours: int | None,
     now: datetime,
     window_start: datetime,
     ha_version: str,
@@ -557,6 +576,12 @@ def _build_response(
         for evidence in sanitized_evidence
         if evidence["timestamp"]["start"]
     ]
+    requested_windows: dict[str, Any] = {
+        "start_utc": window_start.isoformat(),
+        "end_utc": now.isoformat(),
+    }
+    if hours is not None:
+        requested_windows["hours"] = hours
     response: dict[str, Any] = {
         "source": {
             "kind": "HA_WEBSOCKET_TRACE_API",
@@ -573,11 +598,7 @@ def _build_response(
         "domain": domain,
         "item_id": item_id,
         "selected_run_ids": [evidence["run_id"] for evidence in sanitized_evidence],
-        "requested_utc_window": {
-            "start_utc": window_start.isoformat(),
-            "end_utc": now.isoformat(),
-            "hours": hours,
-        },
+        "requested_utc_window": requested_windows,
         "covered_utc_window": {
             "start_utc": min(observed_windows) if observed_windows else None,
             "end_utc": max(observed_windows) if observed_windows else None,
@@ -614,6 +635,103 @@ def _build_response(
     return response
 
 
+def collect_execution_evidence(
+    domain: str,
+    item_id: str,
+    run_id: str | None,
+    window_start: datetime,
+    window_end: datetime,
+    limit: int,
+    ha_url: str,
+    ha_token: str,
+) -> dict[str, Any]:
+    """Collect bounded execution evidence for one exact UTC window.
+
+    Shared implementation owner for the public ``hours``-based tool and the
+    history causal timeline. Arguments are canonical: the caller has already
+    validated the identity fields and the bound, and both bounds are
+    timezone-aware. One WebSocket session stays open from authentication
+    through the last ``trace/get`` and is closed on every terminal path.
+
+    Args:
+        domain: Trace domain, 'automation' or 'script'.
+        item_id: Exact configuration identifier.
+        run_id: Optional exact run identifier.
+        window_start: Inclusive lower bound of the requested window.
+        window_end: Inclusive upper bound of the requested window.
+        limit: Maximum number of selected runs, already bounded.
+        ha_url: Home Assistant base URL.
+        ha_token: Administrator long-lived access token.
+
+    Returns:
+        ``{"success": True, "response": response}`` with the value-free
+        projection, or ``{"success": False, "error_code", "message",
+        "suggestion"}`` for a classified failure.
+    """
+    session: HaWebSocketSession | None = None
+    try:
+        session = _open_session(ha_url, ha_token)
+        config_result = session.request("get_config")
+        if (
+            not isinstance(config_result, dict)
+            or not isinstance(config_result.get("version"), str)
+            or not config_result["version"]
+        ):
+            raise _TraceFailure("TRACE_MALFORMED", "get_config returned an unexpected shape")
+        # Home Assistant scopes trace/list to one item; a domain-wide list would let
+        # unrelated automations push the response past the entry bound.
+        trace_list = session.request("trace/list", {"domain": domain, "item_id": item_id})
+        matching = _matching_summaries(trace_list, domain, item_id)
+        selected, runs_in_window = _select_runs(
+            matching, run_id, domain, item_id, limit, window_start, window_end
+        )
+        evidence_items, skipped, returned_in_window = _read_details(
+            session, domain, item_id, run_id, selected
+        )
+        return {
+            "success": True,
+            "response": _build_response(
+                domain=domain,
+                item_id=item_id,
+                run_id=run_id,
+                hours=None,
+                now=window_end,
+                window_start=window_start,
+                ha_version=str(config_result["version"]),
+                runs_in_window=runs_in_window,
+                returned_in_window=returned_in_window,
+                evidence_items=evidence_items,
+                skipped=skipped,
+            ),
+        }
+    except WebSocketTransportError as exc:
+        failure = _transport_failure(exc)
+        return {
+            "success": False,
+            "error_code": failure.code,
+            "message": failure.message,
+            "suggestion": failure.suggestion,
+        }
+    except _TraceFailure as failure:
+        return {
+            "success": False,
+            "error_code": failure.code,
+            "message": failure.message,
+            "suggestion": failure.suggestion,
+        }
+    except Exception as exc:
+        _logger.warning("trace evidence collection failed: %s", type(exc).__name__)
+        return {
+            "success": False,
+            "error_code": "TRACE_UNAVAILABLE",
+            "message": f"trace collection failed: {type(exc).__name__}",
+            "suggestion": None,
+        }
+    finally:
+        if session is not None:
+            session.close()
+
+
 def _do_get_automation_execution_evidence(
     domain: str,
     item_id: str,
@@ -624,9 +742,6 @@ def _do_get_automation_execution_evidence(
     ha_token: str,
 ) -> str:
     """Collect bounded execution evidence for one automation or script item.
-
-    One WebSocket session stays open from authentication through the last
-    ``trace/get`` and is closed on every terminal path.
 
     Args:
         domain: Trace domain, 'automation' or 'script'.
@@ -654,52 +769,18 @@ def _do_get_automation_execution_evidence(
 
     now = _now_utc()
     window_start = now - timedelta(hours=hours)
-    session: HaWebSocketSession | None = None
-    try:
-        session = _open_session(ha_url, ha_token)
-        config_result = session.request("get_config")
-        if (
-            not isinstance(config_result, dict)
-            or not isinstance(config_result.get("version"), str)
-            or not config_result["version"]
-        ):
-            raise _TraceFailure("TRACE_MALFORMED", "get_config returned an unexpected shape")
-        # Home Assistant scopes trace/list to one item; a domain-wide list would let
-        # unrelated automations push the response past the entry bound.
-        trace_list = session.request("trace/list", {"domain": domain, "item_id": item_id})
-        matching = _matching_summaries(trace_list, domain, item_id)
-        selected, runs_in_window = _select_runs(
-            matching, run_id, domain, item_id, hours, limit, window_start, now
+    collected = collect_execution_evidence(
+        domain, item_id, run_id, window_start, now, limit, ha_url, ha_token
+    )
+    if not collected.get("success"):
+        return _error(
+            str(collected.get("error_code")),
+            str(collected.get("message")),
+            suggestion=collected.get("suggestion"),
         )
-        evidence_items, skipped, returned_in_window = _read_details(
-            session, domain, item_id, run_id, selected
-        )
-        return _success_response(
-            _build_response(
-                domain=domain,
-                item_id=item_id,
-                run_id=run_id,
-                hours=hours,
-                now=now,
-                window_start=window_start,
-                ha_version=str(config_result["version"]),
-                runs_in_window=runs_in_window,
-                returned_in_window=returned_in_window,
-                evidence_items=evidence_items,
-                skipped=skipped,
-            )
-        )
-    except WebSocketTransportError as exc:
-        failure = _transport_failure(exc)
-        return _error(failure.code, failure.message, suggestion=failure.suggestion)
-    except _TraceFailure as failure:
-        return _error(failure.code, failure.message, suggestion=failure.suggestion)
-    except Exception as exc:
-        _logger.warning("trace evidence collection failed: %s", type(exc).__name__)
-        return _error("TRACE_UNAVAILABLE", f"trace collection failed: {type(exc).__name__}")
-    finally:
-        if session is not None:
-            session.close()
+    response = collected["response"]
+    response["requested_utc_window"]["hours"] = hours
+    return _success_response(response)
 
 
 def register_traces_tools(mcp: Any, ha_url: str, ha_token: str) -> None:
