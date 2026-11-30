@@ -49,6 +49,7 @@ from tools.orphan_evidence import (
     stable_finding_id,
 )
 from tools.utils import (
+    RegistryPayload,
     _build_history_url,
     _error_response,
     _success_response,
@@ -1819,6 +1820,49 @@ def _resolve_template_section(value: Any, root: Path, seen: set[Path]) -> tuple[
     return [], "FAILED"
 
 
+def _collect_group_records(
+    config_path: str,
+    configuration: dict[str, Any] | None,
+    source_cache: dict[Path, Any] | None = None,
+) -> tuple[list[Any], str]:
+    """Collect root group declarations and their referenced entities.
+
+    Args:
+        config_path: Home Assistant configuration directory.
+        configuration: Parsed ``configuration.yaml`` content.
+        source_cache: Per-audit cache shared by include resolution.
+
+    Returns:
+        The group records and the coverage status of their source. Absent group
+        configuration is ``NOT_PRESENT`` and does not reduce coverage.
+    """
+    sections = _labeled_configuration_values(configuration, "group")
+    if not sections:
+        return [], "NOT_PRESENT"
+    root = Path(config_path).resolve()
+    records: list[Any] = []
+    complete = True
+    for value in sections:
+        resolved, resolved_complete = _resolve_package_data(
+            value,
+            root,
+            root,
+            {(root / "configuration.yaml").resolve()},
+            0,
+            source_cache=source_cache,
+        )
+        complete = complete and resolved_complete
+        if isinstance(resolved, dict):
+            records.append(resolved)
+        elif isinstance(resolved, list):
+            records.extend(resolved)
+        elif resolved is None:
+            continue
+        else:
+            complete = False
+    return records, "SCANNED" if complete else "PARTIAL"
+
+
 def _collect_template_records(
     config_path: str, configuration: dict[str, Any] | None
 ) -> tuple[list[Any], str]:
@@ -2057,6 +2101,7 @@ def _extract_explicit_entity_targets(
             numeric_state
             or data.get("platform") == "numeric_state"
             or data.get("trigger") == "numeric_state"
+            or data.get("condition") == "numeric_state"
         )
         for key, value in data.items():
             if key == "entity_id":
@@ -2288,12 +2333,29 @@ def _do_audit_config_orphans(
 ) -> dict[str, Any]:
     """Report incomplete reference-scan candidates without cleanup authority."""
     warnings: list[str] = []
+
+    def registry_payload_usable(payload: Any, records_key: str) -> bool:
+        """Require a real registry read to be present and carry its record list."""
+        if not isinstance(payload, RegistryPayload):
+            return True
+        if not getattr(payload, "present", True) or not getattr(payload, "readable", True):
+            return False
+        data = payload.get("data")
+        return isinstance(data, dict) and isinstance(data.get(records_key), list)
+
     try:
         ent_reg = load_registry("core.entity_registry", config_path)
         dev_reg = load_registry("core.device_registry", config_path)
         entry_reg = load_registry("core.config_entries", config_path)
-        entities = ent_reg.get("data", {}).get("entities", [])
-        devices = dev_reg.get("data", {}).get("devices", [])
+        entity_registry_usable = registry_payload_usable(ent_reg, "entities")
+        device_registry_usable = registry_payload_usable(dev_reg, "devices")
+        config_entries_registry_usable = registry_payload_usable(entry_reg, "entries")
+        registries_readable = (
+            entity_registry_usable and device_registry_usable and config_entries_registry_usable
+        )
+        entities = ent_reg.get("data", {}).get("entities", []) if entity_registry_usable else []
+        devices = dev_reg.get("data", {}).get("devices", []) if device_registry_usable else []
+
         devices_by_id: dict[str, dict[str, Any]] = {}
         for device in devices:
             if not isinstance(device, dict):
@@ -2356,6 +2418,7 @@ def _do_audit_config_orphans(
         packages, packages_coverage = _collect_package_records(
             config_path, configuration, source_cache
         )
+        groups, groups_coverage = _collect_group_records(config_path, configuration, source_cache)
         templates, templates_coverage = _collect_template_records(config_path, configuration)
         dashboards, dashboards_coverage = _collect_dashboard_records(config_path, configuration)
 
@@ -2402,6 +2465,7 @@ def _do_audit_config_orphans(
             scripts,
             scenes,
             packages,
+            groups,
             templates,
             dashboards,
             resolved_automation_blueprints,
@@ -2532,7 +2596,9 @@ def _do_audit_config_orphans(
         # extraction as the orphan candidates, so the walk is not repeated.
         all_config_entities = referenced
 
-        broken_references = sorted(all_config_entities - entity_ids)
+        broken_references = (
+            sorted(all_config_entities - entity_ids) if entity_registry_usable else []
+        )
 
         unused_blueprints: list[str] = []
         try:
@@ -2583,6 +2649,7 @@ def _do_audit_config_orphans(
             "scripts_yaml": scripts_coverage,
             "scenes_yaml": scenes_coverage,
             "packages": packages_coverage,
+            "groups": groups_coverage,
             "templates": templates_coverage,
             "dashboards_ui": dashboards_coverage,
             "blueprint_instances": blueprint_coverage,
@@ -2629,6 +2696,7 @@ def _do_audit_config_orphans(
                 "configured_script_definition_ids": sorted(configured_script_ids),
                 "scenes": scenes,
                 "packages": packages,
+                "groups": groups,
                 "templates": templates,
                 "dashboards": dashboards,
                 "resolved_automation_blueprints": resolved_automation_blueprints,
@@ -2872,11 +2940,21 @@ def _do_audit_config_orphans(
                         and not never_triggered_degraded
                         and entry_states is not None
                         and entry_states_complete
+                        and registries_readable
                         else "partial"
                     ),
                     "states_api": "degraded" if states_degraded else "complete",
                     "config_entries_api": _api_read_status(
                         entry_states is not None, not entry_states_complete
+                    ),
+                    "entity_registry": (
+                        "unavailable" if not entity_registry_usable else "complete"
+                    ),
+                    "device_registry": (
+                        "unavailable" if not device_registry_usable else "complete"
+                    ),
+                    "config_entries_registry": (
+                        "unavailable" if not config_entries_registry_usable else "complete"
                     ),
                     "reference_sources": "complete" if source_scan_complete else "partial",
                 }
@@ -2886,6 +2964,15 @@ def _do_audit_config_orphans(
                     "states_api": "failed",
                     "config_entries_api": _api_read_status(
                         entry_states is not None, not entry_states_complete
+                    ),
+                    "entity_registry": (
+                        "unavailable" if not entity_registry_usable else "complete"
+                    ),
+                    "device_registry": (
+                        "unavailable" if not device_registry_usable else "complete"
+                    ),
+                    "config_entries_registry": (
+                        "unavailable" if not config_entries_registry_usable else "complete"
                     ),
                     "reference_sources": "complete" if source_scan_complete else "partial",
                     "states_error": states_api_error or "Unknown error",

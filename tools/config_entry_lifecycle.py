@@ -99,6 +99,7 @@ def _entry_state_evidence_from_result(
     rows: list[Mapping[str, Any]] = []
     disabled_owner_ids: set[str] = set()
     known_owner_ids: set[str] = set()
+    seen_ids: set[str] = set()
     conflicted_ids: set[str] = set()
     complete = True
     for entry in result["data"]:
@@ -109,10 +110,7 @@ def _entry_state_evidence_from_result(
         if not isinstance(entry_id, str) or not entry_id or entry_id != entry_id.strip():
             complete = False
             continue
-        if entry_id in conflicted_ids:
-            complete = False
-            continue
-        if entry_id in states:
+        if entry_id in seen_ids:
             conflicted_ids.add(entry_id)
             states.pop(entry_id, None)
             rows = [row for row in rows if row.get("entry_id") != entry_id]
@@ -120,6 +118,7 @@ def _entry_state_evidence_from_result(
             known_owner_ids.discard(entry_id)
             complete = False
             continue
+        seen_ids.add(entry_id)
 
         disabled_by = entry.get("disabled_by")
         has_usable_disable_field = "disabled_by" in entry and (

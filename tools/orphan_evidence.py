@@ -134,11 +134,20 @@ def resolve_owner_identity(
         The supported owner identity, or an unattributed identity.
     """
     config_entry_id = entity.get("config_entry_id")
-    if (
-        isinstance(config_entry_id, str)
-        and config_entry_id
-        and config_entry_id == config_entry_id.strip()
-    ):
+    if config_entry_id is not None:
+        if (
+            not isinstance(config_entry_id, str)
+            or not config_entry_id
+            or config_entry_id != config_entry_id.strip()
+        ):
+            # Any explicitly present direct link of the wrong type or shape is
+            # malformed evidence and must not fall through to a device owner.
+            return OwnerIdentity(
+                kind="unattributed",
+                owner_id="unattributed",
+                config_entry_id=None,
+                evidence=("entity_registry.config_entry_id",),
+            )
         return OwnerIdentity(
             kind="config_entry",
             owner_id=config_entry_id,
