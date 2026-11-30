@@ -134,11 +134,20 @@ def resolve_owner_identity(
         The supported owner identity, or an unattributed identity.
     """
     config_entry_id = entity.get("config_entry_id")
-    if (
-        isinstance(config_entry_id, str)
-        and config_entry_id
-        and config_entry_id == config_entry_id.strip()
-    ):
+    if config_entry_id is not None:
+        if (
+            not isinstance(config_entry_id, str)
+            or not config_entry_id
+            or config_entry_id != config_entry_id.strip()
+        ):
+            # Any explicitly present direct link of the wrong type or shape is
+            # malformed evidence and must not fall through to a device owner.
+            return OwnerIdentity(
+                kind="unattributed",
+                owner_id="unattributed",
+                config_entry_id=None,
+                evidence=("entity_registry.config_entry_id",),
+            )
         return OwnerIdentity(
             kind="config_entry",
             owner_id=config_entry_id,
@@ -196,6 +205,7 @@ def classify_registry_entity(
     entry_states: Mapping[str, str] | None,
     runtime: RuntimeEvidence | None = None,
     entry_states_complete: bool = True,
+    devices_available: bool = True,
 ) -> tuple[str, OwnerIdentity, list[str]]:
     """Classify one registry entity without granting deletion authority.
 
@@ -223,6 +233,9 @@ def classify_registry_entity(
             disabled object has no runtime state by design.
         entry_states_complete: Whether every row of the config-entry API
             response was usable; an owner is only absent from a complete read.
+        devices_available: Whether the device registry was usable. An entity
+            whose owner can only be resolved through its device stays a
+            candidate when it was not.
 
     Returns:
         The finding class, the owner identity, and the reasons for the class.
@@ -241,6 +254,16 @@ def classify_registry_entity(
         # A disabled entity has no state object by design, so its absence from
         # the runtime and from the scanned definitions says nothing.
         return REGISTRY_ORPHAN_CANDIDATE, owner, ["ENTITY_DISABLED"]
+
+    if (
+        not devices_available
+        and owner.kind != "config_entry"
+        and entity.get("device_id") is not None
+    ):
+        # The owner can only be resolved through a device, and the device
+        # registry could not be trusted; an empty device map would otherwise
+        # invent an integration identity and lose the owner's real status.
+        return REGISTRY_ORPHAN_CANDIDATE, owner, ["DEVICE_REGISTRY_UNAVAILABLE"]
 
     disabled_owner_ids = runtime.disabled_owner_ids if runtime is not None else frozenset()
     if runtime is not None and runtime.disabled_owner_ids_known is not None:

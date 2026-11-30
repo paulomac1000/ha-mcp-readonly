@@ -49,6 +49,7 @@ from tools.orphan_evidence import (
     stable_finding_id,
 )
 from tools.utils import (
+    RegistryPayload,
     _build_history_url,
     _error_response,
     _success_response,
@@ -1022,7 +1023,11 @@ def _blueprint_inputs_with_defaults(declared: Any, supplied: dict[str, Any]) -> 
 
 
 def _has_unresolved_source_tag(value: Any, _visited: set[int] | None = None) -> bool:
-    """Return whether a resolved blueprint still contains an unexpanded YAML tag."""
+    """Return whether a resolved blueprint still contains an unexpanded YAML tag.
+
+    Mapping keys are inspected as well as values: a tagged key hides the
+    meaning of the members listed under it just as a tagged value does.
+    """
     if isinstance(value, HomeAssistantTag):
         return True
     if not isinstance(value, (dict, list)):
@@ -1032,8 +1037,12 @@ def _has_unresolved_source_tag(value: Any, _visited: set[int] | None = None) -> 
     if identity in visited:
         return False
     visited.add(identity)
-    children = value if isinstance(value, list) else value.values()
-    return any(_has_unresolved_source_tag(child, visited) for child in children)
+    if isinstance(value, list):
+        return any(_has_unresolved_source_tag(child, visited) for child in value)
+    return any(
+        _has_unresolved_source_tag(key, visited) or _has_unresolved_source_tag(child, visited)
+        for key, child in value.items()
+    )
 
 
 def _has_unresolved_input(value: Any) -> bool:
@@ -1819,6 +1828,54 @@ def _resolve_template_section(value: Any, root: Path, seen: set[Path]) -> tuple[
     return [], "FAILED"
 
 
+def _collect_group_records(
+    config_path: str,
+    configuration: dict[str, Any] | None,
+    source_cache: dict[Path, Any] | None = None,
+) -> tuple[list[Any], str]:
+    """Collect root group declarations and their referenced entities.
+
+    Args:
+        config_path: Home Assistant configuration directory.
+        configuration: Parsed ``configuration.yaml`` content.
+        source_cache: Per-audit cache shared by include resolution.
+
+    Returns:
+        The group records and the coverage status of their source. Absent group
+        configuration is ``NOT_PRESENT`` and does not reduce coverage.
+    """
+    sections = _labeled_configuration_values(configuration, "group")
+    if not sections:
+        return [], "NOT_PRESENT"
+    root = Path(config_path).resolve()
+    records: list[Any] = []
+    complete = True
+    for value in sections:
+        resolved, resolved_complete = _resolve_package_data(
+            value,
+            root,
+            root,
+            {(root / "configuration.yaml").resolve()},
+            0,
+            source_cache=source_cache,
+        )
+        complete = complete and resolved_complete
+        if isinstance(resolved, dict):
+            records.append(resolved)
+        elif isinstance(resolved, list):
+            records.extend(resolved)
+        elif resolved is None:
+            continue
+        else:
+            complete = False
+            continue
+        if _has_unresolved_source_tag(resolved):
+            # Members behind an unexpanded tag were not read. Literal siblings
+            # are still scanned, but the section cannot count as complete.
+            complete = False
+    return records, "SCANNED" if complete else "PARTIAL"
+
+
 def _collect_template_records(
     config_path: str, configuration: dict[str, Any] | None
 ) -> tuple[list[Any], str]:
@@ -2057,6 +2114,7 @@ def _extract_explicit_entity_targets(
             numeric_state
             or data.get("platform") == "numeric_state"
             or data.get("trigger") == "numeric_state"
+            or data.get("condition") == "numeric_state"
         )
         for key, value in data.items():
             if key == "entity_id":
@@ -2181,7 +2239,10 @@ def _collect_definition_ids(sources: list[Any], *, by_key: bool) -> frozenset[st
                 )
             else:
                 item_id = source.get("id")
-                if isinstance(item_id, (str, int)) and not isinstance(item_id, bool) and item_id:
+                if isinstance(item_id, str):
+                    if item_id:
+                        ids.add(item_id)
+                elif isinstance(item_id, int) and not isinstance(item_id, bool):
                     ids.add(str(item_id))
     return frozenset(ids)
 
@@ -2288,12 +2349,45 @@ def _do_audit_config_orphans(
 ) -> dict[str, Any]:
     """Report incomplete reference-scan candidates without cleanup authority."""
     warnings: list[str] = []
+    row_identity_keys = {"entities": "entity_id", "devices": "id", "entries": "entry_id"}
+
+    def registry_payload_usable(payload: Any, records_key: str) -> bool:
+        """Require a present, readable registry whose every row carries an identity."""
+        if not isinstance(payload, RegistryPayload):
+            return True
+        if not payload.present or not payload.readable:
+            return False
+        data = payload.get("data")
+        if not isinstance(data, dict):
+            return False
+        records = data.get(records_key)
+        if not isinstance(records, list):
+            return False
+        identity_key = row_identity_keys[records_key]
+
+        def row_is_well_formed(record: Any) -> bool:
+            if not isinstance(record, dict):
+                return False
+            identity = record.get(identity_key)
+            return isinstance(identity, str) and bool(identity) and identity == identity.strip()
+
+        return all(row_is_well_formed(record) for record in records)
+
     try:
-        ent_reg = load_registry("core.entity_registry", config_path)
-        dev_reg = load_registry("core.device_registry", config_path)
-        entry_reg = load_registry("core.config_entries", config_path)
-        entities = ent_reg.get("data", {}).get("entities", [])
-        devices = dev_reg.get("data", {}).get("devices", [])
+        # Read every registry fresh: a cached payload must not mask a source
+        # that disappeared or became unreadable within the cache TTL.
+        ent_reg = load_registry("core.entity_registry", config_path, use_cache=False)
+        dev_reg = load_registry("core.device_registry", config_path, use_cache=False)
+        entry_reg = load_registry("core.config_entries", config_path, use_cache=False)
+        entity_registry_usable = registry_payload_usable(ent_reg, "entities")
+        device_registry_usable = registry_payload_usable(dev_reg, "devices")
+        config_entries_registry_usable = registry_payload_usable(entry_reg, "entries")
+        registries_readable = (
+            entity_registry_usable and device_registry_usable and config_entries_registry_usable
+        )
+        entities = ent_reg.get("data", {}).get("entities", []) if entity_registry_usable else []
+        devices = dev_reg.get("data", {}).get("devices", []) if device_registry_usable else []
+
         devices_by_id: dict[str, dict[str, Any]] = {}
         for device in devices:
             if not isinstance(device, dict):
@@ -2356,6 +2450,7 @@ def _do_audit_config_orphans(
         packages, packages_coverage = _collect_package_records(
             config_path, configuration, source_cache
         )
+        groups, groups_coverage = _collect_group_records(config_path, configuration, source_cache)
         templates, templates_coverage = _collect_template_records(config_path, configuration)
         dashboards, dashboards_coverage = _collect_dashboard_records(config_path, configuration)
 
@@ -2402,6 +2497,7 @@ def _do_audit_config_orphans(
             scripts,
             scenes,
             packages,
+            groups,
             templates,
             dashboards,
             resolved_automation_blueprints,
@@ -2532,7 +2628,9 @@ def _do_audit_config_orphans(
         # extraction as the orphan candidates, so the walk is not repeated.
         all_config_entities = referenced
 
-        broken_references = sorted(all_config_entities - entity_ids)
+        broken_references = (
+            sorted(all_config_entities - entity_ids) if entity_registry_usable else []
+        )
 
         unused_blueprints: list[str] = []
         try:
@@ -2583,6 +2681,7 @@ def _do_audit_config_orphans(
             "scripts_yaml": scripts_coverage,
             "scenes_yaml": scenes_coverage,
             "packages": packages_coverage,
+            "groups": groups_coverage,
             "templates": templates_coverage,
             "dashboards_ui": dashboards_coverage,
             "blueprint_instances": blueprint_coverage,
@@ -2629,6 +2728,7 @@ def _do_audit_config_orphans(
                 "configured_script_definition_ids": sorted(configured_script_ids),
                 "scenes": scenes,
                 "packages": packages,
+                "groups": groups,
                 "templates": templates,
                 "dashboards": dashboards,
                 "resolved_automation_blueprints": resolved_automation_blueprints,
@@ -2680,6 +2780,7 @@ def _do_audit_config_orphans(
                     unknown_state_ids=unknown_state_ids_frozen,
                 ),
                 entry_states_complete,
+                devices_available=device_registry_usable,
             )
             if finding_class == REGISTRY_ORPHAN_EVIDENCED:
                 evidenced_entities.append(entity_id)
@@ -2872,11 +2973,21 @@ def _do_audit_config_orphans(
                         and not never_triggered_degraded
                         and entry_states is not None
                         and entry_states_complete
+                        and registries_readable
                         else "partial"
                     ),
                     "states_api": "degraded" if states_degraded else "complete",
                     "config_entries_api": _api_read_status(
                         entry_states is not None, not entry_states_complete
+                    ),
+                    "entity_registry": (
+                        "unavailable" if not entity_registry_usable else "complete"
+                    ),
+                    "device_registry": (
+                        "unavailable" if not device_registry_usable else "complete"
+                    ),
+                    "config_entries_registry": (
+                        "unavailable" if not config_entries_registry_usable else "complete"
                     ),
                     "reference_sources": "complete" if source_scan_complete else "partial",
                 }
@@ -2886,6 +2997,15 @@ def _do_audit_config_orphans(
                     "states_api": "failed",
                     "config_entries_api": _api_read_status(
                         entry_states is not None, not entry_states_complete
+                    ),
+                    "entity_registry": (
+                        "unavailable" if not entity_registry_usable else "complete"
+                    ),
+                    "device_registry": (
+                        "unavailable" if not device_registry_usable else "complete"
+                    ),
+                    "config_entries_registry": (
+                        "unavailable" if not config_entries_registry_usable else "complete"
                     ),
                     "reference_sources": "complete" if source_scan_complete else "partial",
                     "states_error": states_api_error or "Unknown error",

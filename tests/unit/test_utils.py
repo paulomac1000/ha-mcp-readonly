@@ -3,6 +3,7 @@ Tests for tools/utils.py
 """
 
 import json
+import os
 import socket
 from unittest.mock import MagicMock, Mock, patch
 
@@ -232,20 +233,16 @@ class TestRegistryLoading:
 
         assert result == {"data": {"entities": []}}
 
-    def test_load_registry_file_not_found(self):
+    def test_load_registry_file_not_found(self, tmp_path):
         from tools.utils import invalidate_registry_cache, load_registry
 
         invalidate_registry_cache()
 
-        with patch("tools.utils.Path") as mock_path_class:
-            mock_path = MagicMock()
-            mock_path_class.return_value = mock_path
-            mock_path.__truediv__ = MagicMock(return_value=mock_path)
-            mock_path.exists.return_value = False
-
-            result = load_registry("nonexistent", "/config", use_cache=False)
+        result = load_registry("nonexistent", str(tmp_path), use_cache=False)
 
         assert result == {}
+        assert result.present is False
+        assert result.readable is True
 
     def test_load_registry_blocked_returns_empty(self):
         """Blocked registries (auth, onboarding) must silently return {}."""
@@ -457,6 +454,143 @@ class TestGetRegistryCacheStats:
         _REGISTRY_CACHE_STATS["misses"] = 0
         stats = get_registry_cache_stats()
         assert stats["hit_rate_percent"] == 0.0
+
+
+class TestRegistryPayloadStatus:
+    """The read status travels with the same payload that carries the data."""
+
+    @staticmethod
+    def _write(tmp_path, name, content):
+        storage = tmp_path / ".storage"
+        storage.mkdir(exist_ok=True)
+        path = storage / name
+        if isinstance(content, bytes):
+            path.write_bytes(content)
+        else:
+            path.write_text(content, encoding="utf-8")
+        return path
+
+    def test_absent_source_is_not_present_and_is_not_cached(self, tmp_path):
+        from tools.utils import load_registry_with_status
+
+        payload, readable = load_registry_with_status("core.entity_registry", str(tmp_path))
+
+        assert readable is True
+        assert payload == {}
+        assert payload.present is False
+        assert payload.readable is True
+
+        self._write(tmp_path, "core.entity_registry", '{"data": {"entities": []}}')
+        payload, readable = load_registry_with_status("core.entity_registry", str(tmp_path))
+
+        assert readable is True
+        assert payload.present is True
+        assert payload.readable is True
+        assert payload == {"data": {"entities": []}}
+
+    def test_unreadable_source_is_not_cached(self, tmp_path):
+        from tools.utils import load_registry_with_status
+
+        path = self._write(tmp_path, "core.entity_registry", b'{"data": "\xff"}')
+        payload, readable = load_registry_with_status("core.entity_registry", str(tmp_path))
+
+        assert readable is False
+        assert payload == {}
+        assert payload.readable is False
+
+        path.write_text('{"data": {"entities": []}}', encoding="utf-8")
+        payload, readable = load_registry_with_status("core.entity_registry", str(tmp_path))
+
+        assert readable is True
+        assert payload == {"data": {"entities": []}}
+
+    def test_unreadable_root_evicts_a_cached_valid_payload(self, tmp_path):
+        from tools.utils import load_registry, load_registry_with_status
+
+        path = self._write(tmp_path, "core.entity_registry", '{"data": {"entities": []}}')
+        assert load_registry("core.entity_registry", str(tmp_path)) == {"data": {"entities": []}}
+
+        path.write_text("null", encoding="utf-8")
+        _payload, fresh_readable = load_registry_with_status(
+            "core.entity_registry", str(tmp_path), use_cache=False
+        )
+        cached = load_registry("core.entity_registry", str(tmp_path))
+
+        assert fresh_readable is False
+        assert cached == {}
+        assert cached.readable is False
+
+    def test_unreadable_directory_is_not_mistaken_for_an_absent_registry(self, tmp_path):
+        """Python 3.14 reports an unreadable path as non-existent; it is unreadable."""
+        from tools.utils import load_registry_with_status
+
+        self._write(tmp_path, "core.entity_registry", '{"data": {"entities": []}}')
+        with (
+            patch("tools.utils.Path.exists", return_value=False),
+            patch("builtins.open", side_effect=PermissionError("permission denied")),
+        ):
+            payload, readable = load_registry_with_status(
+                "core.entity_registry", str(tmp_path), use_cache=False
+            )
+
+        assert readable is False
+        assert payload == {}
+        assert payload.present is True
+        assert payload.readable is False
+
+    @pytest.mark.skipif(os.geteuid() == 0, reason="root bypasses directory permissions")
+    def test_untraversable_storage_directory_is_unreadable(self, tmp_path):
+        from tools.utils import load_registry_with_status
+
+        self._write(tmp_path, "core.entity_registry", '{"data": {"entities": []}}')
+        storage = tmp_path / ".storage"
+        storage.chmod(0o000)
+        try:
+            payload, readable = load_registry_with_status(
+                "core.entity_registry", str(tmp_path), use_cache=False
+            )
+        finally:
+            storage.chmod(0o700)
+
+        assert readable is False
+        assert payload == {}
+        assert payload.present is True
+
+    @pytest.mark.parametrize(
+        "document",
+        ['["not", "an", "object"]', "null", '[["data", {"entities": []}]]'],
+    )
+    def test_non_object_document_is_unreadable(self, tmp_path, document):
+        from tools.utils import load_registry_with_status
+
+        self._write(tmp_path, "core.entity_registry", document)
+        payload, readable = load_registry_with_status("core.entity_registry", str(tmp_path))
+
+        assert readable is False
+        assert payload == {}
+        assert payload.readable is False
+
+    def test_missing_config_path_has_no_source(self):
+        from tools.utils import load_registry_with_status
+
+        payload, readable = load_registry_with_status("core.entity_registry", None)
+
+        assert readable is True
+        assert payload == {}
+        assert payload.present is False
+
+    def test_cached_payload_keeps_its_read_status(self, tmp_path):
+        from tools.utils import load_registry_with_status
+
+        self._write(tmp_path, "core.entity_registry", '{"data": {"entities": []}}')
+        first, first_readable = load_registry_with_status("core.entity_registry", str(tmp_path))
+        second, second_readable = load_registry_with_status("core.entity_registry", str(tmp_path))
+
+        assert first_readable is True
+        assert second_readable is True
+        assert first.present is True
+        assert first.readable is True
+        assert second is first
 
 
 class TestLoadRegistryErrors:

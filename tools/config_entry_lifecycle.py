@@ -99,27 +99,40 @@ def _entry_state_evidence_from_result(
     rows: list[Mapping[str, Any]] = []
     disabled_owner_ids: set[str] = set()
     known_owner_ids: set[str] = set()
+    seen_ids: set[str] = set()
     conflicted_ids: set[str] = set()
     complete = True
+
+    def invalidate(entry_id: str) -> None:
+        conflicted_ids.add(entry_id)
+        states.pop(entry_id, None)
+        rows[:] = [row for row in rows if row.get("entry_id") != entry_id]
+        disabled_owner_ids.discard(entry_id)
+        known_owner_ids.discard(entry_id)
+
     for entry in result["data"]:
         if not isinstance(entry, dict):
             complete = False
             continue
         entry_id = entry.get("entry_id")
-        if not isinstance(entry_id, str) or not entry_id or entry_id != entry_id.strip():
+        if not isinstance(entry_id, str) or not entry_id.strip():
             complete = False
             continue
-        if entry_id in conflicted_ids:
+        canonical_id = entry_id.strip()
+        if canonical_id in conflicted_ids or entry_id in seen_ids:
+            invalidate(canonical_id)
             complete = False
             continue
-        if entry_id in states:
-            conflicted_ids.add(entry_id)
-            states.pop(entry_id, None)
-            rows = [row for row in rows if row.get("entry_id") != entry_id]
-            disabled_owner_ids.discard(entry_id)
-            known_owner_ids.discard(entry_id)
+        if entry_id != canonical_id:
+            # A padded ID is never evidence. It only proves that its canonical
+            # counterpart is ambiguous in this response, in either row order.
+            if canonical_id in seen_ids:
+                invalidate(canonical_id)
+            else:
+                conflicted_ids.add(canonical_id)
             complete = False
             continue
+        seen_ids.add(entry_id)
 
         disabled_by = entry.get("disabled_by")
         has_usable_disable_field = "disabled_by" in entry and (

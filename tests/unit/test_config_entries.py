@@ -35,7 +35,9 @@ class TestGetConfigEntryDetails:
 
         with ExitStack() as stack:
             mock_load = stack.enter_context(patch("tools.config_entries.load_registry"))
-            mock_load.side_effect = lambda name, path: self.mock_registry_data.get(name, {})
+            mock_load.side_effect = lambda name, path, use_cache=True: self.mock_registry_data.get(
+                name, {}
+            )
 
             mock_entities = stack.enter_context(patch("tools.config_entries.get_registry_entities"))
             mock_entities.return_value = self.mock_registry_data["core.entity_registry"]["data"][
@@ -56,7 +58,9 @@ class TestGetConfigEntryDetails:
         """Test getting details of an existing config entry."""
         with ExitStack() as stack:
             mock_load = stack.enter_context(patch("tools.config_entries.load_registry"))
-            mock_load.side_effect = lambda name, path: self.mock_registry_data.get(name, {})
+            mock_load.side_effect = lambda name, path, use_cache=True: self.mock_registry_data.get(
+                name, {}
+            )
 
             mock_entities = stack.enter_context(patch("tools.config_entries.get_registry_entities"))
             mock_entities.return_value = self.mock_registry_data["core.entity_registry"]["data"][
@@ -104,7 +108,9 @@ class TestGetConfigEntryDetails:
 
         with ExitStack() as stack:
             mock_load = stack.enter_context(patch("tools.config_entries.load_registry"))
-            mock_load.side_effect = lambda name, path: self.mock_registry_data.get(name, {})
+            mock_load.side_effect = lambda name, path, use_cache=True: self.mock_registry_data.get(
+                name, {}
+            )
 
             mock_entities = stack.enter_context(patch("tools.config_entries.get_registry_entities"))
             mock_entities.return_value = [
@@ -136,7 +142,9 @@ class TestGetConfigEntryDetails:
         unavailable = [{"entity_id": "sensor.sonoff_button_battery", "state": "unavailable"}]
         with ExitStack() as stack:
             mock_load = stack.enter_context(patch("tools.config_entries.load_registry"))
-            mock_load.side_effect = lambda name, path: self.mock_registry_data.get(name, {})
+            mock_load.side_effect = lambda name, path, use_cache=True: self.mock_registry_data.get(
+                name, {}
+            )
             mock_entities = stack.enter_context(patch("tools.config_entries.get_registry_entities"))
             mock_entities.return_value = [
                 e
@@ -174,7 +182,9 @@ class TestGetConfigEntryDetails:
     async def test_get_nonexistent_entry(self):
         """Test getting details of a non-existent config entry."""
         with patch("tools.config_entries.load_registry") as mock_load:
-            mock_load.side_effect = lambda name, path: self.mock_registry_data.get(name, {})
+            mock_load.side_effect = lambda name, path, use_cache=True: self.mock_registry_data.get(
+                name, {}
+            )
 
             register_config_entry_tools(self.mock_mcp, self.config_path, self.ha_url, self.ha_token)
             result = self.mock_mcp._tools["get_config_entry_details"]("nonexistent_id")
@@ -189,7 +199,9 @@ class TestGetConfigEntryDetails:
         """Test that disabled entries show correct state."""
         with ExitStack() as stack:
             mock_load = stack.enter_context(patch("tools.config_entries.load_registry"))
-            mock_load.side_effect = lambda name, path: self.mock_registry_data.get(name, {})
+            mock_load.side_effect = lambda name, path, use_cache=True: self.mock_registry_data.get(
+                name, {}
+            )
 
             mock_entities = stack.enter_context(patch("tools.config_entries.get_registry_entities"))
             mock_entities.return_value = self.mock_registry_data["core.entity_registry"]["data"][
@@ -241,7 +253,9 @@ class TestSearchConfigEntries:
         """Test searching config entries by domain."""
         with ExitStack() as stack:
             mock_load = stack.enter_context(patch("tools.config_entries.load_registry"))
-            mock_load.side_effect = lambda name, path: self.mock_registry_data.get(name, {})
+            mock_load.side_effect = lambda name, path, use_cache=True: self.mock_registry_data.get(
+                name, {}
+            )
 
             mock_entities = stack.enter_context(patch("tools.config_entries.get_registry_entities"))
             mock_entities.return_value = []
@@ -260,7 +274,9 @@ class TestSearchConfigEntries:
         """Test searching config entries by title."""
         with ExitStack() as stack:
             mock_load = stack.enter_context(patch("tools.config_entries.load_registry"))
-            mock_load.side_effect = lambda name, path: self.mock_registry_data.get(name, {})
+            mock_load.side_effect = lambda name, path, use_cache=True: self.mock_registry_data.get(
+                name, {}
+            )
 
             mock_entities = stack.enter_context(patch("tools.config_entries.get_registry_entities"))
             mock_entities.return_value = []
@@ -279,7 +295,9 @@ class TestSearchConfigEntries:
         """Test searching only disabled config entries."""
         with ExitStack() as stack:
             mock_load = stack.enter_context(patch("tools.config_entries.load_registry"))
-            mock_load.side_effect = lambda name, path: self.mock_registry_data.get(name, {})
+            mock_load.side_effect = lambda name, path, use_cache=True: self.mock_registry_data.get(
+                name, {}
+            )
 
             mock_entities = stack.enter_context(patch("tools.config_entries.get_registry_entities"))
             mock_entities.return_value = []
@@ -298,7 +316,9 @@ class TestSearchConfigEntries:
         """Test search with no matching results."""
         with ExitStack() as stack:
             mock_load = stack.enter_context(patch("tools.config_entries.load_registry"))
-            mock_load.side_effect = lambda name, path: self.mock_registry_data.get(name, {})
+            mock_load.side_effect = lambda name, path, use_cache=True: self.mock_registry_data.get(
+                name, {}
+            )
 
             mock_entities = stack.enter_context(patch("tools.config_entries.get_registry_entities"))
             mock_entities.return_value = []
@@ -317,7 +337,9 @@ class TestSearchConfigEntries:
         """with_entities=True should add entities_count to each result."""
         with ExitStack() as stack:
             mock_load = stack.enter_context(patch("tools.config_entries.load_registry"))
-            mock_load.side_effect = lambda name, path: self.mock_registry_data.get(name, {})
+            mock_load.side_effect = lambda name, path, use_cache=True: self.mock_registry_data.get(
+                name, {}
+            )
 
             mock_entities = stack.enter_context(patch("tools.config_entries.get_registry_entities"))
             mock_entities.return_value = self.mock_registry_data["core.entity_registry"]["data"][
@@ -339,7 +361,9 @@ class TestSearchConfigEntries:
         """summary_only=True reports real API state counts, never guesses."""
         with ExitStack() as stack:
             mock_load = stack.enter_context(patch("tools.config_entries.load_registry"))
-            mock_load.side_effect = lambda name, path: self.mock_registry_data.get(name, {})
+            mock_load.side_effect = lambda name, path, use_cache=True: self.mock_registry_data.get(
+                name, {}
+            )
 
             mock_entities = stack.enter_context(patch("tools.config_entries.get_registry_entities"))
             mock_entities.return_value = []
@@ -379,8 +403,10 @@ class TestSearchConfigEntries:
             for i in range(60)
         ]
         with ExitStack() as stack:
-            mock_entries = stack.enter_context(patch("tools.config_entries._get_config_entries"))
-            mock_entries.return_value = synthetic_entries
+            mock_entries = stack.enter_context(
+                patch("tools.config_entries._get_config_entries_with_status")
+            )
+            mock_entries.return_value = (synthetic_entries, True)
 
             mock_request = stack.enter_context(patch("tools.config_entries.make_ha_request"))
             mock_request.return_value = {
@@ -424,7 +450,9 @@ class TestDiagnoseConfigEntry:
         """Test diagnosing a healthy config entry."""
         with ExitStack() as stack:
             mock_load = stack.enter_context(patch("tools.config_entries.load_registry"))
-            mock_load.side_effect = lambda name, path: self.mock_registry_data.get(name, {})
+            mock_load.side_effect = lambda name, path, use_cache=True: self.mock_registry_data.get(
+                name, {}
+            )
 
             mock_entities = stack.enter_context(patch("tools.config_entries.get_registry_entities"))
             mock_entities.return_value = [
@@ -460,7 +488,9 @@ class TestDiagnoseConfigEntry:
         """Test diagnosing a disabled config entry."""
         with ExitStack() as stack:
             mock_load = stack.enter_context(patch("tools.config_entries.load_registry"))
-            mock_load.side_effect = lambda name, path: self.mock_registry_data.get(name, {})
+            mock_load.side_effect = lambda name, path, use_cache=True: self.mock_registry_data.get(
+                name, {}
+            )
 
             mock_entities = stack.enter_context(patch("tools.config_entries.get_registry_entities"))
             mock_entities.return_value = [
@@ -499,7 +529,9 @@ class TestDiagnoseConfigEntry:
 
         with ExitStack() as stack:
             mock_load = stack.enter_context(patch("tools.config_entries.load_registry"))
-            mock_load.side_effect = lambda name, path: self.mock_registry_data.get(name, {})
+            mock_load.side_effect = lambda name, path, use_cache=True: self.mock_registry_data.get(
+                name, {}
+            )
 
             mock_entities = stack.enter_context(patch("tools.config_entries.get_registry_entities"))
             mock_entities.return_value = []
@@ -527,7 +559,9 @@ class TestDiagnoseConfigEntry:
     async def test_diagnose_not_found(self):
         """Non-existent entry id should return success=False."""
         with patch("tools.config_entries.load_registry") as mock_load:
-            mock_load.side_effect = lambda name, path: self.mock_registry_data.get(name, {})
+            mock_load.side_effect = lambda name, path, use_cache=True: self.mock_registry_data.get(
+                name, {}
+            )
 
             register_config_entry_tools(self.mock_mcp, self.config_path, self.ha_url, self.ha_token)
             result = self.mock_mcp._tools["diagnose_config_entry"]("nonexistent_id")
@@ -554,7 +588,9 @@ class TestDiagnoseConfigEntry:
 
         with ExitStack() as stack:
             mock_load = stack.enter_context(patch("tools.config_entries.load_registry"))
-            mock_load.side_effect = lambda name, path: self.mock_registry_data.get(name, {})
+            mock_load.side_effect = lambda name, path, use_cache=True: self.mock_registry_data.get(
+                name, {}
+            )
 
             mock_entities = stack.enter_context(patch("tools.config_entries.get_registry_entities"))
             mock_entities.return_value = [
@@ -600,7 +636,9 @@ class TestListConfigEntryDomains:
     async def test_list_domains(self):
         """Test listing all config entry domains."""
         with patch("tools.config_entries.load_registry") as mock_load:
-            mock_load.side_effect = lambda name, path: self.mock_registry_data.get(name, {})
+            mock_load.side_effect = lambda name, path, use_cache=True: self.mock_registry_data.get(
+                name, {}
+            )
 
             register_config_entry_tools(self.mock_mcp, self.config_path, "http://test", "token")
             result = await self.mock_mcp._tools["list_config_entry_domains"]()
@@ -656,7 +694,9 @@ class TestSearchConfigEntryApiStates:
         """A retrying integration with stale entities reports setup_retry, not loaded."""
         with ExitStack() as stack:
             mock_load = stack.enter_context(patch("tools.config_entries.load_registry"))
-            mock_load.side_effect = lambda name, path: self.mock_registry_data.get(name, {})
+            mock_load.side_effect = lambda name, path, use_cache=True: self.mock_registry_data.get(
+                name, {}
+            )
 
             mock_entities = stack.enter_context(patch("tools.config_entries.get_registry_entities"))
             mock_entities.return_value = [
@@ -681,7 +721,9 @@ class TestSearchConfigEntryApiStates:
         """state=setup_retry finds the retrying entry (previously returned zero)."""
         with ExitStack() as stack:
             mock_load = stack.enter_context(patch("tools.config_entries.load_registry"))
-            mock_load.side_effect = lambda name, path: self.mock_registry_data.get(name, {})
+            mock_load.side_effect = lambda name, path, use_cache=True: self.mock_registry_data.get(
+                name, {}
+            )
 
             mock_entities = stack.enter_context(patch("tools.config_entries.get_registry_entities"))
             mock_entities.return_value = []
@@ -703,7 +745,9 @@ class TestSearchConfigEntryApiStates:
         """Without the API the state field is left out instead of guessed."""
         with ExitStack() as stack:
             mock_load = stack.enter_context(patch("tools.config_entries.load_registry"))
-            mock_load.side_effect = lambda name, path: self.mock_registry_data.get(name, {})
+            mock_load.side_effect = lambda name, path, use_cache=True: self.mock_registry_data.get(
+                name, {}
+            )
 
             mock_entities = stack.enter_context(patch("tools.config_entries.get_registry_entities"))
             mock_entities.return_value = []
@@ -725,7 +769,9 @@ class TestSearchConfigEntryApiStates:
         """A state filter without API access fails explicitly instead of guessing."""
         with ExitStack() as stack:
             mock_load = stack.enter_context(patch("tools.config_entries.load_registry"))
-            mock_load.side_effect = lambda name, path: self.mock_registry_data.get(name, {})
+            mock_load.side_effect = lambda name, path, use_cache=True: self.mock_registry_data.get(
+                name, {}
+            )
 
             mock_entities = stack.enter_context(patch("tools.config_entries.get_registry_entities"))
             mock_entities.return_value = []
@@ -746,7 +792,9 @@ class TestSearchConfigEntryApiStates:
         """A malformed API row must remain visible as incomplete search evidence."""
         with ExitStack() as stack:
             mock_load = stack.enter_context(patch("tools.config_entries.load_registry"))
-            mock_load.side_effect = lambda name, path: self.mock_registry_data.get(name, {})
+            mock_load.side_effect = lambda name, path, use_cache=True: self.mock_registry_data.get(
+                name, {}
+            )
 
             stack.enter_context(
                 patch("tools.config_entries.get_registry_entities")
@@ -771,7 +819,9 @@ class TestSearchConfigEntryApiStates:
         """A state filter cannot silently omit entries from a degraded API read."""
         with ExitStack() as stack:
             mock_load = stack.enter_context(patch("tools.config_entries.load_registry"))
-            mock_load.side_effect = lambda name, path: self.mock_registry_data.get(name, {})
+            mock_load.side_effect = lambda name, path, use_cache=True: self.mock_registry_data.get(
+                name, {}
+            )
 
             stack.enter_context(
                 patch("tools.config_entries.get_registry_entities")
@@ -795,7 +845,9 @@ class TestSearchConfigEntryApiStates:
         """An API row absent from stored entries makes the state-filter join incomplete."""
         with ExitStack() as stack:
             mock_load = stack.enter_context(patch("tools.config_entries.load_registry"))
-            mock_load.side_effect = lambda name, path: self.mock_registry_data.get(name, {})
+            mock_load.side_effect = lambda name, path, use_cache=True: self.mock_registry_data.get(
+                name, {}
+            )
 
             stack.enter_context(
                 patch("tools.config_entries.get_registry_entities")
@@ -822,7 +874,9 @@ class TestSearchConfigEntryApiStates:
         """Unfiltered results retain stored entries but disclose the incomplete join."""
         with ExitStack() as stack:
             mock_load = stack.enter_context(patch("tools.config_entries.load_registry"))
-            mock_load.side_effect = lambda name, path: self.mock_registry_data.get(name, {})
+            mock_load.side_effect = lambda name, path, use_cache=True: self.mock_registry_data.get(
+                name, {}
+            )
 
             stack.enter_context(
                 patch("tools.config_entries.get_registry_entities")
@@ -847,11 +901,99 @@ class TestSearchConfigEntryApiStates:
         assert data["state_source"] == "api"
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("absent", [False, True], ids=["unreadable", "absent"])
+    async def test_untrusted_registry_is_not_reported_as_complete(self, absent):
+        """An unreadable or absent registry can neither join with the API nor prove state."""
+        from tools.utils import RegistryPayload
+
+        untrusted = RegistryPayload()
+        if absent:
+            untrusted.present = False
+        else:
+            untrusted.readable = False
+        with ExitStack() as stack:
+            stack.enter_context(patch("tools.config_entries.load_registry", return_value=untrusted))
+            stack.enter_context(
+                patch("tools.config_entries.get_registry_entities")
+            ).return_value = []
+            mock_request = stack.enter_context(patch("tools.config_entries.make_ha_request"))
+            mock_request.return_value = {"success": True, "data": []}
+
+            register_config_entry_tools(self.mock_mcp, self.config_path, self.ha_url, self.ha_token)
+            unfiltered = self.mock_mcp._tools["search_config_entries"]()
+            filtered = self.mock_mcp._tools["search_config_entries"](state="loaded")
+
+        unfiltered_data = json.loads(unfiltered)
+        filtered_data = json.loads(filtered)
+
+        assert unfiltered_data["success"] is True
+        assert unfiltered_data["state_complete"] is False
+        assert unfiltered_data["registry_join_complete"] is False
+        assert filtered_data["success"] is False
+        assert "registry" in filtered_data["error"]
+
+    @pytest.mark.asyncio
+    async def test_present_empty_registry_remains_complete(self):
+        """A present registry with no entries is a valid empty source."""
+        from tools.utils import RegistryPayload
+
+        with ExitStack() as stack:
+            stack.enter_context(
+                patch(
+                    "tools.config_entries.load_registry",
+                    return_value=RegistryPayload({"data": {"entries": []}}),
+                )
+            )
+            stack.enter_context(
+                patch("tools.config_entries.get_registry_entities")
+            ).return_value = []
+            mock_request = stack.enter_context(patch("tools.config_entries.make_ha_request"))
+            mock_request.return_value = {"success": True, "data": []}
+
+            register_config_entry_tools(self.mock_mcp, self.config_path, self.ha_url, self.ha_token)
+            data = json.loads(self.mock_mcp._tools["search_config_entries"](state="loaded"))
+
+        assert data["success"] is True
+        assert data["state_complete"] is True
+        assert data["registry_join_complete"] is True
+        assert data["entries"] == []
+
+    @pytest.mark.asyncio
+    async def test_removed_registry_is_not_hidden_by_a_warm_cache(self, tmp_path):
+        """A cached valid registry must not mask a source that disappeared."""
+        from tools.utils import load_registry
+
+        storage = tmp_path / ".storage"
+        storage.mkdir()
+        (storage / "core.config_entries").write_text('{"data": {"entries": []}}', encoding="utf-8")
+        register_config_entry_tools(self.mock_mcp, str(tmp_path), self.ha_url, self.ha_token)
+        load_registry("core.config_entries", str(tmp_path))
+
+        with ExitStack() as stack:
+            mock_request = stack.enter_context(patch("tools.config_entries.make_ha_request"))
+            mock_request.return_value = {"success": True, "data": []}
+
+            (storage / "core.config_entries").unlink()
+            unfiltered = self.mock_mcp._tools["search_config_entries"]()
+            filtered = self.mock_mcp._tools["search_config_entries"](state="loaded")
+
+        unfiltered_data = json.loads(unfiltered)
+        filtered_data = json.loads(filtered)
+
+        assert unfiltered_data["success"] is True
+        assert unfiltered_data["state_complete"] is False
+        assert unfiltered_data["registry_join_complete"] is False
+        assert filtered_data["success"] is False
+        assert "registry" in filtered_data["error"]
+
+    @pytest.mark.asyncio
     async def test_unfiltered_search_marks_stored_entries_without_api_state_incomplete(self):
         """A one-way API join cannot claim complete state coverage."""
         with ExitStack() as stack:
             mock_load = stack.enter_context(patch("tools.config_entries.load_registry"))
-            mock_load.side_effect = lambda name, path: self.mock_registry_data.get(name, {})
+            mock_load.side_effect = lambda name, path, use_cache=True: self.mock_registry_data.get(
+                name, {}
+            )
 
             stack.enter_context(
                 patch("tools.config_entries.get_registry_entities")
@@ -886,7 +1028,7 @@ class TestSearchConfigEntryApiStates:
         }
         with ExitStack() as stack:
             mock_load = stack.enter_context(patch("tools.config_entries.load_registry"))
-            mock_load.side_effect = lambda name, path: registry_data.get(name, {})
+            mock_load.side_effect = lambda name, path, use_cache=True: registry_data.get(name, {})
 
             stack.enter_context(
                 patch("tools.config_entries.get_registry_entities")
@@ -921,7 +1063,9 @@ class TestSearchConfigEntryApiStates:
         """An omitted API row that can match every filter fails the search closed."""
         with ExitStack() as stack:
             mock_load = stack.enter_context(patch("tools.config_entries.load_registry"))
-            mock_load.side_effect = lambda name, path: self.mock_registry_data.get(name, {})
+            mock_load.side_effect = lambda name, path, use_cache=True: self.mock_registry_data.get(
+                name, {}
+            )
 
             stack.enter_context(
                 patch("tools.config_entries.get_registry_entities")
@@ -954,7 +1098,9 @@ class TestSearchConfigEntryApiStates:
         """Filtering by real API state must not pay for registry entity lookups."""
         with ExitStack() as stack:
             mock_load = stack.enter_context(patch("tools.config_entries.load_registry"))
-            mock_load.side_effect = lambda name, path: self.mock_registry_data.get(name, {})
+            mock_load.side_effect = lambda name, path, use_cache=True: self.mock_registry_data.get(
+                name, {}
+            )
 
             mock_entities = stack.enter_context(patch("tools.config_entries.get_registry_entities"))
             mock_request = stack.enter_context(patch("tools.config_entries.make_ha_request"))

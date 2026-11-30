@@ -559,7 +559,12 @@ def _do_get_history_stats(
 
 
 def _do_get_entity_registry(config_path: str, limit: int = 200, offset: int = 0) -> dict[str, Any]:
-    data = load_registry("core.entity_registry", config_path).get("data", {}).get("entities", [])
+    registry = load_registry("core.entity_registry", config_path)
+    if not getattr(registry, "readable", True):
+        # An unreadable registry is not an empty one; the tool wrapper turns
+        # this into a failed response.
+        raise RuntimeError("entity registry could not be read")
+    data = registry.get("data", {}).get("entities", [])
     simplified = []
     for e in data:
         simplified.append(
@@ -598,7 +603,12 @@ def _do_get_entity_registry_batch(
     Returns:
         Dict with total_entities and filtered entities list.
     """
-    data = load_registry("core.entity_registry", config_path).get("data", {}).get("entities", [])
+    registry = load_registry("core.entity_registry", config_path)
+    if not getattr(registry, "readable", True):
+        # An unreadable registry is not an empty one; the tool wrapper turns
+        # this into a failed response.
+        raise RuntimeError("entity registry could not be read")
+    data = registry.get("data", {}).get("entities", [])
     all_fields = {
         "entity_id",
         "name",

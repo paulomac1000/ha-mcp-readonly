@@ -2305,6 +2305,62 @@ class TestAuditConfigOrphans:
     def _finding(result, entity_id):
         return next(item for item in result["findings"] if item["entity_id"] == entity_id)
 
+    def _write_storage_registries(
+        self, entity_registry=None, device_registry=None, config_entries=None
+    ):
+        """Write real registry files; unspecified ones are valid and empty."""
+        empty_valid = {
+            "core.entity_registry": '{"data": {"entities": []}}',
+            "core.device_registry": '{"data": {"devices": []}}',
+            "core.config_entries": '{"data": {"entries": []}}',
+        }
+        contents = {
+            "core.entity_registry": entity_registry,
+            "core.device_registry": device_registry,
+            "core.config_entries": config_entries,
+        }
+        storage_dir = Path(self.config_path, ".storage")
+        storage_dir.mkdir(exist_ok=True)
+        for name, content in contents.items():
+            path = storage_dir / name
+            data = empty_valid[name] if content is None else content
+            if isinstance(data, bytes):
+                path.write_bytes(data)
+            else:
+                path.write_text(data, encoding="utf-8")
+
+    def _write_light_office_reference(self):
+        Path(self.config_path, "automations.yaml").write_text(
+            "- id: reference\n"
+            "  trigger: []\n"
+            "  action:\n"
+            "    - service: light.turn_on\n"
+            "      target:\n"
+            "        entity_id: light.office\n",
+            encoding="utf-8",
+        )
+        Path(self.config_path, "configuration.yaml").write_text("group: {}\n", encoding="utf-8")
+
+    async def _audit_real_registries(self, states=None):
+        """Run the audit against real registry files with idle Home Assistant responses."""
+
+        def request(_url, _token, endpoint, **_kwargs):
+            if endpoint == "/api/config/config_entries/entry":
+                return {"success": True, "data": []}
+            if endpoint == "/api/states":
+                return {"success": True, "data": states or []}
+            return {"success": True, "data": []}
+
+        with patch("tools.composite.make_ha_request", side_effect=request):
+            return json.loads(await self.mcp._tools["audit_config_orphans"]())
+
+    @staticmethod
+    def _has_missing_reference(result, entity_id):
+        return any(
+            item["class"] == "MISSING_REFERENCE_CANDIDATE" and item["entity_id"] == entity_id
+            for item in result["findings"]
+        )
+
     @pytest.mark.asyncio
     async def test_defined_automation_is_a_candidate_not_an_evidenced_orphan(self):
         Path(self.config_path, "automations.yaml").write_text(
@@ -2818,22 +2874,45 @@ class TestAuditConfigOrphans:
     async def test_invalid_dashboard_bytes_keep_valid_sibling_findings(self):
         Path(self.config_path, "automations.yaml").write_text("[]\n", encoding="utf-8")
         valid = {
+            "version": 1,
+            "key": "lovelace.valid",
             "data": {
                 "config": {
                     "views": [{"cards": [{"type": "entity", "entity": "sensor.valid_display"}]}]
                 }
-            }
+            },
         }
-        self._write_storage_file("lovelace.valid", valid)
-        invalid = Path(self.config_path, ".storage", "lovelace.invalid")
-        invalid.write_bytes(b'{"data":{"config":{"entity":"sensor.invalid"}}}\xff')
-        registry = self._registry(
-            {"entity_id": "sensor.valid_display", "config_entry_id": "entry_removed"},
-            {"entity_id": "sensor.registry_zombie", "config_entry_id": "entry_removed"},
+        storage_dir = Path(self.config_path, ".storage")
+        storage_dir.mkdir(exist_ok=True)
+        (storage_dir / "lovelace.valid").write_text(json.dumps(valid), encoding="utf-8")
+        (storage_dir / "lovelace.invalid").write_bytes(
+            b'{"data":{"config":{"entity":"sensor.invalid"}}}\xff'
         )
-        registry["lovelace.valid"] = valid
+        (storage_dir / "core.entity_registry").write_text(
+            json.dumps(
+                {
+                    "data": {
+                        "entities": [
+                            {
+                                "entity_id": "sensor.valid_display",
+                                "config_entry_id": "entry_removed",
+                            },
+                            {
+                                "entity_id": "sensor.registry_zombie",
+                                "config_entry_id": "entry_removed",
+                            },
+                        ]
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
 
-        result = await self._audit(registry)
+        def request(_url, _token, _endpoint, **_kwargs):
+            return {"success": True, "data": []}
+
+        with patch("tools.composite.make_ha_request", side_effect=request):
+            result = json.loads(await self.mcp._tools["audit_config_orphans"]())
 
         assert result["success"] is True
         assert result["reference_source_coverage"]["dashboards_ui"] == "PARTIAL"
@@ -4171,7 +4250,7 @@ class TestAuditConfigOrphans:
     @pytest.mark.asyncio
     async def test_numeric_automation_definition_id_backs_its_registry_entity(self):
         Path(self.config_path, "automations.yaml").write_text(
-            yaml.dump([{"id": 12345, "trigger": [], "action": []}]),
+            yaml.dump([{"id": "12345", "trigger": [], "action": []}]),
             encoding="utf-8",
         )
         registry = self._registry(
@@ -4216,6 +4295,84 @@ class TestAuditConfigOrphans:
         result = await self._audit(registry)
 
         assert "number.office_limit" in result["reference_candidates"]
+        assert result["registry_orphan_evidenced"] == []
+
+    @pytest.mark.asyncio
+    async def test_numeric_state_condition_entity_threshold_is_a_consumer_reference(self):
+        Path(self.config_path, "automations.yaml").write_text(
+            yaml.dump(
+                [
+                    {
+                        "id": "numeric_condition",
+                        "condition": {
+                            "condition": "numeric_state",
+                            "entity_id": "sensor.temperature",
+                            "below": "number.office_limit",
+                        },
+                        "trigger": [],
+                        "action": [],
+                    }
+                ]
+            ),
+            encoding="utf-8",
+        )
+        registry = self._registry(
+            {"entity_id": "number.office_limit", "config_entry_id": "entry_removed"}
+        )
+
+        result = await self._audit(registry)
+
+        assert "number.office_limit" in result["reference_candidates"]
+        assert result["registry_orphan_evidenced"] == []
+
+    @pytest.mark.asyncio
+    async def test_root_group_entities_are_consumer_references(self):
+        Path(self.config_path, "automations.yaml").write_text("[]\n", encoding="utf-8")
+        Path(self.config_path, "configuration.yaml").write_text(
+            "group:\n  kitchen:\n    name: Kitchen\n    entities:\n      - switch.kitchen_pin_3\n",
+            encoding="utf-8",
+        )
+        registry = self._registry(
+            {"entity_id": "switch.kitchen_pin_3", "config_entry_id": "entry_removed"}
+        )
+
+        result = await self._audit(registry)
+
+        assert result["reference_source_coverage"]["groups"] == "SCANNED"
+        assert "switch.kitchen_pin_3" in result["reference_candidates"]
+        assert result["registry_orphan_evidenced"] == []
+
+    @pytest.mark.asyncio
+    async def test_unreadable_group_source_downgrades_coverage(self):
+        Path(self.config_path, "automations.yaml").write_text("[]\n", encoding="utf-8")
+        Path(self.config_path, "configuration.yaml").write_text(
+            "group: !include missing_groups.yaml\n", encoding="utf-8"
+        )
+        registry = self._registry(
+            {"entity_id": "switch.kitchen_pin_3", "config_entry_id": "entry_removed"}
+        )
+
+        result = await self._audit(registry)
+
+        assert result["reference_source_coverage"]["groups"] == "PARTIAL"
+        assert result["reference_coverage_complete"] is False
+        assert result["registry_orphan_evidenced"] == []
+
+    @pytest.mark.asyncio
+    async def test_group_list_include_entities_are_consumer_references(self):
+        Path(self.config_path, "automations.yaml").write_text("[]\n", encoding="utf-8")
+        Path(self.config_path, "configuration.yaml").write_text(
+            "group: !include groups_list.yaml\n", encoding="utf-8"
+        )
+        Path(self.config_path, "groups_list.yaml").write_text(
+            "- name: office\n  entities:\n    - light.office\n", encoding="utf-8"
+        )
+        registry = self._registry({"entity_id": "light.office", "config_entry_id": "entry_removed"})
+
+        result = await self._audit(registry)
+
+        assert result["reference_source_coverage"]["groups"] == "SCANNED"
+        assert "light.office" in result["reference_candidates"]
         assert result["registry_orphan_evidenced"] == []
 
     @pytest.mark.asyncio
@@ -4603,6 +4760,226 @@ class TestAuditConfigOrphans:
         assert "observed_at_utc" not in finding["owner_evidence"]
 
     @pytest.mark.asyncio
+    async def test_unreadable_entity_registry_does_not_create_missing_references(self):
+        Path(self.config_path, "automations.yaml").write_text(
+            "- id: reference\n"
+            "  trigger: []\n"
+            "  action:\n"
+            "    - service: light.turn_on\n"
+            "      target:\n"
+            "        entity_id: light.office\n",
+            encoding="utf-8",
+        )
+        self._write_storage_registries(entity_registry=b"{invalid-utf8\xff")
+        Path(self.config_path, "configuration.yaml").write_text("group: {}\n", encoding="utf-8")
+
+        def request(_url, _token, endpoint, **_kwargs):
+            if endpoint == "/api/config/config_entries/entry":
+                return {"success": True, "data": []}
+            return {"success": True, "data": []}
+
+        with patch("tools.composite.make_ha_request", side_effect=request):
+            result = json.loads(await self.mcp._tools["audit_config_orphans"]())
+
+        assert result["success"] is True
+        assert result["data_quality"]["overall"] == "partial"
+        assert result["data_quality"]["entity_registry"] == "unavailable"
+        assert result["data_quality"]["device_registry"] == "complete"
+        assert result["data_quality"]["config_entries_registry"] == "complete"
+        assert result["broken_references"] == []
+        assert result["broken_reference_count"] == 0
+        assert not any(
+            item["class"] == "MISSING_REFERENCE_CANDIDATE" for item in result["findings"]
+        )
+
+    @pytest.mark.asyncio
+    async def test_structurally_invalid_entity_registry_does_not_create_missing_references(self):
+        Path(self.config_path, "automations.yaml").write_text(
+            "- id: reference\n"
+            "  trigger: []\n"
+            "  action:\n"
+            "    - service: light.turn_on\n"
+            "      target:\n"
+            "        entity_id: light.office\n",
+            encoding="utf-8",
+        )
+        self._write_storage_registries(entity_registry='{"data": {"entities": "not-a-list"}}')
+        Path(self.config_path, "configuration.yaml").write_text("group: {}\n", encoding="utf-8")
+
+        def request(_url, _token, endpoint, **_kwargs):
+            if endpoint == "/api/config/config_entries/entry":
+                return {"success": True, "data": []}
+            return {"success": True, "data": []}
+
+        with patch("tools.composite.make_ha_request", side_effect=request):
+            result = json.loads(await self.mcp._tools["audit_config_orphans"]())
+
+        assert result["success"] is True
+        assert result["data_quality"]["overall"] == "partial"
+        assert result["data_quality"]["entity_registry"] == "unavailable"
+        assert result["data_quality"]["device_registry"] == "complete"
+        assert result["data_quality"]["config_entries_registry"] == "complete"
+        assert result["broken_references"] == []
+        assert result["broken_reference_count"] == 0
+        assert not any(
+            item["class"] == "MISSING_REFERENCE_CANDIDATE" for item in result["findings"]
+        )
+
+    @pytest.mark.asyncio
+    async def test_valid_empty_entity_registry_still_reports_missing_references(self):
+        self._write_light_office_reference()
+        self._write_storage_registries(entity_registry='{"data": {"entities": []}}')
+
+        result = await self._audit_real_registries()
+
+        assert result["success"] is True
+        assert result["data_quality"]["entity_registry"] == "complete"
+        assert result["broken_references"] == ["light.office"]
+        assert self._has_missing_reference(result, "light.office")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "rows",
+        ["[{}]", "[null]", '[{"entity_id": " light.office "}]'],
+    )
+    async def test_registry_rows_without_a_clean_identity_are_unavailable(self, rows):
+        self._write_light_office_reference()
+        self._write_storage_registries(entity_registry='{"data": {"entities": ' + rows + "}}")
+
+        result = await self._audit_real_registries()
+
+        assert result["success"] is True
+        assert result["data_quality"]["overall"] == "partial"
+        assert result["data_quality"]["entity_registry"] == "unavailable"
+        assert result["data_quality"]["device_registry"] == "complete"
+        assert result["data_quality"]["config_entries_registry"] == "complete"
+        assert result["broken_references"] == []
+        assert not self._has_missing_reference(result, "light.office")
+
+    @pytest.mark.asyncio
+    async def test_registry_without_a_data_object_is_unavailable(self):
+        self._write_light_office_reference()
+        self._write_storage_registries(entity_registry="{}")
+
+        result = await self._audit_real_registries()
+
+        assert result["success"] is True
+        assert result["data_quality"]["entity_registry"] == "unavailable"
+        assert result["broken_references"] == []
+        assert not self._has_missing_reference(result, "light.office")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("registry_name", "quality_key"),
+        [
+            ("core.entity_registry", "entity_registry"),
+            ("core.device_registry", "device_registry"),
+            ("core.config_entries", "config_entries_registry"),
+        ],
+    )
+    async def test_warm_cache_does_not_mask_a_removed_registry(self, registry_name, quality_key):
+        from tools.utils import load_registry
+
+        self._write_light_office_reference()
+        self._write_storage_registries()
+        load_registry(registry_name, self.config_path)
+        (Path(self.config_path, ".storage", registry_name)).unlink()
+
+        result = await self._audit_real_registries()
+
+        assert result["success"] is True
+        assert result["data_quality"][quality_key] == "unavailable"
+        if quality_key == "entity_registry":
+            assert result["broken_references"] == []
+            assert not self._has_missing_reference(result, "light.office")
+
+    @pytest.mark.asyncio
+    async def test_unusable_device_registry_blocks_device_owned_promotion(self):
+        Path(self.config_path, "automations.yaml").write_text("[]\n", encoding="utf-8")
+        Path(self.config_path, "configuration.yaml").write_text("group: {}\n", encoding="utf-8")
+        self._write_storage_registries(
+            entity_registry=(
+                '{"data": {"entities": [{"entity_id": "light.office",'
+                ' "device_id": "device_shared", "platform": "light", "unique_id": "office"}]}}'
+            ),
+            device_registry=(
+                '{"data": {"devices": [{"id": "device_shared",'
+                ' "config_entries": ["entry_disabled"]}, null]}}'
+            ),
+        )
+
+        result = await self._audit_real_registries(
+            states=[
+                {
+                    "entity_id": "light.office",
+                    "state": "unavailable",
+                    "attributes": {"restored": True},
+                }
+            ]
+        )
+
+        assert result["success"] is True
+        assert result["data_quality"]["device_registry"] == "unavailable"
+        assert result["registry_orphan_evidenced"] == []
+        assert self._finding(result, "light.office")["coverage"]["reasons"] == [
+            "DEVICE_REGISTRY_UNAVAILABLE"
+        ]
+
+    @pytest.mark.asyncio
+    async def test_unresolved_group_member_tag_downgrades_coverage(self):
+        Path(self.config_path, "automations.yaml").write_text("[]\n", encoding="utf-8")
+        Path(self.config_path, "configuration.yaml").write_text(
+            "group:\n  kitchen:\n    name: Kitchen\n    entities: !secret group_members\n",
+            encoding="utf-8",
+        )
+        registry = self._registry(
+            {"entity_id": "switch.kitchen_pin_3", "config_entry_id": "entry_removed"}
+        )
+
+        result = await self._audit(registry)
+
+        assert result["reference_source_coverage"]["groups"] == "PARTIAL"
+        assert result["registry_orphan_evidenced"] == []
+
+    @pytest.mark.asyncio
+    async def test_unresolved_group_member_key_downgrades_coverage(self):
+        Path(self.config_path, "automations.yaml").write_text("[]\n", encoding="utf-8")
+        Path(self.config_path, "configuration.yaml").write_text(
+            "group:\n  kitchen:\n    !secret members_key:\n      - light.office\n",
+            encoding="utf-8",
+        )
+
+        result = await self._audit(self._registry())
+
+        assert result["reference_source_coverage"]["groups"] == "PARTIAL"
+
+    @pytest.mark.asyncio
+    async def test_numeric_literal_thresholds_are_not_references(self):
+        Path(self.config_path, "automations.yaml").write_text(
+            yaml.dump(
+                [
+                    {
+                        "id": "numeric_literal",
+                        "trigger": [],
+                        "condition": {
+                            "condition": "numeric_state",
+                            "entity_id": "sensor.temperature",
+                            "above": 25,
+                            "below": 30,
+                        },
+                        "action": [],
+                    }
+                ]
+            ),
+            encoding="utf-8",
+        )
+
+        result = await self._audit(self._registry())
+
+        assert "25" not in result["reference_candidates"]
+        assert "30" not in result["reference_candidates"]
+
+    @pytest.mark.asyncio
     async def test_exception_handler(self):
         with patch("tools.composite._do_audit_config_orphans") as mock_do:
             mock_do.side_effect = RuntimeError("audit failed")
@@ -4614,6 +4991,40 @@ class TestAuditConfigOrphans:
 
 class TestAuditCoverageHelpers:
     """Focused coverage for package/template/blueprint evidence helpers."""
+
+    def test_null_group_section_is_scanned_as_empty(self):
+        from tools.composite import _collect_group_records
+
+        assert _collect_group_records("/unused", {"group": None}) == ([], "SCANNED")
+        assert _collect_group_records("/unused", {"group": "not-a-mapping"}) == ([], "PARTIAL")
+
+    def test_unresolved_group_member_tag_is_partial(self):
+        from tools.composite import _collect_group_records
+
+        records, status = _collect_group_records(
+            "/unused", {"group": {"kitchen": {"entities": HomeAssistantTag("secret", "members")}}}
+        )
+
+        assert status == "PARTIAL"
+        assert isinstance(records[0]["kitchen"]["entities"], HomeAssistantTag)
+
+    def test_unresolved_group_member_key_is_partial(self):
+        from tools.composite import _collect_group_records
+
+        tagged = {HomeAssistantTag("secret", "members_key"): ["light.office"]}
+        records, status = _collect_group_records("/unused", {"group": {"kitchen": tagged}})
+
+        assert status == "PARTIAL"
+        assert records == [{"kitchen": tagged}]
+
+    def test_numeric_definition_ids_are_normalized(self):
+        from tools.composite import _collect_definition_ids
+
+        sequence_ids = _collect_definition_ids([{"id": 0}, {"id": True}, {"id": ""}], by_key=False)
+        mapping_ids = _collect_definition_ids([{0: {}, True: {}, "": {}}], by_key=True)
+
+        assert sequence_ids == {"0"}
+        assert mapping_ids == {"0"}
 
     def test_configuration_root_states(self, tmp_path):
         from tools.composite import _read_configuration_root
