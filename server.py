@@ -282,7 +282,7 @@ def create_mcp_server() -> FastMCP:
     register_device_tools(operations, HA_CONFIG_PATH, HA_URL, HA_TOKEN)
     register_entity_dependency_tools(operations, HA_CONFIG_PATH, HA_URL, HA_TOKEN)
     register_entity_context_tools(operations, HA_CONFIG_PATH, HA_URL, HA_TOKEN)
-    register_history_tools(operations, HA_URL, HA_TOKEN)
+    register_history_tools(operations, HA_URL, HA_TOKEN, HA_CONFIG_PATH)
     register_area_tools(operations, HA_CONFIG_PATH, HA_URL, HA_TOKEN)
     register_integration_tools(operations, HA_CONFIG_PATH, HA_URL, HA_TOKEN)
     register_batch_operations_tools(operations, HA_CONFIG_PATH, HA_URL, HA_TOKEN)
