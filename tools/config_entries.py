@@ -38,19 +38,21 @@ TOOLS_VERSION = "1.0.0"
 
 
 def _get_config_entries_with_status(config_path: str) -> tuple[list[dict[str, Any]], bool]:
-    """Load config entries from the registry and report whether it was readable.
+    """Load config entries from the registry and report whether it can be trusted.
 
     Args:
         config_path: Path to the Home Assistant configuration directory.
 
     Returns:
-        The stored entries, and whether the registry source was readable.
+        The stored entries, and whether the registry source was both present
+        and readable. An absent file cannot prove that nothing is stored; a
+        present registry with an empty list can.
     """
     data = load_registry("core.config_entries", config_path)
-    readable = bool(getattr(data, "readable", True))
-    if not readable:
+    available = bool(getattr(data, "readable", True)) and bool(getattr(data, "present", True))
+    if not available:
         return [], False
-    return data.get("data", {}).get("entries", []), readable
+    return data.get("data", {}).get("entries", []), True
 
 
 def _get_config_entries(config_path: str) -> list[dict[str, Any]]:
@@ -206,7 +208,7 @@ def _do_search_config_entries(
     config_path: str,
 ) -> str:
     """Search config entries with optional filters."""
-    entries, registry_readable = _get_config_entries_with_status(config_path)
+    entries, registry_available = _get_config_entries_with_status(config_path)
 
     evidence = fetch_entry_state_evidence(ha_url, ha_token, request_fn=make_ha_request)
     api_states = dict(evidence.states) if evidence is not None else None
@@ -219,18 +221,18 @@ def _do_search_config_entries(
         and entry_id
         and entry_id == entry_id.strip()
     }
-    # An unreadable registry is not an empty one: it can neither join against
-    # the API nor prove that a stored entry has no state.
+    # An absent or unreadable registry is not an empty one: it can neither join
+    # against the API nor prove that a stored entry has no state.
     registry_join_complete = (
-        registry_readable and api_states is not None and not (set(api_states) - stored_entry_ids)
+        registry_available and api_states is not None and not (set(api_states) - stored_entry_ids)
     )
     state_source = (
         "unavailable" if api_states is None else "api" if api_states_complete else "api_degraded"
     )
 
-    if state and not registry_readable:
+    if state and not registry_available:
         return _error_response(
-            "state filter requires a readable config-entry registry; "
+            "state filter requires a present and readable config-entry registry; "
             "stored entries could not be read"
         )
     if state and api_states is None:
@@ -281,7 +283,7 @@ def _do_search_config_entries(
         return True
 
     state_complete = (
-        registry_readable
+        registry_available
         and api_states is not None
         and api_states_complete
         and not any(

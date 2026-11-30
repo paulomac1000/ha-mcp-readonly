@@ -849,16 +849,18 @@ class TestSearchConfigEntryApiStates:
         assert data["state_source"] == "api"
 
     @pytest.mark.asyncio
-    async def test_unreadable_registry_is_not_reported_as_complete(self):
-        """An unreadable registry can neither join with the API nor prove stored state."""
+    @pytest.mark.parametrize("absent", [False, True], ids=["unreadable", "absent"])
+    async def test_untrusted_registry_is_not_reported_as_complete(self, absent):
+        """An unreadable or absent registry can neither join with the API nor prove state."""
         from tools.utils import RegistryPayload
 
-        unreadable = RegistryPayload()
-        unreadable.readable = False
+        untrusted = RegistryPayload()
+        if absent:
+            untrusted.present = False
+        else:
+            untrusted.readable = False
         with ExitStack() as stack:
-            stack.enter_context(
-                patch("tools.config_entries.load_registry", return_value=unreadable)
-            )
+            stack.enter_context(patch("tools.config_entries.load_registry", return_value=untrusted))
             stack.enter_context(
                 patch("tools.config_entries.get_registry_entities")
             ).return_value = []
@@ -877,6 +879,32 @@ class TestSearchConfigEntryApiStates:
         assert unfiltered_data["registry_join_complete"] is False
         assert filtered_data["success"] is False
         assert "registry" in filtered_data["error"]
+
+    @pytest.mark.asyncio
+    async def test_present_empty_registry_remains_complete(self):
+        """A present registry with no entries is a valid empty source."""
+        from tools.utils import RegistryPayload
+
+        with ExitStack() as stack:
+            stack.enter_context(
+                patch(
+                    "tools.config_entries.load_registry",
+                    return_value=RegistryPayload({"data": {"entries": []}}),
+                )
+            )
+            stack.enter_context(
+                patch("tools.config_entries.get_registry_entities")
+            ).return_value = []
+            mock_request = stack.enter_context(patch("tools.config_entries.make_ha_request"))
+            mock_request.return_value = {"success": True, "data": []}
+
+            register_config_entry_tools(self.mock_mcp, self.config_path, self.ha_url, self.ha_token)
+            data = json.loads(self.mock_mcp._tools["search_config_entries"](state="loaded"))
+
+        assert data["success"] is True
+        assert data["state_complete"] is True
+        assert data["registry_join_complete"] is True
+        assert data["entries"] == []
 
     @pytest.mark.asyncio
     async def test_unfiltered_search_marks_stored_entries_without_api_state_incomplete(self):
