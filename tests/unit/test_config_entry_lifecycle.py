@@ -15,8 +15,10 @@ from tools.config_entry_lifecycle import (
     PARTIAL,
     UNKNOWN,
     ConfigEntryLifecycle,
+    ConfigEntryStateEvidence,
     classify_domain_lifecycle,
     classify_entry_lifecycle,
+    fetch_entry_state_evidence,
     fetch_entry_state_report,
     fetch_entry_states,
 )
@@ -155,6 +157,67 @@ class TestFetchEntryStates:
         )
 
         assert fetch_entry_state_report("http://localhost:8123", "token") == ({}, False)
+
+    def test_report_exposes_rows_disabled_ids_and_known_owner_ids(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        """The evidence report preserves API metadata for freshness checks."""
+        monkeypatch.setattr(
+            "tools.config_entry_lifecycle.make_ha_request",
+            lambda *args, **kwargs: {
+                "success": True,
+                "data": [
+                    {"entry_id": "entry_on", "state": "loaded", "disabled_by": None},
+                    {
+                        "entry_id": "entry_off",
+                        "state": "not_loaded",
+                        "disabled_by": "user",
+                    },
+                    {"entry_id": "entry_unknown", "state": "loaded"},
+                ],
+            },
+        )
+
+        evidence = fetch_entry_state_evidence("http://localhost:8123", "token")
+
+        assert evidence == ConfigEntryStateEvidence(
+            states={
+                "entry_on": "loaded",
+                "entry_off": "not_loaded",
+                "entry_unknown": "loaded",
+            },
+            rows=(
+                {"entry_id": "entry_on", "state": "loaded", "disabled_by": None},
+                {
+                    "entry_id": "entry_off",
+                    "state": "not_loaded",
+                    "disabled_by": "user",
+                },
+                {"entry_id": "entry_unknown", "state": "loaded"},
+            ),
+            complete=True,
+            disabled_owner_ids=frozenset({"entry_off"}),
+            known_owner_ids=frozenset({"entry_on", "entry_off"}),
+        )
+
+    def test_evidence_does_not_mark_an_api_row_known_without_disabled_by(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        """A row whose disable field is absent leaves that owner unknown."""
+        monkeypatch.setattr(
+            "tools.config_entry_lifecycle.make_ha_request",
+            lambda *args, **kwargs: {
+                "success": True,
+                "data": [{"entry_id": "entry_unknown", "state": "loaded"}],
+            },
+        )
+
+        evidence = fetch_entry_state_evidence("http://localhost:8123", "token")
+
+        assert evidence is not None
+        assert evidence.complete is True
+        assert evidence.disabled_owner_ids == frozenset()
+        assert evidence.known_owner_ids == frozenset()
 
     def test_calls_config_entry_endpoint(self, monkeypatch: pytest.MonkeyPatch):
         """The request targets the config entry REST endpoint with a raised timeout."""

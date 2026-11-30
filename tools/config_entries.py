@@ -9,11 +9,12 @@ Provides tools for managing Home Assistant config entries:
 
 import logging
 import re
+from collections.abc import Mapping
 from typing import Any
 
 from tools.config_entry_lifecycle import (
     classify_entry_lifecycle,
-    fetch_entry_state_report,
+    fetch_entry_state_evidence,
     fetch_entry_states,
 )
 from tools.utils import (
@@ -185,16 +186,18 @@ def _do_search_config_entries(
     """Search config entries with optional filters."""
     entries = _get_config_entries(config_path)
 
-    report = fetch_entry_state_report(ha_url, ha_token, request_fn=make_ha_request)
-    api_states = report[0] if report is not None else None
-    api_states_complete = report[1] if report is not None else False
+    evidence = fetch_entry_state_evidence(ha_url, ha_token, request_fn=make_ha_request)
+    api_states = dict(evidence.states) if evidence is not None else None
+    api_rows = evidence.rows if evidence is not None else ()
+    api_states_complete = evidence.complete if evidence is not None else False
     stored_entry_ids = {
         entry_id
         for entry in entries
-        if isinstance(entry_id := entry.get("entry_id"), str) and entry_id
+        if isinstance(entry_id := entry.get("entry_id"), str)
+        and entry_id
+        and entry_id == entry_id.strip()
     }
     registry_join_complete = api_states is not None and not (set(api_states) - stored_entry_ids)
-    state_complete = api_states_complete and registry_join_complete
     state_source = (
         "unavailable" if api_states is None else "api" if api_states_complete else "api_degraded"
     )
@@ -209,11 +212,24 @@ def _do_search_config_entries(
             "state filter requires a complete Home Assistant config-entry response; "
             "malformed rows may hide matching entries"
         )
+
+    def omitted_api_entry_matches_all_filters(row: Mapping[str, Any], entry_id: str) -> bool:
+        if state and row.get("state") != state:
+            return False
+        if domain and row.get("domain") != domain.lower():
+            return False
+        if title and title.lower() not in str(row.get("title") or "").lower():
+            return False
+        if disabled_only and not row.get("disabled_by"):
+            return False
+        return entry_id not in stored_entry_ids
+
     omitted_api_matches = (
         {
             entry_id
-            for entry_id, api_state in api_states.items()
-            if entry_id not in stored_entry_ids and api_state == state
+            for row in api_rows
+            if isinstance(entry_id := row.get("entry_id"), str)
+            and omitted_api_entry_matches_all_filters(row, entry_id)
         }
         if state and api_states is not None
         else set()
@@ -223,6 +239,30 @@ def _do_search_config_entries(
             "state filter requires a complete config-entry registry join; "
             "the API reported matching entries absent from stored registry data"
         )
+
+    def stored_entry_matches_non_state_filters(entry: Mapping[str, Any]) -> bool:
+        if domain and entry.get("domain") != domain.lower():
+            return False
+        if title and title.lower() not in str(entry.get("title") or "").lower():
+            return False
+        if disabled_only and not entry.get("disabled_by"):
+            return False
+        return True
+
+    state_complete = (
+        api_states is not None
+        and api_states_complete
+        and not any(
+            stored_entry_matches_non_state_filters(entry)
+            and (
+                not isinstance(entry_id := entry.get("entry_id"), str)
+                or not entry_id
+                or entry_id != entry_id.strip()
+                or entry_id not in api_states
+            )
+            for entry in entries
+        )
+    )
 
     all_entities = get_registry_entities(config_path) if with_entities else []
     results = []
