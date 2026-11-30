@@ -487,7 +487,7 @@ def load_registry(
             _REGISTRY_CACHE[cache_key] = (data, now)
         return data  # type: ignore[no-any-return]
 
-    except (OSError, json.JSONDecodeError, KeyError) as exc:
+    except (OSError, UnicodeError, json.JSONDecodeError, KeyError) as exc:
         logger.warning(f"Error loading registry {registry_name}: {exc}")
         with _CACHE_LOCK:
             _REGISTRY_CACHE.pop(cache_key, None)

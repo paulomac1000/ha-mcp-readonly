@@ -15,8 +15,11 @@ from tools.config_entry_lifecycle import (
     PARTIAL,
     UNKNOWN,
     ConfigEntryLifecycle,
+    ConfigEntryStateEvidence,
     classify_domain_lifecycle,
     classify_entry_lifecycle,
+    fetch_entry_state_evidence,
+    fetch_entry_state_report,
     fetch_entry_states,
 )
 
@@ -75,6 +78,146 @@ class TestFetchEntryStates:
         )
 
         assert fetch_entry_states("http://localhost:8123", "token") == {"entry_ok": "loaded"}
+
+    def test_skips_items_that_are_not_objects(self, monkeypatch: pytest.MonkeyPatch):
+        """List items that are not objects are ignored instead of raising."""
+        monkeypatch.setattr(
+            "tools.config_entry_lifecycle.make_ha_request",
+            lambda *args, **kwargs: {
+                "success": True,
+                "data": ["not-an-object", None, 7, {"entry_id": "entry_ok", "state": "loaded"}],
+            },
+        )
+
+        assert fetch_entry_states("http://localhost:8123", "token") == {"entry_ok": "loaded"}
+
+    def test_report_separates_a_degraded_response_from_a_valid_empty_one(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        """A row that carries no usable state makes the report incomplete."""
+        responses = iter(
+            [
+                {"success": True, "data": [None]},
+                {"success": True, "data": []},
+                {
+                    "success": True,
+                    "data": [{"entry_id": "entry_ok", "state": "loaded"}, {"entry_id": "only"}],
+                },
+                {"success": False},
+            ]
+        )
+        monkeypatch.setattr(
+            "tools.config_entry_lifecycle.make_ha_request",
+            lambda *args, **kwargs: next(responses),
+        )
+
+        assert fetch_entry_state_report("http://localhost:8123", "token") == ({}, False)
+        assert fetch_entry_state_report("http://localhost:8123", "token") == ({}, True)
+        report = fetch_entry_state_report("http://localhost:8123", "token")
+        assert report == ({"entry_ok": "loaded"}, False)
+        assert fetch_entry_state_report("http://localhost:8123", "token") is None
+
+    def test_report_rejects_empty_entry_ids_and_states(self, monkeypatch: pytest.MonkeyPatch):
+        """Empty identifiers and states cannot make a degraded response complete."""
+        monkeypatch.setattr(
+            "tools.config_entry_lifecycle.make_ha_request",
+            lambda *args, **kwargs: {
+                "success": True,
+                "data": [
+                    {"entry_id": "entry_ok", "state": "loaded"},
+                    {"entry_id": "", "state": "loaded"},
+                    {"entry_id": "entry_empty_state", "state": ""},
+                ],
+            },
+        )
+
+        assert fetch_entry_state_report("http://localhost:8123", "token") == (
+            {"entry_ok": "loaded"},
+            False,
+        )
+
+    def test_report_rejects_whitespace_and_duplicate_entry_rows(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Whitespace-only values and duplicate ids cannot make a report complete."""
+        monkeypatch.setattr(
+            "tools.config_entry_lifecycle.make_ha_request",
+            lambda *args, **kwargs: {
+                "success": True,
+                "data": [
+                    {"entry_id": "entry_ok", "state": "loaded"},
+                    {"entry_id": "entry_ok", "state": "setup_retry"},
+                    {"entry_id": "entry_ok", "state": "loaded"},
+                    {"entry_id": "   ", "state": "loaded"},
+                    {"entry_id": "entry_whitespace_state", "state": "   "},
+                    {"entry_id": " entry_padded ", "state": "loaded"},
+                    {"entry_id": "entry_padded_state", "state": " loaded "},
+                ],
+            },
+        )
+
+        assert fetch_entry_state_report("http://localhost:8123", "token") == ({}, False)
+
+    def test_report_exposes_rows_disabled_ids_and_known_owner_ids(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        """The evidence report preserves API metadata for freshness checks."""
+        monkeypatch.setattr(
+            "tools.config_entry_lifecycle.make_ha_request",
+            lambda *args, **kwargs: {
+                "success": True,
+                "data": [
+                    {"entry_id": "entry_on", "state": "loaded", "disabled_by": None},
+                    {
+                        "entry_id": "entry_off",
+                        "state": "not_loaded",
+                        "disabled_by": "user",
+                    },
+                    {"entry_id": "entry_unknown", "state": "loaded"},
+                ],
+            },
+        )
+
+        evidence = fetch_entry_state_evidence("http://localhost:8123", "token")
+
+        assert evidence == ConfigEntryStateEvidence(
+            states={
+                "entry_on": "loaded",
+                "entry_off": "not_loaded",
+                "entry_unknown": "loaded",
+            },
+            rows=(
+                {"entry_id": "entry_on", "state": "loaded", "disabled_by": None},
+                {
+                    "entry_id": "entry_off",
+                    "state": "not_loaded",
+                    "disabled_by": "user",
+                },
+                {"entry_id": "entry_unknown", "state": "loaded"},
+            ),
+            complete=True,
+            disabled_owner_ids=frozenset({"entry_off"}),
+            known_owner_ids=frozenset({"entry_on", "entry_off"}),
+        )
+
+    def test_evidence_does_not_mark_an_api_row_known_without_disabled_by(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        """A row whose disable field is absent leaves that owner unknown."""
+        monkeypatch.setattr(
+            "tools.config_entry_lifecycle.make_ha_request",
+            lambda *args, **kwargs: {
+                "success": True,
+                "data": [{"entry_id": "entry_unknown", "state": "loaded"}],
+            },
+        )
+
+        evidence = fetch_entry_state_evidence("http://localhost:8123", "token")
+
+        assert evidence is not None
+        assert evidence.complete is True
+        assert evidence.disabled_owner_ids == frozenset()
+        assert evidence.known_owner_ids == frozenset()
 
     def test_calls_config_entry_endpoint(self, monkeypatch: pytest.MonkeyPatch):
         """The request targets the config entry REST endpoint with a raised timeout."""

@@ -9,6 +9,7 @@ Provides lifecycle classification for Home Assistant config entries:
 """
 
 import logging
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from typing import Any, Protocol
 
@@ -62,10 +63,128 @@ class ConfigEntryLifecycle:
     disabled_by: str | None
 
 
+@dataclass(frozen=True, slots=True)
+class ConfigEntryStateEvidence:
+    """Authoritative config-entry API evidence from one response.
+
+    Attributes:
+        states: Entry ID to API state for rows usable for lifecycle evidence.
+        rows: Usable API rows with stable IDs, preserving response metadata.
+        complete: Whether every row of the response was usable.
+        disabled_owner_ids: Entry IDs explicitly disabled by this response.
+        known_owner_ids: Entry IDs for which this response reports enabled or
+            disabled status. A row without ``disabled_by`` stays unknown.
+    """
+
+    states: Mapping[str, str]
+    rows: tuple[Mapping[str, Any], ...]
+    complete: bool
+    disabled_owner_ids: frozenset[str]
+    known_owner_ids: frozenset[str]
+
+
 class HARequestFn(Protocol):
     def __call__(
         self, ha_url: str | None, ha_token: str | None, endpoint: str, *, timeout: int = 10
     ) -> dict[str, Any]: ...
+
+
+def _entry_state_evidence_from_result(
+    result: dict[str, Any],
+) -> ConfigEntryStateEvidence | None:
+    """Parse one config-entry API response into bounded evidence."""
+    if not result.get("success") or not isinstance(result.get("data"), list):
+        return None
+    states: dict[str, str] = {}
+    rows: list[Mapping[str, Any]] = []
+    disabled_owner_ids: set[str] = set()
+    known_owner_ids: set[str] = set()
+    conflicted_ids: set[str] = set()
+    complete = True
+    for entry in result["data"]:
+        if not isinstance(entry, dict):
+            complete = False
+            continue
+        entry_id = entry.get("entry_id")
+        if not isinstance(entry_id, str) or not entry_id or entry_id != entry_id.strip():
+            complete = False
+            continue
+        if entry_id in conflicted_ids:
+            complete = False
+            continue
+        if entry_id in states:
+            conflicted_ids.add(entry_id)
+            states.pop(entry_id, None)
+            rows = [row for row in rows if row.get("entry_id") != entry_id]
+            disabled_owner_ids.discard(entry_id)
+            known_owner_ids.discard(entry_id)
+            complete = False
+            continue
+
+        disabled_by = entry.get("disabled_by")
+        has_usable_disable_field = "disabled_by" in entry and (
+            disabled_by is None or (isinstance(disabled_by, str) and disabled_by)
+        )
+        if has_usable_disable_field:
+            known_owner_ids.add(entry_id)
+            if disabled_by:
+                disabled_owner_ids.add(entry_id)
+
+        state = entry.get("state")
+        if not isinstance(state, str) or not state or state != state.strip():
+            complete = False
+            continue
+
+        states[entry_id] = state
+        rows.append(entry)
+    return ConfigEntryStateEvidence(
+        states=states,
+        rows=tuple(rows),
+        complete=complete,
+        disabled_owner_ids=frozenset(disabled_owner_ids),
+        known_owner_ids=frozenset(known_owner_ids),
+    )
+
+
+def fetch_entry_state_evidence(
+    ha_url: str | None, ha_token: str | None, *, request_fn: HARequestFn | None = None
+) -> ConfigEntryStateEvidence | None:
+    """Fetch config-entry states, API metadata, and response completeness.
+
+    Args:
+        ha_url: Home Assistant base URL, or None when unconfigured.
+        ha_token: Long-lived access token, or None when unconfigured.
+
+    Returns:
+        Evidence from one authoritative config-entry response, or None when the
+        API is unreachable. Rows are excluded when their identity or state is
+        ambiguous; the completeness flag records that gap.
+    """
+    result = (request_fn or make_ha_request)(
+        ha_url, ha_token, "/api/config/config_entries/entry", timeout=30
+    )
+    return _entry_state_evidence_from_result(result)
+
+
+def fetch_entry_state_report(
+    ha_url: str | None, ha_token: str | None, *, request_fn: HARequestFn | None = None
+) -> tuple[dict[str, str], bool] | None:
+    """Fetch per-entry states and whether every row of the response was usable.
+
+    Args:
+        ha_url: Home Assistant base URL, or None when unconfigured.
+        ha_token: Long-lived access token, or None when unconfigured.
+
+    Returns:
+        The mapping of entry_id to API state and whether the response was
+        complete, or None when the API is unreachable. A row that is not an
+        object, or that carries no entry id or state, makes the report
+        incomplete: the entries it would have listed are then unknown.
+    """
+    evidence = fetch_entry_state_evidence(ha_url, ha_token, request_fn=request_fn)
+    if evidence is None:
+        return None
+    return dict(evidence.states), evidence.complete
 
 
 def fetch_entry_states(
@@ -84,18 +203,8 @@ def fetch_entry_states(
         Mapping of entry_id to API state, or None when the API is unreachable
         so callers can distinguish "no state available" from a real state.
     """
-    result = (request_fn or make_ha_request)(
-        ha_url, ha_token, "/api/config/config_entries/entry", timeout=30
-    )
-    if not result.get("success") or not isinstance(result.get("data"), list):
-        return None
-    states: dict[str, str] = {}
-    for entry in result["data"]:
-        entry_id = entry.get("entry_id")
-        state = entry.get("state")
-        if isinstance(entry_id, str) and isinstance(state, str):
-            states[entry_id] = state
-    return states
+    report = fetch_entry_state_report(ha_url, ha_token, request_fn=request_fn)
+    return None if report is None else report[0]
 
 
 def classify_entry_lifecycle(
