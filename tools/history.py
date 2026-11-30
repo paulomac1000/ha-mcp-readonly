@@ -623,16 +623,16 @@ def _do_get_recent_state_changes(
     row_kinds: Counter[str] = Counter()
     original_index = 0
     earliest_sample_utc: datetime | None = None
+    earliest_by_entity: dict[str, datetime] = {}
     baseline_states: dict[str, str] = {}
+    baseline_keys: dict[str, tuple[datetime, int, int]] = {}
     # Per-entity last in-window state, tracked during chronological
-    # reconstruction by (UTC timestamp, source index) so equal timestamps
-    # follow source order and split groups cannot overwrite newer rows with
-    # older ones; the descending display sort is presentation only.
+    # reconstruction by (UTC timestamp, group index, source index) so equal
+    # timestamps follow source order and split groups cannot overwrite newer
+    # rows with older ones; the descending display sort is presentation only.
     last_observed: dict[str, str] = {}
-    last_seen_keys: dict[str, tuple[datetime, int]] = {}
-    latest_change: tuple[datetime, str, str | None, str] | None = None
-
-    for entity_history in history_data:
+    last_seen_keys: dict[str, tuple[datetime, int, int]] = {}
+    for group_index, entity_history in enumerate(history_data):
         if not isinstance(entity_history, list) or not entity_history:
             continue
         entity_id = entity_history[0].get("entity_id")
@@ -658,6 +658,9 @@ def _do_get_recent_state_changes(
             ts = ts.astimezone(UTC)
             if earliest_sample_utc is None or ts < earliest_sample_utc:
                 earliest_sample_utc = ts
+            entity_earliest = earliest_by_entity.get(entity_id)
+            if entity_earliest is None or ts < entity_earliest:
+                earliest_by_entity[entity_id] = ts
             parsed_rows.append((ts, source_index, state))
         parsed_rows.sort(key=lambda item: (item[0], item[1]))
 
@@ -666,24 +669,25 @@ def _do_get_recent_state_changes(
         for ts, source_index, state in parsed_rows:
             to_state = state["state"]
             if ts < start_time:
+                baseline_key = (ts, group_index, source_index)
+                previous_baseline = baseline_keys.get(entity_id)
+                if previous_baseline is None or baseline_key > previous_baseline:
+                    baseline_keys[entity_id] = baseline_key
+                    baseline_states[entity_id] = to_state
                 prev_state = to_state
                 previous_identity = (entity_id, ts.isoformat(), to_state)
-                baseline_states[entity_id] = to_state
                 row_kinds["baseline"] += 1
                 continue
             if ts > end_time:
                 continue
-            # (UTC timestamp, source index) decides which row is the entity's
-            # last in-window state, so split groups and equal timestamps
-            # cannot let an older row overwrite a newer one.
-            seen_key = (ts, source_index)
+            # (UTC timestamp, group index, source index) decides which row is
+            # the entity's last in-window state, so split groups and equal
+            # timestamps cannot let an older row overwrite a newer one.
+            seen_key = (ts, group_index, source_index)
             previous_key = last_seen_keys.get(entity_id)
             if previous_key is None or seen_key > previous_key:
                 last_seen_keys[entity_id] = seen_key
                 last_observed[entity_id] = to_state
-            overall_key = (ts, entity_id)
-            if latest_change is None or overall_key > (latest_change[0], latest_change[1]):
-                latest_change = (ts, entity_id, state.get("last_changed"), to_state)
             identity = (entity_id, ts.isoformat(), to_state)
             row_kind = (
                 "duplicate"
@@ -713,6 +717,20 @@ def _do_get_recent_state_changes(
     for sequence, change in enumerate(changes_list):
         change["sequence"] = sequence
         change.pop("original_index", None)
+
+    # The summary's last observed change is the newest per-entity winner; ties
+    # on the timestamp keep the ascending entity-id order of the old display
+    # sort instead of depending on group arrival order.
+    latest_change: tuple[datetime, str, str, str] | None = None
+    if last_seen_keys:
+        latest_ts = max(key[0] for key in last_seen_keys.values())
+        winner_entity = min(entity for entity, key in last_seen_keys.items() if key[0] == latest_ts)
+        latest_change = (
+            latest_ts,
+            winner_entity,
+            latest_ts.isoformat(),
+            last_observed[winner_entity],
+        )
 
     covered = sorted(item["utc_timestamp"] for item in changes_list)
     evidence = json.dumps(
@@ -814,6 +832,17 @@ def _do_get_recent_state_changes(
         if truncated
         else None
     )
+    # Recorder retention must hold for every selected entity: a global
+    # earliest sample can hide one entity's missing history behind another
+    # entity's baseline.
+    retention_coverage = "UNKNOWN_NO_SAMPLES"
+    if request_entities and earliest_by_entity:
+        samples = [earliest_by_entity.get(entity_id) for entity_id in request_entities]
+        if all(sample is not None and sample <= start_time for sample in samples):
+            retention_coverage = "COVERS_REQUESTED_WINDOW"
+        else:
+            retention_coverage = "PARTIAL"
+
     response = {
         "period_minutes": period_minutes,
         "total_changes": len(changes_list),
@@ -832,13 +861,7 @@ def _do_get_recent_state_changes(
             "end_utc": covered[-1] if covered else None,
             "observed_rows": len(changes_list),
             "completeness": "NO_SAMPLES_IN_WINDOW" if not changes_list else "PARTIAL",
-            "retention_coverage": (
-                "UNKNOWN_NO_SAMPLES"
-                if earliest_sample_utc is None
-                else "COVERS_REQUESTED_WINDOW"
-                if earliest_sample_utc <= start_time
-                else "PARTIAL"
-            ),
+            "retention_coverage": retention_coverage,
             "earliest_sample_utc": earliest_sample_utc.isoformat() if earliest_sample_utc else None,
             "recorder_generation": "UNKNOWN",
             "ha_boot_generation": "UNKNOWN",
