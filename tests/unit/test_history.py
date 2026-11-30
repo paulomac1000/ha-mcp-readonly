@@ -825,12 +825,21 @@ class TestCurrentStateCorrelation:
         row.update(overrides)
         return row
 
-    async def _run(self, mock_mcp, ha_url, ha_token, side_effect, config_path=None, **kwargs):
+    async def _run(
+        self,
+        mock_mcp,
+        ha_url,
+        ha_token,
+        side_effect,
+        config_path=None,
+        entity_ids="switch.one",
+        **kwargs,
+    ):
         register_history_tools(mock_mcp, ha_url, ha_token, config_path=config_path)
         with patch("tools.history.make_ha_request", side_effect=side_effect):
             return json.loads(
                 await mock_mcp._tools["get_recent_state_changes"](
-                    entity_ids="switch.one", minutes=2, **kwargs
+                    entity_ids=entity_ids, minutes=2, **kwargs
                 )
             )
 
@@ -1011,6 +1020,7 @@ class TestCurrentStateCorrelation:
             ha_url,
             ha_token,
             _history_and_states(self._history()),
+            entity_ids=None,
             domains="climate",
         )
 
