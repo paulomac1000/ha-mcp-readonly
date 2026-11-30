@@ -237,6 +237,15 @@ def test_config_present_not_loaded_when_entity_off() -> None:
     assert result["state"] == CONFIG_PRESENT_NOT_LOADED
 
 
+def test_config_present_not_loaded_when_owning_entry_not_loaded() -> None:
+    # tools.config_entry_lifecycle (#75) reports CONFIGURED_NOT_LOADED for an
+    # entry that exists but did not load; an entity state alone cannot be green.
+    result = classify_owner_load(
+        _owner(entity_state="on", entry_lifecycle_state="CONFIGURED_NOT_LOADED")
+    )
+    assert result["state"] == CONFIG_PRESENT_NOT_LOADED
+
+
 def test_unknown_when_entity_state_unobservable() -> None:
     result = classify_owner_load(_owner(entity_state=None))
     assert result["state"] == STATE_UNKNOWN
