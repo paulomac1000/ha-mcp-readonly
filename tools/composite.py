@@ -1023,7 +1023,11 @@ def _blueprint_inputs_with_defaults(declared: Any, supplied: dict[str, Any]) -> 
 
 
 def _has_unresolved_source_tag(value: Any, _visited: set[int] | None = None) -> bool:
-    """Return whether a resolved blueprint still contains an unexpanded YAML tag."""
+    """Return whether a resolved blueprint still contains an unexpanded YAML tag.
+
+    Mapping keys are inspected as well as values: a tagged key hides the
+    meaning of the members listed under it just as a tagged value does.
+    """
     if isinstance(value, HomeAssistantTag):
         return True
     if not isinstance(value, (dict, list)):
@@ -1033,8 +1037,12 @@ def _has_unresolved_source_tag(value: Any, _visited: set[int] | None = None) -> 
     if identity in visited:
         return False
     visited.add(identity)
-    children = value if isinstance(value, list) else value.values()
-    return any(_has_unresolved_source_tag(child, visited) for child in children)
+    if isinstance(value, list):
+        return any(_has_unresolved_source_tag(child, visited) for child in value)
+    return any(
+        _has_unresolved_source_tag(key, visited) or _has_unresolved_source_tag(child, visited)
+        for key, child in value.items()
+    )
 
 
 def _has_unresolved_input(value: Any) -> bool:
@@ -2772,6 +2780,7 @@ def _do_audit_config_orphans(
                     unknown_state_ids=unknown_state_ids_frozen,
                 ),
                 entry_states_complete,
+                devices_available=device_registry_usable,
             )
             if finding_class == REGISTRY_ORPHAN_EVIDENCED:
                 evidenced_entities.append(entity_id)

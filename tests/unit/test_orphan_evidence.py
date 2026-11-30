@@ -26,7 +26,12 @@ NO_ENTITIES_IN_RUNTIME = RuntimeEvidence(states={}, defined_ids={})
 
 
 def classify(
-    entity, entry_states=None, runtime=None, referenced=frozenset(), entry_states_complete=True
+    entity,
+    entry_states=None,
+    runtime=None,
+    referenced=frozenset(),
+    entry_states_complete=True,
+    **kwargs,
 ):
     """Classify one unreferenced registry entity under the given evidence."""
     return classify_registry_entity(
@@ -39,6 +44,7 @@ def classify(
         entry_states,
         runtime,
         entry_states_complete,
+        **kwargs,
     )
 
 
@@ -466,6 +472,41 @@ def test_malformed_direct_owner_link_does_not_fall_back_to_a_device():
 
     assert owner.kind == "unattributed"
     assert owner.config_entry_id is None
+
+
+def test_unavailable_device_registry_blocks_device_owned_promotion():
+    entity = {
+        "entity_id": "light.office",
+        "device_id": "device_shared",
+        "platform": "light",
+        "unique_id": "office",
+    }
+    runtime = RuntimeEvidence(
+        states={"light.office": {"attributes": {"restored": True}}},
+        defined_ids={},
+    )
+
+    finding, _owner, reasons = classify(entity, None, runtime, devices_available=False)
+
+    assert finding == REGISTRY_ORPHAN_CANDIDATE
+    assert reasons == ["DEVICE_REGISTRY_UNAVAILABLE"]
+
+
+def test_device_owned_entity_still_classifies_with_an_available_registry():
+    entity = {
+        "entity_id": "light.office",
+        "device_id": "device_shared",
+        "platform": "light",
+        "unique_id": "office",
+    }
+    runtime = RuntimeEvidence(
+        states={"light.office": {"attributes": {"restored": True}}},
+        defined_ids={},
+    )
+
+    finding, _owner, _reasons = classify(entity, None, runtime, devices_available=True)
+
+    assert finding == REGISTRY_ORPHAN_EVIDENCED
 
 
 def test_wrong_typed_direct_owner_link_does_not_fall_back_to_a_device():
