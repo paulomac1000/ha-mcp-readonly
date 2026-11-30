@@ -6,6 +6,7 @@ Provides tools for analyzing entity history:
 - get_recent_state_changes(minutes, domains)
 """
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -503,12 +504,21 @@ def _correlate_current_states(
 
 MAX_TRACE_ITEMS = 5
 TRACE_RUNS_PER_ITEM = 3
+MAX_TRACE_ITEM_ID_CHARS = 128
 MAX_CAUSAL_TIMELINE_ENTRIES = 40
-_TRACE_ITEM_ID = re.compile(r"^(automation|script)\.[a-z0-9_]+$")
+MAX_CAUSAL_TRACE_ENTRIES = 10
+_TRACE_DOMAINS = ("automation", "script")
 
 
-def _parse_trace_items(value: str | None) -> tuple[tuple[str, str], ...] | str | None:
+def _parse_trace_items(
+    value: str | None,
+) -> tuple[tuple[str, str], ...] | tuple[str, str] | None:
     """Parse the optional exact trace selection into canonical items.
+
+    A configured identifier is an exact, case-sensitive configuration id, not
+    an entity slug, so only its length and shape are bounded here; the same
+    identifier is accepted by the standalone trace tool. Failures are typed and
+    never echo the supplied value back into the response.
 
     Args:
         value: Comma-separated ``<automation|script>.<item_id>`` pairs, or
@@ -516,29 +526,45 @@ def _parse_trace_items(value: str | None) -> tuple[tuple[str, str], ...] | str |
 
     Returns:
         ``None`` when traces were not requested, the de-duplicated canonical
-        items, or an error message string when the value is not admissible.
+        items, or a ``(code, message)`` pair when the value is not admissible.
     """
     if value is None:
         return None
     if not isinstance(value, str):
-        return "trace_items must be a comma-separated list of domain.item_id"
+        return ("INVALID_TRACE_ITEM", "trace_items must be a comma-separated list")
     items: list[tuple[str, str]] = []
     seen: set[tuple[str, str]] = set()
-    for raw in value.split(","):
+    for position, raw in enumerate(value.split(","), start=1):
         candidate = raw.strip()
         if not candidate:
             continue
-        if not _TRACE_ITEM_ID.fullmatch(candidate):
-            return f"trace item {candidate!r} is not '<automation|script>.<item_id>'"
-        domain, item_id = candidate.split(".", 1)
+        domain, separator, item_id = candidate.partition(".")
+        if (
+            not separator
+            or domain not in _TRACE_DOMAINS
+            or not item_id
+            or item_id != item_id.strip()
+            or len(item_id) > MAX_TRACE_ITEM_ID_CHARS
+            or any(character.isspace() or ord(character) < 32 for character in item_id)
+        ):
+            return (
+                "INVALID_TRACE_ITEM",
+                (
+                    f"trace item at position {position} is not a bounded "
+                    "'<automation|script>.<item_id>' pair"
+                ),
+            )
         if (domain, item_id) in seen:
             continue
         seen.add((domain, item_id))
         items.append((domain, item_id))
     if not items:
-        return "trace_items was provided without any trace item"
+        return ("INVALID_TRACE_ITEM", "trace_items was provided without any exact item")
     if len(items) > MAX_TRACE_ITEMS:
-        return f"trace_items is limited to {MAX_TRACE_ITEMS} exact items per request"
+        return (
+            "TRACE_ITEMS_TOO_MANY",
+            f"trace_items is limited to {MAX_TRACE_ITEMS} exact items per request",
+        )
     return tuple(items)
 
 
@@ -584,6 +610,8 @@ def _join_automation_traces(
             TRACE_RUNS_PER_ITEM,
             ha_url,
             ha_token,
+            no_runs_label="in the requested window",
+            strict_window=True,
         )
         if not collected.get("success"):
             complete = False
@@ -591,22 +619,38 @@ def _join_automation_traces(
                 {
                     "domain": domain,
                     "item_id": item_id,
-                    "status": "TRACE_UNAVAILABLE",
+                    "status": (
+                        "TRACE_NOT_RETAINED"
+                        if collected.get("error_code") == "TRACE_NOT_RETAINED"
+                        else "TRACE_UNAVAILABLE"
+                    ),
                     "reason": collected.get("error_code"),
-                    "message": collected.get("message"),
                 }
             )
             continue
         response = collected["response"]
         evidence = response.get("evidence")
         runs = evidence if isinstance(evidence, list) else []
-        if not runs:
+        retention = response.get("retention")
+        retention_view = retention if isinstance(retention, dict) else {}
+        omitted = retention_view.get("omitted_runs")
+        skipped = retention_view.get("skipped_unavailable_runs")
+        omitted_count = omitted if isinstance(omitted, int) else 0
+        skipped_count = skipped if isinstance(skipped, int) else 0
+        partial = not runs or omitted_count > 0 or skipped_count > 0
+        if partial:
             complete = False
         results.append(
             {
                 "domain": domain,
                 "item_id": item_id,
-                "status": "TRACE_COLLECTED" if runs else "TRACE_NOT_RETAINED",
+                "status": (
+                    "TRACE_COLLECTED"
+                    if runs and not partial
+                    else "TRACE_PARTIAL"
+                    if runs
+                    else "TRACE_NOT_RETAINED"
+                ),
                 "requested_utc_window": response.get("requested_utc_window"),
                 "run_ids": [
                     run.get("run_id") for run in runs if isinstance(run.get("run_id"), str)
@@ -620,6 +664,8 @@ def _join_automation_traces(
                     for run in runs
                     if isinstance(run.get("run_id"), str)
                 ],
+                "omitted_runs": omitted_count,
+                "skipped_unavailable_runs": skipped_count,
                 "evidence_digest": response.get("evidence_digest"),
             }
         )
@@ -644,10 +690,10 @@ def _build_causal_timeline(
     Returns:
         The bounded causal projection with typed missing links.
     """
-    entries: list[dict[str, Any]] = []
+    trace_entries: list[dict[str, Any]] = []
     for position, result in enumerate(trace_results):
-        if result.get("status") != "TRACE_COLLECTED":
-            entries.append(
+        if result.get("status") not in {"TRACE_COLLECTED", "TRACE_PARTIAL"}:
+            trace_entries.append(
                 {
                     "kind": "TRACE_ITEM",
                     "domain": result.get("domain"),
@@ -660,7 +706,7 @@ def _build_causal_timeline(
             )
             continue
         for run in result.get("run_windows", []):
-            entries.append(
+            trace_entries.append(
                 {
                     "kind": "TRACE_RUN",
                     "domain": result.get("domain"),
@@ -672,20 +718,26 @@ def _build_causal_timeline(
                     "evidence_ref": f"automation_traces[{position}]",
                 }
             )
-    for index, change in enumerate(changes_list):
-        entries.append(
-            {
-                "kind": "STATE_CHANGE",
-                "entity_id": change.get("entity_id"),
-                "to_state": change.get("to_state"),
-                "at_utc": change.get("utc_timestamp"),
-                "causality": "UNPROVEN_TEMPORAL_ADJACENCY",
-                "missing_link_reason": "NO_SHARED_PRODUCER_KEY",
-                "evidence_ref": f"changes[{index}]",
-            }
-        )
+    # Trace links are the scarce evidence this section exists for, so they keep
+    # their slots before state rows fill the remaining budget. State values are
+    # never copied: the row reference already resolves them inside the bounded
+    # page budget.
+    state_entries: list[dict[str, Any]] = [
+        {
+            "kind": "STATE_CHANGE",
+            "entity_id": change.get("entity_id"),
+            "at_utc": change.get("utc_timestamp"),
+            "causality": "UNPROVEN_TEMPORAL_ADJACENCY",
+            "missing_link_reason": "NO_SHARED_PRODUCER_KEY",
+            "evidence_ref": f"changes[{index}]",
+        }
+        for index, change in enumerate(changes_list)
+    ]
+    trace_budget = trace_entries[:MAX_CAUSAL_TRACE_ENTRIES]
+    remaining = max(0, MAX_CAUSAL_TIMELINE_ENTRIES - len(trace_budget))
+    entries = trace_budget + state_entries[:remaining]
     entries.sort(key=lambda entry: (entry["at_utc"] is None, entry["at_utc"] or ""))
-    bounded = entries[:MAX_CAUSAL_TIMELINE_ENTRIES]
+    bounded = entries
     return {
         "schema": "ha-causal-timeline/v1",
         "status": "NOT_REQUESTED"
@@ -703,7 +755,7 @@ def _build_causal_timeline(
         "physical_ack": "PHYSICAL_ACK_UNKNOWN",
         "physical_ack_reason": "HA_STATE_AND_RETAINED_MESSAGES_ARE_NOT_DEVICE_ACKNOWLEDGEMENTS",
         "entries": bounded,
-        "omitted_entries": max(0, len(entries) - len(bounded)),
+        "omitted_entries": max(0, len(trace_entries) + len(state_entries) - len(bounded)),
     }
 
 
@@ -770,8 +822,9 @@ def _do_get_recent_state_changes(
     minutes = min(max(int(minutes), 1), MAX_RECENT_MINUTES)
     limit = min(max(int(limit), 1), 200)
     parsed_traces = _parse_trace_items(trace_items)
-    if isinstance(parsed_traces, str):
-        return _error_response(parsed_traces)
+    if parsed_traces is not None and len(parsed_traces) == 2 and isinstance(parsed_traces[0], str):
+        code, message = parsed_traces
+        return _error_response({"code": code, "message": message, "retryable": False})
     secret = hashlib.sha256(ha_token.encode("utf-8")).hexdigest()
     source_fingerprint = hashlib.sha256((ha_url + "\0" + ha_token).encode("utf-8")).hexdigest()
 
@@ -1113,7 +1166,7 @@ def _do_get_recent_state_changes(
         else:
             retention_coverage = "PARTIAL"
             retention_support = "PARTIAL_WINDOW"
-        baseline_available = all(sample is not None for sample in samples)
+        baseline_available = all(sample is not None and sample <= start_time for sample in samples)
     # A baseline sample at or before the requested start proves availability,
     # not continuity: purge gaps, restarts, Recorder exclusions and partial
     # writes inside the window are invisible to this surface.
@@ -1290,7 +1343,11 @@ def register_history_tools(mcp, ha_url: str, ha_token: str, config_path: str | N
             join them by exact time without asserting causation.
         """
         try:
-            return _do_get_recent_state_changes(
+            # The Recorder, live-state and trace reads are blocking HTTP and
+            # WebSocket calls; running them in a worker thread keeps the
+            # server event loop responsive while they complete.
+            return await asyncio.to_thread(
+                _do_get_recent_state_changes,
                 minutes,
                 domains,
                 ha_url,

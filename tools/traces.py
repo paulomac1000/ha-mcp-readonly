@@ -217,14 +217,24 @@ def _validate(
         Tuple of canonical (domain, item_id, run_id, hours, limit) on success,
         or a serialized error string.
     """
-    common = _validate_common(domain, item_id, run_id, limit)
-    if isinstance(common, str):
-        return common
+    if not isinstance(domain, str) or domain not in TRACE_DOMAINS:
+        return _error(
+            "INVALID_ARGUMENTS",
+            "domain must be 'automation' or 'script'",
+            suggestion="use domain='automation' or domain='script'",
+        )
+    if not isinstance(item_id, str) or not item_id.strip():
+        return _error("INVALID_ARGUMENTS", "item_id must be a non-empty string")
+    if run_id is not None and (not isinstance(run_id, str) or not run_id.strip()):
+        return _error("INVALID_ARGUMENTS", "run_id must be a non-empty string when provided")
     if isinstance(hours, bool) or not isinstance(hours, int) or not MIN_HOURS <= hours <= MAX_HOURS:
         return _error(
             "INVALID_ARGUMENTS",
             f"hours must be an integer between {MIN_HOURS} and {MAX_HOURS}",
         )
+    common = _validate_common(domain, item_id, run_id, limit)
+    if isinstance(common, str):
+        return common
     canonical_domain, canonical_item_id, canonical_run_id, canonical_limit = common
     return canonical_domain, canonical_item_id, canonical_run_id, int(hours), canonical_limit
 
@@ -407,6 +417,7 @@ def _select_runs(
     limit: int,
     window_start: datetime,
     now: datetime,
+    no_runs_label: str = "in the requested window",
 ) -> tuple[list[tuple[dict[str, Any], bool]], int]:
     """Select the runs to read.
 
@@ -467,7 +478,7 @@ def _select_runs(
     if not selected:
         raise _TraceFailure(
             "TRACE_NOT_RETAINED",
-            f"no {domain} runs for {item_id!r} are retained in the requested window",
+            f"no {domain} runs for {item_id!r} are retained {no_runs_label}",
             suggestion=(
                 "traces are retained only for recent executions; widen "
                 "the window or trigger the automation once"
@@ -644,6 +655,8 @@ def collect_execution_evidence(
     limit: int,
     ha_url: str,
     ha_token: str,
+    no_runs_label: str = "in the requested window",
+    strict_window: bool = False,
 ) -> dict[str, Any]:
     """Collect bounded execution evidence for one exact UTC window.
 
@@ -662,6 +675,11 @@ def collect_execution_evidence(
         limit: Maximum number of selected runs, already bounded.
         ha_url: Home Assistant base URL.
         ha_token: Administrator long-lived access token.
+        no_runs_label: Wording appended to the classified no-runs message.
+        strict_window: Reject a run whose projected start falls outside the
+            exact window. The public hours tool leaves this off to keep its
+            historical behaviour; the timeline requires it so a summary and
+            its detail cannot disagree about the interval.
 
     Returns:
         ``{"success": True, "response": response}`` with the value-free
@@ -683,11 +701,22 @@ def collect_execution_evidence(
         trace_list = session.request("trace/list", {"domain": domain, "item_id": item_id})
         matching = _matching_summaries(trace_list, domain, item_id)
         selected, runs_in_window = _select_runs(
-            matching, run_id, domain, item_id, limit, window_start, window_end
+            matching, run_id, domain, item_id, limit, window_start, window_end, no_runs_label
         )
         evidence_items, skipped, returned_in_window = _read_details(
             session, domain, item_id, run_id, selected
         )
+        if strict_window:
+            for evidence in evidence_items:
+                projected = evidence.get("timestamp")
+                start = (
+                    _parse_start(projected.get("start")) if isinstance(projected, dict) else None
+                )
+                if start is None or not window_start <= start <= window_end:
+                    raise _TraceFailure(
+                        "TRACE_WINDOW_MISMATCH",
+                        "trace detail start contradicts the requested window",
+                    )
         return {
             "success": True,
             "response": _build_response(
@@ -770,7 +799,15 @@ def _do_get_automation_execution_evidence(
     now = _now_utc()
     window_start = now - timedelta(hours=hours)
     collected = collect_execution_evidence(
-        domain, item_id, run_id, window_start, now, limit, ha_url, ha_token
+        domain,
+        item_id,
+        run_id,
+        window_start,
+        now,
+        limit,
+        ha_url,
+        ha_token,
+        no_runs_label=f"in the last {hours} hours",
     )
     if not collected.get("success"):
         return _error(
