@@ -442,26 +442,68 @@ def make_ha_request(
 # =============================================================================
 
 
+class RegistryPayload(dict[str, Any]):
+    """Registry payload carrying the source-read status alongside its data."""
+
+    present: bool = True
+    readable: bool = True
+
+
 def load_registry(
     registry_name: str,
     config_path: str | None,
     use_cache: bool = True,
-) -> dict[str, Any]:
+) -> RegistryPayload:
     """
     Load a registry file from ``.storage`` with caching and blocklist.
 
     Blocked registries (``auth``, ``auth_provider.homeassistatet``,
-    ``onboarding``) silently return ``{}`` to prevent credential leaks.
+    ``onboarding``) silently return an empty payload to prevent credential
+    leaks. The returned payload preserves whether the source was present and
+    readable so callers can distinguish that state from valid emptiness.
     """
+    return load_registry_with_status(registry_name, config_path, use_cache=use_cache)[0]
+
+
+def registry_read_succeeded(registry_name: str, config_path: str | None) -> bool:
+    """Return whether a registry file could be read as JSON, without caching."""
+    if registry_name in BLOCKED_REGISTRIES or any(
+        registry_name.startswith(prefix) for prefix in ("auth_provider.",)
+    ):
+        return True
+    if config_path is None:
+        return True
+    path = Path(config_path) / ".storage" / registry_name
+    if not path.exists():
+        return True
+    try:
+        with path.open(encoding="utf-8") as fh:
+            json.load(fh)
+    except (OSError, UnicodeError, json.JSONDecodeError, KeyError):
+        return False
+    return True
+
+
+def load_registry_with_status(
+    registry_name: str,
+    config_path: str | None,
+    use_cache: bool = True,
+) -> tuple[RegistryPayload, bool]:
+    """
+    Load a registry file and report whether the source itself was readable.
+
+    A blocked registry, absent file, or valid empty document is readable.
+    """
+
     if registry_name in BLOCKED_REGISTRIES or any(
         registry_name.startswith(prefix) for prefix in ("auth_provider.",)
     ):
         with _CACHE_LOCK:
             _REGISTRY_CACHE_STATS["blocked"] += 1
-        return {}
+        return RegistryPayload(), True
 
     if config_path is None:
-        return {}
+        return RegistryPayload(), True
 
     cache_key = f"{config_path}/{registry_name}"
     now = time.time()
@@ -471,27 +513,33 @@ def load_registry(
             data, timestamp = _REGISTRY_CACHE[cache_key]
             if now - timestamp < _REGISTRY_TTL:
                 _REGISTRY_CACHE_STATS["hits"] += 1
-                return data  # type: ignore[no-any-return]
+                return data, True
 
         _REGISTRY_CACHE_STATS["misses"] += 1
 
     try:
         path = Path(config_path) / ".storage" / registry_name
         if not path.exists():
-            return {}
+            payload = RegistryPayload()
+            payload.present = False
+            return payload, True
 
         with open(path, encoding="utf-8") as fh:
             data = json.load(fh)
 
+        payload = RegistryPayload(data)
+        payload.readable = True
         with _CACHE_LOCK:
-            _REGISTRY_CACHE[cache_key] = (data, now)
-        return data  # type: ignore[no-any-return]
+            _REGISTRY_CACHE[cache_key] = (payload, now)
+        return payload, True
 
     except (OSError, UnicodeError, json.JSONDecodeError, KeyError) as exc:
         logger.warning(f"Error loading registry {registry_name}: {exc}")
         with _CACHE_LOCK:
             _REGISTRY_CACHE.pop(cache_key, None)
-        return {}
+        payload = RegistryPayload()
+        payload.readable = False
+        return payload, False
 
 
 def invalidate_registry_cache(

@@ -219,6 +219,35 @@ class TestFetchEntryStates:
         assert evidence.disabled_owner_ids == frozenset()
         assert evidence.known_owner_ids == frozenset()
 
+    def test_conflicting_rows_with_an_earlier_unusable_state_are_not_evidence(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        """A repeated usable ID clears evidence from an earlier malformed row."""
+        monkeypatch.setattr(
+            "tools.config_entry_lifecycle.make_ha_request",
+            lambda *args, **kwargs: {
+                "success": True,
+                "data": [
+                    {"entry_id": "entry_conflict", "disabled_by": "user"},
+                    {
+                        "entry_id": "entry_conflict",
+                        "state": "not_loaded",
+                        "disabled_by": None,
+                    },
+                    {"entry_id": "entry_ok", "state": "loaded", "disabled_by": None},
+                ],
+            },
+        )
+
+        evidence = fetch_entry_state_evidence("http://localhost:8123", "token")
+
+        assert evidence is not None
+        assert evidence.complete is False
+        assert evidence.states == {"entry_ok": "loaded"}
+        assert evidence.rows == ({"entry_id": "entry_ok", "state": "loaded", "disabled_by": None},)
+        assert evidence.disabled_owner_ids == frozenset()
+        assert evidence.known_owner_ids == frozenset({"entry_ok"})
+
     def test_calls_config_entry_endpoint(self, monkeypatch: pytest.MonkeyPatch):
         """The request targets the config entry REST endpoint with a raised timeout."""
         calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
