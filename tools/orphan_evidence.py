@@ -134,7 +134,11 @@ def resolve_owner_identity(
         The supported owner identity, or an unattributed identity.
     """
     config_entry_id = entity.get("config_entry_id")
-    if isinstance(config_entry_id, str) and config_entry_id:
+    if (
+        isinstance(config_entry_id, str)
+        and config_entry_id
+        and config_entry_id == config_entry_id.strip()
+    ):
         return OwnerIdentity(
             kind="config_entry",
             owner_id=config_entry_id,
@@ -151,7 +155,10 @@ def resolve_owner_identity(
                 valid = sorted({value for value in entries if isinstance(value, str) and value})
                 if (
                     entries
-                    and all(isinstance(value, str) and value for value in entries)
+                    and all(
+                        isinstance(value, str) and value and value == value.strip()
+                        for value in entries
+                    )
                     and len(valid) == 1
                 ):
                     return OwnerIdentity(

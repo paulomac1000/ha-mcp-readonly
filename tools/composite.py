@@ -35,7 +35,7 @@ from typing import Any
 import yaml
 
 from tools.automations import _extract_entities_recursive
-from tools.config_entry_lifecycle import fetch_entry_state_report
+from tools.config_entry_lifecycle import fetch_entry_state_evidence
 from tools.orphan_evidence import (
     DYNAMIC_REFERENCE_UNRESOLVED,
     INSUFFICIENT_COVERAGE,
@@ -1021,6 +1021,21 @@ def _blueprint_inputs_with_defaults(declared: Any, supplied: dict[str, Any]) -> 
     return effective
 
 
+def _has_unresolved_source_tag(value: Any, _visited: set[int] | None = None) -> bool:
+    """Return whether a resolved blueprint still contains an unexpanded YAML tag."""
+    if isinstance(value, HomeAssistantTag):
+        return True
+    if not isinstance(value, (dict, list)):
+        return False
+    visited = set() if _visited is None else _visited
+    identity = id(value)
+    if identity in visited:
+        return False
+    visited.add(identity)
+    children = value if isinstance(value, list) else value.values()
+    return any(_has_unresolved_source_tag(child, visited) for child in children)
+
+
 def _has_unresolved_input(value: Any) -> bool:
     """Return whether a resolved blueprint still contains ``!input`` placeholders.
 
@@ -1138,6 +1153,10 @@ def _collect_blueprint_references(
         if not acyclic or _has_unresolved_input(resolved_blueprint):
             # An input the instance does not supply and the blueprint does not
             # default, or a reference cycle, leaves the references unknown.
+            complete = False
+        if _has_unresolved_source_tag(resolved_blueprint):
+            # Home Assistant resolves includes when it loads a blueprint; an
+            # unexpanded include means the references scanned here are partial.
             complete = False
         records.append(resolved_blueprint)
     return records, "SCANNED" if complete else "PARTIAL"
@@ -1941,6 +1960,10 @@ def _collect_dynamic_references(
         unresolved: List receiving each template expression from which no
             literal entity id could be read, such as one that computes it.
     """
+    if isinstance(data, HomeAssistantTag):
+        if unresolved is not None:
+            unresolved.append(str(data))
+        return
     if isinstance(data, str):
         if "{{" in data or "{%" in data:
             literals: set[str] = set()
@@ -2015,9 +2038,12 @@ def _extract_direct_script_calls(
 
 
 def _extract_explicit_entity_targets(
-    data: Any, found: set[str], _visited: set[int] | None = None
+    data: Any,
+    found: set[str],
+    _visited: set[int] | None = None,
+    numeric_state: bool = False,
 ) -> None:
-    """Collect explicit entity_id targets without restricting their domain."""
+    """Collect explicit entity and numeric-state threshold targets."""
     if not isinstance(data, (dict, list)):
         return
     visited = set() if _visited is None else _visited
@@ -2027,16 +2053,23 @@ def _extract_explicit_entity_targets(
     visited.add(identity)
     pattern = re.compile(r"\b[a-z][a-z0-9_]*\.[a-z0-9_]+\b")
     if isinstance(data, dict):
+        in_numeric_state = (
+            numeric_state
+            or data.get("platform") == "numeric_state"
+            or data.get("trigger") == "numeric_state"
+        )
         for key, value in data.items():
             if key == "entity_id":
                 candidates = value if isinstance(value, list) else [value]
                 for candidate in candidates:
                     if isinstance(candidate, str):
                         found.update(pattern.findall(candidate))
-            _extract_explicit_entity_targets(value, found, visited)
+            elif in_numeric_state and key in {"above", "below"} and isinstance(value, str):
+                found.update(pattern.findall(value))
+            _extract_explicit_entity_targets(value, found, visited, in_numeric_state)
     else:
         for item in data:
-            _extract_explicit_entity_targets(item, found, visited)
+            _extract_explicit_entity_targets(item, found, visited, numeric_state)
 
 
 def _extract_entities_key_references(data: Any, found: set[str]) -> None:
@@ -2140,11 +2173,16 @@ def _collect_definition_ids(sources: list[Any], *, by_key: bool) -> frozenset[st
             ids.update(_collect_definition_ids(source, by_key=by_key))
         elif isinstance(source, dict):
             if by_key:
-                ids.update(key for key in source if isinstance(key, str) and key)
+                ids.update(
+                    str(key)
+                    for key in source
+                    if (isinstance(key, str) and key)
+                    or (isinstance(key, int) and not isinstance(key, bool))
+                )
             else:
                 item_id = source.get("id")
-                if isinstance(item_id, str) and item_id:
-                    ids.add(item_id)
+                if isinstance(item_id, (str, int)) and not isinstance(item_id, bool) and item_id:
+                    ids.add(str(item_id))
     return frozenset(ids)
 
 
@@ -2387,12 +2425,17 @@ def _do_audit_config_orphans(
 
         entry_states: dict[str, str] | None = None
         entry_states_complete = False
+        api_disabled_owner_ids: frozenset[str] = frozenset()
+        api_known_owner_ids: frozenset[str] = frozenset()
         config_entries_observed_at: str | None = None
         if ha_url and ha_token:
-            report = fetch_entry_state_report(ha_url, ha_token, request_fn=make_ha_request)
+            evidence = fetch_entry_state_evidence(ha_url, ha_token, request_fn=make_ha_request)
             config_entries_observed_at = datetime.now(UTC).isoformat()
-            if report is not None:
-                entry_states, entry_states_complete = report
+            if evidence is not None:
+                entry_states = dict(evidence.states)
+                entry_states_complete = evidence.complete
+                api_disabled_owner_ids = evidence.disabled_owner_ids
+                api_known_owner_ids = evidence.known_owner_ids
 
         never_triggered: list[dict[str, Any]] = []
         never_triggered_degraded = False
@@ -2434,11 +2477,7 @@ def _do_audit_config_orphans(
                         states_degraded = True
                         continue
                     state_value = state.get("state")
-                    if (
-                        not isinstance(state_value, str)
-                        or not state_value
-                        or state_value != state_value.strip()
-                    ):
+                    if not isinstance(state_value, str):
                         unknown_state_ids.add(eid)
                         states_by_id.pop(eid, None)
                         never_triggered = [
@@ -2487,6 +2526,7 @@ def _do_audit_config_orphans(
                             )
             else:
                 states_api_error = states_data.get("error", "Unknown error from /api/states")
+        unknown_state_ids_frozen = frozenset(unknown_state_ids)
 
         # Broken references come from the same sources and the same static
         # extraction as the orphan candidates, so the walk is not repeated.
@@ -2586,6 +2626,7 @@ def _do_audit_config_orphans(
                 "script_definition_ids": (
                     sorted(script_source_ids) if script_source_ids is not None else None
                 ),
+                "configured_script_definition_ids": sorted(configured_script_ids),
                 "scenes": scenes,
                 "packages": packages,
                 "templates": templates,
@@ -2604,8 +2645,12 @@ def _do_audit_config_orphans(
             },
         )
         dynamic_unresolved = sorted(dynamic_references)
-        disabled_owner_ids = _disabled_config_entry_ids(entry_reg)
-        disabled_owner_ids_known = _known_disabled_owner_ids(entry_reg)
+        if entry_states is not None:
+            disabled_owner_ids = api_disabled_owner_ids
+            disabled_owner_ids_known = api_known_owner_ids
+        else:
+            disabled_owner_ids = _disabled_config_entry_ids(entry_reg)
+            disabled_owner_ids_known = _known_disabled_owner_ids(entry_reg)
         entity_by_id = {
             entity.get("entity_id"): entity
             for entity in entities
@@ -2632,7 +2677,7 @@ def _do_audit_config_orphans(
                     disabled_owner_ids=disabled_owner_ids,
                     disabled_owner_ids_known=disabled_owner_ids_known,
                     states_complete=not states_degraded,
-                    unknown_state_ids=frozenset(unknown_state_ids),
+                    unknown_state_ids=unknown_state_ids_frozen,
                 ),
                 entry_states_complete,
             )
@@ -2825,15 +2870,23 @@ def _do_audit_config_orphans(
                         if reference_coverage_complete
                         and not states_degraded
                         and not never_triggered_degraded
+                        and entry_states is not None
+                        and entry_states_complete
                         else "partial"
                     ),
                     "states_api": "degraded" if states_degraded else "complete",
+                    "config_entries_api": _api_read_status(
+                        entry_states is not None, not entry_states_complete
+                    ),
                     "reference_sources": "complete" if source_scan_complete else "partial",
                 }
                 if states_api_ok
                 else {
                     "overall": "partial",
                     "states_api": "failed",
+                    "config_entries_api": _api_read_status(
+                        entry_states is not None, not entry_states_complete
+                    ),
                     "reference_sources": "complete" if source_scan_complete else "partial",
                     "states_error": states_api_error or "Unknown error",
                 }

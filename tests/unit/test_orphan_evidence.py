@@ -454,6 +454,16 @@ def test_restored_entity_with_unknown_owner_state_stays_candidate():
     assert reasons == ["ENTITY_RESTORED_BY_RUNTIME", "OWNER_CONFIG_ENTRY_STATE_UNKNOWN"]
 
 
+def test_padded_entity_owner_link_is_unattributed():
+    entity = {"entity_id": "sensor.padded", "config_entry_id": " entry_a "}
+    devices = {"device_shared": {"config_entries": [" entry_a "]}}
+
+    owner = resolve_owner_identity(entity, devices)
+
+    assert owner.kind == "unattributed"
+    assert owner.config_entry_id is None
+
+
 def test_device_owner_requires_every_config_entry_to_be_usable():
     entity = {"entity_id": "sensor.shared", "device_id": "device_shared"}
     devices = {
