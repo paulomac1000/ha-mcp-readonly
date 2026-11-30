@@ -507,6 +507,22 @@ class TestRegistryPayloadStatus:
         assert readable is True
         assert payload == {"data": {"entities": []}}
 
+    def test_unreadable_root_evicts_a_cached_valid_payload(self, tmp_path):
+        from tools.utils import load_registry, load_registry_with_status
+
+        path = self._write(tmp_path, "core.entity_registry", '{"data": {"entities": []}}')
+        assert load_registry("core.entity_registry", str(tmp_path)) == {"data": {"entities": []}}
+
+        path.write_text("null", encoding="utf-8")
+        _payload, fresh_readable = load_registry_with_status(
+            "core.entity_registry", str(tmp_path), use_cache=False
+        )
+        cached = load_registry("core.entity_registry", str(tmp_path))
+
+        assert fresh_readable is False
+        assert cached == {}
+        assert cached.readable is False
+
     @pytest.mark.parametrize(
         "document",
         ['["not", "an", "object"]', "null", '[["data", {"entities": []}]]'],

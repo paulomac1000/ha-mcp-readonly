@@ -461,6 +461,18 @@ def load_registry(
     ``onboarding``) silently return an empty payload to prevent credential
     leaks. The returned payload preserves whether the source was present and
     readable so callers can distinguish that state from valid emptiness.
+
+    Args:
+        registry_name: File name under ``.storage``, for example
+            ``core.entity_registry``.
+        config_path: Home Assistant configuration directory, or ``None`` when
+            no configuration directory is configured.
+        use_cache: Whether a payload cached within the TTL may be returned.
+
+    Returns:
+        The registry payload. An absent, blocked, or unreadable source yields
+        an empty payload whose ``present`` and ``readable`` attributes say
+        which of these it was.
     """
     return load_registry_with_status(registry_name, config_path, use_cache=use_cache)[0]
 
@@ -474,6 +486,17 @@ def load_registry_with_status(
     Load a registry file and report whether the source itself was readable.
 
     A blocked registry, absent file, or valid empty document is readable.
+
+    Args:
+        registry_name: File name under ``.storage``.
+        config_path: Home Assistant configuration directory, or ``None`` when
+            no configuration directory is configured.
+        use_cache: Whether a payload cached within the TTL may be returned.
+
+    Returns:
+        The payload and a readability flag. The flag is ``False`` only when a
+        present source could not be decoded as a JSON object; the payload's
+        ``present`` attribute separately records whether a source existed.
     """
 
     if registry_name in BLOCKED_REGISTRIES or any(
@@ -514,6 +537,10 @@ def load_registry_with_status(
             # A registry is a JSON object. Anything else is a malformed source
             # and must not be mistaken for a valid empty registry.
             logger.warning(f"Registry {registry_name} is not a JSON object")
+            with _CACHE_LOCK:
+                # A payload cached from an earlier valid read must not outlive
+                # a source that has since become unreadable.
+                _REGISTRY_CACHE.pop(cache_key, None)
             payload = RegistryPayload()
             payload.readable = False
             return payload, False
