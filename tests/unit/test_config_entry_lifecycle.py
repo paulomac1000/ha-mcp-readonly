@@ -248,6 +248,33 @@ class TestFetchEntryStates:
         assert evidence.disabled_owner_ids == frozenset()
         assert evidence.known_owner_ids == frozenset({"entry_ok"})
 
+    @pytest.mark.parametrize("reverse", [False, True])
+    def test_padded_row_invalidates_its_canonical_counterpart_in_either_order(
+        self, monkeypatch: pytest.MonkeyPatch, reverse: bool
+    ):
+        """A padded ID never becomes evidence and blocks its canonical counterpart."""
+        rows = [
+            {"entry_id": "entry_a", "state": "not_loaded", "disabled_by": None},
+            {"entry_id": " entry_a ", "state": "loaded", "disabled_by": "user"},
+            {"entry_id": "entry_b", "state": "loaded", "disabled_by": None},
+        ]
+        monkeypatch.setattr(
+            "tools.config_entry_lifecycle.make_ha_request",
+            lambda *args, **kwargs: {
+                "success": True,
+                "data": rows[::-1] if reverse else rows,
+            },
+        )
+
+        evidence = fetch_entry_state_evidence("http://localhost:8123", "token")
+
+        assert evidence is not None
+        assert evidence.complete is False
+        assert evidence.states == {"entry_b": "loaded"}
+        assert [row["entry_id"] for row in evidence.rows] == ["entry_b"]
+        assert evidence.disabled_owner_ids == frozenset()
+        assert evidence.known_owner_ids == frozenset({"entry_b"})
+
     def test_calls_config_entry_endpoint(self, monkeypatch: pytest.MonkeyPatch):
         """The request targets the config entry REST endpoint with a raised timeout."""
         calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
