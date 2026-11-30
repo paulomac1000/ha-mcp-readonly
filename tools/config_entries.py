@@ -37,18 +37,21 @@ TOOLS_VERSION = "1.0.0"
 # =============================================================================
 
 
-def _get_config_entries_with_status(config_path: str) -> tuple[list[dict[str, Any]], bool]:
+def _get_config_entries_with_status(
+    config_path: str, use_cache: bool = True
+) -> tuple[list[dict[str, Any]], bool]:
     """Load config entries from the registry and report whether it can be trusted.
 
     Args:
         config_path: Path to the Home Assistant configuration directory.
+        use_cache: Whether a payload cached within the TTL may be returned.
 
     Returns:
         The stored entries, and whether the registry source was both present
         and readable. An absent file cannot prove that nothing is stored; a
         present registry with an empty list can.
     """
-    data = load_registry("core.config_entries", config_path)
+    data = load_registry("core.config_entries", config_path, use_cache=use_cache)
     available = bool(getattr(data, "readable", True)) and bool(getattr(data, "present", True))
     if not available:
         return [], False
@@ -208,7 +211,9 @@ def _do_search_config_entries(
     config_path: str,
 ) -> str:
     """Search config entries with optional filters."""
-    entries, registry_available = _get_config_entries_with_status(config_path)
+    # Read fresh: a warm cache must not mask a registry that disappeared or
+    # became unreadable within the cache TTL.
+    entries, registry_available = _get_config_entries_with_status(config_path, use_cache=False)
 
     evidence = fetch_entry_state_evidence(ha_url, ha_token, request_fn=make_ha_request)
     api_states = dict(evidence.states) if evidence is not None else None
