@@ -980,6 +980,44 @@ class TestCurrentStateCorrelation:
         assert data["covered_utc_window"]["registry_status"] == "REGISTRY_UNAVAILABLE"
         assert data["current_state"]["entities"][0]["registry"] is None
 
+    @pytest.mark.asyncio
+    async def test_malformed_registry_rows_are_reported_unavailable(
+        self, mock_mcp, ha_url, ha_token, tmp_path
+    ):
+        storage = tmp_path / ".storage"
+        storage.mkdir()
+        (storage / "core.entity_registry").write_text(
+            '{"data": {"entities": [{}]}}', encoding="utf-8"
+        )
+
+        data = await self._run(
+            mock_mcp,
+            ha_url,
+            ha_token,
+            _history_and_states(
+                self._history(),
+                current_states={"switch.one": self._current_state("on")},
+            ),
+            config_path=str(tmp_path),
+        )
+
+        assert data["covered_utc_window"]["registry_status"] == "REGISTRY_UNAVAILABLE"
+        assert data["current_state"]["entities"][0]["registry"] is None
+
+    @pytest.mark.asyncio
+    async def test_no_resolved_entities_skips_current_state(self, mock_mcp, ha_url, ha_token):
+        data = await self._run(
+            mock_mcp,
+            ha_url,
+            ha_token,
+            _history_and_states(self._history()),
+            domains="climate",
+        )
+
+        assert data["covered_utc_window"]["current_state_status"] == "NOT_QUERIED"
+        assert data["current_state"]["reason"] == "NO_RESOLVED_ENTITIES"
+        assert data["recorder_qualification"]["backend_calls"] == 1
+
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
