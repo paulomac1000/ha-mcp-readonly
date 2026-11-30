@@ -525,12 +525,16 @@ def load_registry_with_status(
 
     try:
         path = Path(config_path) / ".storage" / registry_name
-        if not path.exists():
+        try:
+            fh = open(path, encoding="utf-8")
+        except FileNotFoundError:
             payload = RegistryPayload()
             payload.present = False
             return payload, True
-
-        with open(path, encoding="utf-8") as fh:
+        # Only a missing file means absent. Opening the path directly lets a
+        # permission or traversal error reach the unreadable branch instead of
+        # being mistaken for an absent source.
+        with fh:
             data = json.load(fh)
 
         if not isinstance(data, dict):

@@ -3,6 +3,7 @@ Tests for tools/utils.py
 """
 
 import json
+import os
 import socket
 from unittest.mock import MagicMock, Mock, patch
 
@@ -232,20 +233,16 @@ class TestRegistryLoading:
 
         assert result == {"data": {"entities": []}}
 
-    def test_load_registry_file_not_found(self):
+    def test_load_registry_file_not_found(self, tmp_path):
         from tools.utils import invalidate_registry_cache, load_registry
 
         invalidate_registry_cache()
 
-        with patch("tools.utils.Path") as mock_path_class:
-            mock_path = MagicMock()
-            mock_path_class.return_value = mock_path
-            mock_path.__truediv__ = MagicMock(return_value=mock_path)
-            mock_path.exists.return_value = False
-
-            result = load_registry("nonexistent", "/config", use_cache=False)
+        result = load_registry("nonexistent", str(tmp_path), use_cache=False)
 
         assert result == {}
+        assert result.present is False
+        assert result.readable is True
 
     def test_load_registry_blocked_returns_empty(self):
         """Blocked registries (auth, onboarding) must silently return {}."""
@@ -522,6 +519,42 @@ class TestRegistryPayloadStatus:
         assert fresh_readable is False
         assert cached == {}
         assert cached.readable is False
+
+    def test_unreadable_directory_is_not_mistaken_for_an_absent_registry(self, tmp_path):
+        """Python 3.14 reports an unreadable path as non-existent; it is unreadable."""
+        from tools.utils import load_registry_with_status
+
+        self._write(tmp_path, "core.entity_registry", '{"data": {"entities": []}}')
+        with (
+            patch("tools.utils.Path.exists", return_value=False),
+            patch("builtins.open", side_effect=PermissionError("permission denied")),
+        ):
+            payload, readable = load_registry_with_status(
+                "core.entity_registry", str(tmp_path), use_cache=False
+            )
+
+        assert readable is False
+        assert payload == {}
+        assert payload.present is True
+        assert payload.readable is False
+
+    @pytest.mark.skipif(os.geteuid() == 0, reason="root bypasses directory permissions")
+    def test_untraversable_storage_directory_is_unreadable(self, tmp_path):
+        from tools.utils import load_registry_with_status
+
+        self._write(tmp_path, "core.entity_registry", '{"data": {"entities": []}}')
+        storage = tmp_path / ".storage"
+        storage.chmod(0o000)
+        try:
+            payload, readable = load_registry_with_status(
+                "core.entity_registry", str(tmp_path), use_cache=False
+            )
+        finally:
+            storage.chmod(0o700)
+
+        assert readable is False
+        assert payload == {}
+        assert payload.present is True
 
     @pytest.mark.parametrize(
         "document",

@@ -219,14 +219,17 @@ class TestRegistryDumpTools:
         assert data["total_entities"] == 2
 
     @pytest.mark.asyncio
-    async def test_get_entity_registry_reports_an_unreadable_registry(self, mock_mcp, config_path):
+    @pytest.mark.parametrize("tool_name", ["get_entity_registry", "get_entity_registry_batch"])
+    async def test_get_entity_registry_reports_an_unreadable_registry(
+        self, mock_mcp, config_path, tool_name
+    ):
         from tools.utils import RegistryPayload
 
         unreadable = RegistryPayload()
         unreadable.readable = False
         with patch("tools.storage.load_registry", return_value=unreadable):
             register_storage_tools(mock_mcp, config_path)
-            data = json.loads(await mock_mcp._tools["get_entity_registry"]())
+            data = json.loads(await mock_mcp._tools[tool_name]())
 
         assert data["success"] is False
         assert "could not be read" in data["error"]
