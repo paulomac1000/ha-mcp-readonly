@@ -12,6 +12,33 @@ import pytest
 from tools.history import register_history_tools
 
 
+def _history_and_states(history_data, current_states=None, state_failures=()):
+    """make_ha_request side effect answering history and per-entity state reads."""
+
+    def request(_url, _token, endpoint, **_kwargs):
+        if endpoint.startswith("/api/states/"):
+            entity_id = endpoint.rsplit("/", 1)[1]
+            if entity_id in state_failures:
+                return {
+                    "success": False,
+                    "error": "entity state unavailable",
+                    "error_code": "HTTP_ERROR",
+                    "retryable": False,
+                }
+            payload = (current_states or {}).get(entity_id)
+            if payload is None:
+                return {
+                    "success": False,
+                    "error": "entity not found",
+                    "error_code": "HTTP_ERROR",
+                    "retryable": False,
+                }
+            return {"success": True, "data": payload}
+        return {"success": True, "data": history_data}
+
+    return request
+
+
 class TestGetEntityStateHistorySummary:
     """Tests for get_entity_state_history_summary()."""
 
@@ -525,7 +552,18 @@ class TestExactUtcTimeline:
     async def test_exact_window_reports_coverage_and_continuation(self, mock_mcp, ha_url, ha_token):
         register_history_tools(mock_mcp, ha_url, ha_token)
         with patch("tools.history.make_ha_request") as mock_request:
-            mock_request.return_value = {"success": True, "data": self._history()}
+            mock_request.side_effect = _history_and_states(
+                self._history(),
+                current_states={
+                    "switch.one": {
+                        "entity_id": "switch.one",
+                        "state": "off",
+                        "last_changed": "2026-01-01T03:00:00+00:00",
+                        "last_updated": "2026-01-01T03:00:00+00:00",
+                        "last_reported": "2026-01-01T03:00:00+00:00",
+                    }
+                },
+            )
             result = await mock_mcp._tools["get_recent_state_changes"](
                 entity_ids="switch.one",
                 start_utc="2026-01-01T00:00:00+00:00",
@@ -541,14 +579,22 @@ class TestExactUtcTimeline:
         assert data["covered_utc_window"]["start_utc"] == "2026-01-01T00:30:00+00:00"
         assert data["covered_utc_window"]["end_utc"] == "2026-01-01T01:30:00+00:00"
         assert data["covered_utc_window"]["completeness"] == "PARTIAL"
-        assert data["covered_utc_window"]["retention_coverage"] == "UNKNOWN"
+        assert data["covered_utc_window"]["retention_coverage"] == "COVERS_REQUESTED_WINDOW"
+        assert data["covered_utc_window"]["earliest_sample_utc"] == "2025-12-31T23:50:00+00:00"
+        assert data["covered_utc_window"]["current_state_status"] == "COMPLETE"
+        assert data["covered_utc_window"]["registry_status"] == "NOT_VERIFIED"
+        assert data["current_state"]["status"] == "COMPLETE"
+        observation = data["current_state"]["entities"][0]
+        assert observation["relation_to_window"] == "MATCHES_LAST_OBSERVED_IN_WINDOW"
+        assert observation["registry"] is None
         assert data["event_classes"]["transient_events"] == "EVENT_BUS_NOT_PERSISTED"
         assert data["event_classes"]["automation_trace"] == "TRACE_UNAVAILABLE"
         assert data["continuation"]["truncated"] is True
         assert data["continuation"]["next_cursor"].startswith("v1.")
         assert data["continuation"]["offset"] == 0
         assert data["evidence_digest"].startswith("sha256:")
-        called_url = mock_request.call_args[0][2]
+        assert data["recorder_qualification"]["backend_calls"] == 2
+        called_url = mock_request.call_args_list[0][0][2]
         assert "filter_entity_id=switch.one" in called_url
         assert "end_time=2026-01-01T02%3A00%3A00%2B00%3A00" in called_url
 
@@ -567,7 +613,7 @@ class TestExactUtcTimeline:
         data = json.loads(result)
         assert data["success"] is True
         assert data["requested_utc_window"]["start_utc"] == start
-        called_url = mock_request.call_args[0][2]
+        called_url = mock_request.call_args_list[0][0][2]
         query = urllib.parse.urlsplit(called_url).query
         params = urllib.parse.parse_qs(query, keep_blank_values=True)
         end_time = datetime.fromisoformat(params["end_time"][0])
@@ -740,6 +786,917 @@ class TestExactUtcTimeline:
         assert too_many["success"] is False
         assert too_wide["success"] is False
         mock_request.assert_not_called()
+
+
+class TestCurrentStateCorrelation:
+    """Issue #53 current-state correlation and registry existence."""
+
+    def _history(self):
+        now = datetime.now(UTC)
+        return [
+            [
+                {
+                    "entity_id": "switch.one",
+                    "state": "off",
+                    "last_changed": (now - timedelta(minutes=3)).isoformat(),
+                },
+                {
+                    "entity_id": "switch.one",
+                    "state": "on",
+                    "last_changed": (now - timedelta(minutes=1, seconds=30)).isoformat(),
+                },
+                {
+                    "entity_id": "switch.one",
+                    "state": "off",
+                    "last_changed": (now - timedelta(seconds=30)).isoformat(),
+                },
+            ]
+        ]
+
+    def _current_state(self, state, **overrides):
+        now = datetime.now(UTC)
+        row = {
+            "entity_id": "switch.one",
+            "state": state,
+            "last_changed": now.isoformat(),
+            "last_updated": now.isoformat(),
+            "last_reported": now.isoformat(),
+        }
+        row.update(overrides)
+        return row
+
+    async def _run(
+        self,
+        mock_mcp,
+        ha_url,
+        ha_token,
+        side_effect,
+        config_path=None,
+        entity_ids="switch.one",
+        **kwargs,
+    ):
+        register_history_tools(mock_mcp, ha_url, ha_token, config_path=config_path)
+        with patch("tools.history.make_ha_request", side_effect=side_effect):
+            return json.loads(
+                await mock_mcp._tools["get_recent_state_changes"](
+                    entity_ids=entity_ids, minutes=2, **kwargs
+                )
+            )
+
+    @pytest.mark.asyncio
+    async def test_changed_after_window_is_reported(self, mock_mcp, ha_url, ha_token):
+        now = datetime.now(UTC)
+        window_end = now - timedelta(minutes=1)
+        data = await self._run(
+            mock_mcp,
+            ha_url,
+            ha_token,
+            _history_and_states(
+                self._history(),
+                current_states={"switch.one": self._current_state("idle")},
+            ),
+            start_utc=(now - timedelta(minutes=5)).isoformat(),
+            end_utc=window_end.isoformat(),
+        )
+
+        assert data["current_state"]["status"] == "COMPLETE"
+        observation = data["current_state"]["entities"][0]
+        assert observation["observation"] == "OBSERVED"
+        assert observation["relation_to_window"] == "CHANGED_AFTER_WINDOW"
+
+    @pytest.mark.asyncio
+    async def test_currently_unavailable_state_is_classified(self, mock_mcp, ha_url, ha_token):
+        data = await self._run(
+            mock_mcp,
+            ha_url,
+            ha_token,
+            _history_and_states(
+                self._history(),
+                current_states={"switch.one": self._current_state("unavailable")},
+            ),
+        )
+
+        assert data["current_state"]["status"] == "COMPLETE"
+        assert data["current_state"]["entities"][0]["relation_to_window"] == "CURRENTLY_UNAVAILABLE"
+
+    @pytest.mark.asyncio
+    async def test_state_fetch_failure_is_partial_and_counts_backend_calls(
+        self, mock_mcp, ha_url, ha_token
+    ):
+        data = await self._run(
+            mock_mcp,
+            ha_url,
+            ha_token,
+            _history_and_states(self._history(), state_failures=("switch.one",)),
+        )
+
+        assert data["covered_utc_window"]["current_state_status"] == "PARTIAL"
+        assert data["current_state"]["status"] == "PARTIAL"
+        observation = data["current_state"]["entities"][0]
+        assert observation["observation"] == "CURRENT_STATE_UNAVAILABLE"
+        assert observation["error_code"] == "HTTP_ERROR"
+        assert data["recorder_qualification"]["backend_calls"] == 2
+
+    @pytest.mark.asyncio
+    async def test_continuation_page_skips_current_state(self, mock_mcp, ha_url, ha_token):
+        register_history_tools(mock_mcp, ha_url, ha_token)
+        with patch(
+            "tools.history.make_ha_request", side_effect=_history_and_states(self._history())
+        ):
+            first = json.loads(
+                await mock_mcp._tools["get_recent_state_changes"](
+                    entity_ids="switch.one", minutes=2, limit=1
+                )
+            )
+            second = json.loads(
+                await mock_mcp._tools["get_recent_state_changes"](
+                    entity_ids="switch.one",
+                    minutes=2,
+                    limit=1,
+                    cursor=first["continuation"]["next_cursor"],
+                )
+            )
+
+        assert second["covered_utc_window"]["current_state_status"] == "NOT_QUERIED"
+        assert second["current_state"]["reason"] == "CONTINUATION_PAGE"
+        assert second["current_state"]["entities"] == []
+        assert second["covered_utc_window"]["registry_status"] == "NOT_QUERIED"
+        assert second["recorder_qualification"]["backend_calls"] == 1
+
+    @pytest.mark.asyncio
+    async def test_unchanged_entity_matches_its_baseline(self, mock_mcp, ha_url, ha_token):
+        now = datetime.now(UTC)
+        baseline_only = [
+            [
+                {
+                    "entity_id": "switch.one",
+                    "state": "off",
+                    "last_changed": (now - timedelta(minutes=3)).isoformat(),
+                }
+            ]
+        ]
+
+        data = await self._run(
+            mock_mcp,
+            ha_url,
+            ha_token,
+            _history_and_states(
+                baseline_only,
+                current_states={"switch.one": self._current_state("off")},
+            ),
+        )
+
+        observation = data["current_state"]["entities"][0]
+        assert observation["relation_to_window"] == "MATCHES_BASELINE_BEFORE_WINDOW"
+
+    @pytest.mark.asyncio
+    async def test_no_historical_state_is_explicit(self, mock_mcp, ha_url, ha_token):
+        data = await self._run(
+            mock_mcp,
+            ha_url,
+            ha_token,
+            _history_and_states(
+                [],
+                current_states={"switch.one": self._current_state("on")},
+            ),
+        )
+
+        observation = data["current_state"]["entities"][0]
+        assert observation["relation_to_window"] == "NO_HISTORICAL_STATE"
+
+    @pytest.mark.asyncio
+    async def test_retention_is_partial_when_the_first_sample_is_inside_the_window(
+        self, mock_mcp, ha_url, ha_token
+    ):
+        register_history_tools(mock_mcp, ha_url, ha_token)
+        with patch("tools.history.make_ha_request") as mock_request:
+            mock_request.side_effect = _history_and_states(
+                [
+                    [
+                        {
+                            "entity_id": "switch.one",
+                            "state": "on",
+                            "last_changed": "2026-01-01T00:30:00+00:00",
+                        }
+                    ]
+                ],
+                current_states={},
+            )
+            result = await mock_mcp._tools["get_recent_state_changes"](
+                entity_ids="switch.one",
+                start_utc="2026-01-01T00:00:00+00:00",
+                end_utc="2026-01-01T01:00:00+00:00",
+            )
+
+        data = json.loads(result)
+
+        assert data["covered_utc_window"]["retention_coverage"] == "PARTIAL"
+        assert data["covered_utc_window"]["earliest_sample_utc"] == "2026-01-01T00:30:00+00:00"
+
+    @pytest.mark.asyncio
+    async def test_malformed_live_state_row_is_not_an_observation(self, mock_mcp, ha_url, ha_token):
+        data = await self._run(
+            mock_mcp,
+            ha_url,
+            ha_token,
+            _history_and_states(
+                self._history(),
+                current_states={"switch.one": {"state": "on"}},
+            ),
+        )
+
+        assert data["covered_utc_window"]["current_state_status"] == "PARTIAL"
+        observation = data["current_state"]["entities"][0]
+        assert observation["observation"] == "CURRENT_STATE_UNAVAILABLE"
+        assert observation["reason"] == "MALFORMED_STATE_ROW"
+
+    @pytest.mark.asyncio
+    async def test_unparseable_last_changed_is_malformed(self, mock_mcp, ha_url, ha_token):
+        data = await self._run(
+            mock_mcp,
+            ha_url,
+            ha_token,
+            _history_and_states(
+                self._history(),
+                current_states={"switch.one": self._current_state("on", last_changed="not-a-time")},
+            ),
+        )
+
+        assert data["current_state"]["status"] == "PARTIAL"
+        observation = data["current_state"]["entities"][0]
+        assert observation["observation"] == "CURRENT_STATE_UNAVAILABLE"
+        assert observation["reason"] == "MALFORMED_STATE_ROW"
+
+    @pytest.mark.asyncio
+    async def test_misbound_live_state_row_is_not_an_observation(self, mock_mcp, ha_url, ha_token):
+        data = await self._run(
+            mock_mcp,
+            ha_url,
+            ha_token,
+            _history_and_states(
+                self._history(),
+                current_states={"switch.one": self._current_state("on", entity_id="switch.two")},
+            ),
+        )
+
+        assert data["current_state"]["status"] == "PARTIAL"
+        observation = data["current_state"]["entities"][0]
+        assert observation["observation"] == "CURRENT_STATE_UNAVAILABLE"
+        assert observation["reason"] == "MALFORMED_STATE_ROW"
+
+    @pytest.mark.asyncio
+    async def test_invalid_entity_id_skips_the_live_lookup(self, mock_mcp, ha_url, ha_token):
+        endpoints: list[str] = []
+
+        def request(_url, _token, endpoint, **_kwargs):
+            endpoints.append(endpoint)
+            if endpoint.startswith("/api/states/"):
+                return {"success": True, "data": {"entity_id": "x", "state": "on"}}
+            return {"success": True, "data": self._history()}
+
+        register_history_tools(mock_mcp, ha_url, ha_token)
+        with patch("tools.history.make_ha_request", side_effect=request):
+            data = json.loads(
+                await mock_mcp._tools["get_recent_state_changes"](entity_ids="bad id", minutes=2)
+            )
+
+        observation = data["current_state"]["entities"][0]
+        assert observation["observation"] == "INVALID_ENTITY_ID"
+        assert observation["relation_to_window"] is None
+        assert not any(endpoint.startswith("/api/states/") for endpoint in endpoints)
+        assert data["recorder_qualification"]["backend_calls"] == 1
+
+    @pytest.mark.asyncio
+    async def test_non_object_live_payload_is_malformed(self, mock_mcp, ha_url, ha_token):
+        def request(_url, _token, endpoint, **_kwargs):
+            if endpoint.startswith("/api/states/"):
+                return {"success": True, "data": []}
+            return {"success": True, "data": self._history()}
+
+        register_history_tools(mock_mcp, ha_url, ha_token)
+        with patch("tools.history.make_ha_request", side_effect=request):
+            data = json.loads(
+                await mock_mcp._tools["get_recent_state_changes"](
+                    entity_ids="switch.one", minutes=2
+                )
+            )
+
+        assert data["current_state"]["status"] == "PARTIAL"
+        observation = data["current_state"]["entities"][0]
+        assert observation["observation"] == "CURRENT_STATE_UNAVAILABLE"
+        assert observation["reason"] == "MALFORMED_STATE_ROW"
+
+    @pytest.mark.asyncio
+    async def test_split_groups_keep_the_latest_state(self, mock_mcp, ha_url, ha_token):
+        history = [
+            [
+                {
+                    "entity_id": "switch.one",
+                    "state": "on",
+                    "last_changed": "2026-01-01T00:40:00+00:00",
+                }
+            ],
+            [
+                {
+                    "entity_id": "switch.one",
+                    "state": "off",
+                    "last_changed": "2026-01-01T00:20:00+00:00",
+                }
+            ],
+        ]
+
+        data = await self._run(
+            mock_mcp,
+            ha_url,
+            ha_token,
+            _history_and_states(
+                history,
+                current_states={
+                    "switch.one": self._current_state(
+                        "on", last_changed="2026-01-01T00:45:00+00:00"
+                    )
+                },
+            ),
+            start_utc="2026-01-01T00:00:00+00:00",
+            end_utc="2026-01-01T01:00:00+00:00",
+        )
+
+        observation = data["current_state"]["entities"][0]
+        assert observation["relation_to_window"] == "MATCHES_LAST_OBSERVED_IN_WINDOW"
+        assert data["covered_utc_window"]["last_observed_state"] == "on"
+        assert data["covered_utc_window"]["last_observed_state_utc"] == "2026-01-01T00:40:00+00:00"
+
+    @pytest.mark.asyncio
+    async def test_equal_timestamp_last_state_follows_source_order(
+        self, mock_mcp, ha_url, ha_token
+    ):
+        stamp = (datetime.now(UTC) - timedelta(seconds=30)).isoformat()
+        history = [
+            [
+                {"entity_id": "switch.one", "state": "off", "last_changed": stamp},
+                {"entity_id": "switch.one", "state": "on", "last_changed": stamp},
+            ]
+        ]
+
+        data = await self._run(
+            mock_mcp,
+            ha_url,
+            ha_token,
+            _history_and_states(
+                history,
+                current_states={"switch.one": self._current_state("on", last_changed=stamp)},
+            ),
+        )
+
+        observation = data["current_state"]["entities"][0]
+        assert observation["relation_to_window"] == "MATCHES_LAST_OBSERVED_IN_WINDOW"
+
+    @pytest.mark.asyncio
+    async def test_continuation_page_does_not_touch_the_registry(
+        self, mock_mcp, ha_url, ha_token, tmp_path
+    ):
+        storage = tmp_path / ".storage"
+        storage.mkdir()
+        (storage / "core.entity_registry").write_text(
+            '{"data": {"entities": [{"entity_id": "switch.one"}]}}', encoding="utf-8"
+        )
+        register_history_tools(mock_mcp, ha_url, ha_token, config_path=str(tmp_path))
+        with patch(
+            "tools.history.make_ha_request", side_effect=_history_and_states(self._history())
+        ):
+            first = json.loads(
+                await mock_mcp._tools["get_recent_state_changes"](
+                    entity_ids="switch.one", minutes=2, limit=1
+                )
+            )
+            second = json.loads(
+                await mock_mcp._tools["get_recent_state_changes"](
+                    entity_ids="switch.one",
+                    minutes=2,
+                    limit=1,
+                    cursor=first["continuation"]["next_cursor"],
+                )
+            )
+
+        assert first["covered_utc_window"]["registry_status"] == "COMPLETE"
+        assert second["covered_utc_window"]["registry_status"] == "NOT_QUERIED"
+
+    @pytest.mark.asyncio
+    async def test_domain_filter_applies_to_live_reads(self, mock_mcp, ha_url, ha_token):
+        data = await self._run(
+            mock_mcp,
+            ha_url,
+            ha_token,
+            _history_and_states(self._history()),
+            domains="climate",
+        )
+
+        assert data["covered_utc_window"]["current_state_status"] == "NOT_QUERIED"
+        assert data["current_state"]["reason"] == "EXCLUDED_BY_DOMAIN_FILTER"
+        assert data["recorder_qualification"]["backend_calls"] == 1
+
+    @pytest.mark.asyncio
+    async def test_equal_timestamps_across_groups_follow_group_order(
+        self, mock_mcp, ha_url, ha_token
+    ):
+        history = [
+            [
+                {
+                    "entity_id": "switch.one",
+                    "state": "off",
+                    "last_changed": "2026-01-01T00:30:00+00:00",
+                }
+            ],
+            [
+                {
+                    "entity_id": "switch.one",
+                    "state": "on",
+                    "last_changed": "2026-01-01T00:30:00+00:00",
+                }
+            ],
+        ]
+
+        data = await self._run(
+            mock_mcp,
+            ha_url,
+            ha_token,
+            _history_and_states(
+                history,
+                current_states={
+                    "switch.one": self._current_state(
+                        "on", last_changed="2026-01-01T00:30:00+00:00"
+                    )
+                },
+            ),
+            start_utc="2026-01-01T00:00:00+00:00",
+            end_utc="2026-01-01T01:00:00+00:00",
+        )
+
+        observation = data["current_state"]["entities"][0]
+        assert observation["relation_to_window"] == "MATCHES_LAST_OBSERVED_IN_WINDOW"
+        assert data["covered_utc_window"]["last_observed_state"] == "on"
+
+    @pytest.mark.asyncio
+    async def test_offset_timestamp_is_normalized_in_the_summary(self, mock_mcp, ha_url, ha_token):
+        register_history_tools(mock_mcp, ha_url, ha_token)
+        with patch("tools.history.make_ha_request") as mock_request:
+            mock_request.side_effect = _history_and_states(
+                [
+                    [
+                        {
+                            "entity_id": "switch.one",
+                            "state": "on",
+                            "last_changed": "2026-01-01T02:40:00+02:00",
+                        }
+                    ]
+                ],
+                current_states={},
+            )
+            result = await mock_mcp._tools["get_recent_state_changes"](
+                entity_ids="switch.one",
+                start_utc="2026-01-01T00:00:00+00:00",
+                end_utc="2026-01-01T01:00:00+00:00",
+            )
+
+        data = json.loads(result)
+
+        assert data["covered_utc_window"]["last_observed_state"] == "on"
+        assert data["covered_utc_window"]["last_observed_state_utc"] == "2026-01-01T00:40:00+00:00"
+
+    @pytest.mark.asyncio
+    async def test_split_baselines_keep_the_latest_pre_window_state(
+        self, mock_mcp, ha_url, ha_token
+    ):
+        history = [
+            [
+                {
+                    "entity_id": "switch.one",
+                    "state": "on",
+                    "last_changed": "2025-12-31T23:59:00+00:00",
+                }
+            ],
+            [
+                {
+                    "entity_id": "switch.one",
+                    "state": "off",
+                    "last_changed": "2025-12-31T23:50:00+00:00",
+                }
+            ],
+        ]
+
+        data = await self._run(
+            mock_mcp,
+            ha_url,
+            ha_token,
+            _history_and_states(
+                history,
+                current_states={"switch.one": self._current_state("on")},
+            ),
+            start_utc="2026-01-01T00:00:00+00:00",
+            end_utc="2026-01-01T01:00:00+00:00",
+        )
+
+        observation = data["current_state"]["entities"][0]
+        assert observation["relation_to_window"] == "MATCHES_BASELINE_BEFORE_WINDOW"
+
+    @pytest.mark.asyncio
+    async def test_distinct_entity_tie_keeps_ascending_entity_order(
+        self, mock_mcp, ha_url, ha_token
+    ):
+        history = [
+            [{"entity_id": "switch.b", "state": "y", "last_changed": "2026-01-01T00:30:00+00:00"}],
+            [{"entity_id": "switch.a", "state": "x", "last_changed": "2026-01-01T00:30:00+00:00"}],
+        ]
+
+        data = await self._run(
+            mock_mcp,
+            ha_url,
+            ha_token,
+            _history_and_states(
+                history,
+                current_states={
+                    "switch.a": self._current_state("x", entity_id="switch.a"),
+                    "switch.b": self._current_state("y", entity_id="switch.b"),
+                },
+            ),
+            entity_ids="switch.a,switch.b",
+            start_utc="2026-01-01T00:00:00+00:00",
+            end_utc="2026-01-01T01:00:00+00:00",
+        )
+
+        assert data["covered_utc_window"]["last_observed_state"] == "x"
+
+    @pytest.mark.asyncio
+    async def test_retention_requires_coverage_for_every_selected_entity(
+        self, mock_mcp, ha_url, ha_token
+    ):
+        history = [
+            [
+                {
+                    "entity_id": "switch.one",
+                    "state": "off",
+                    "last_changed": "2025-12-31T23:50:00+00:00",
+                },
+                {
+                    "entity_id": "switch.one",
+                    "state": "on",
+                    "last_changed": "2026-01-01T00:10:00+00:00",
+                },
+            ],
+            [
+                {
+                    "entity_id": "switch.two",
+                    "state": "on",
+                    "last_changed": "2026-01-01T00:30:00+00:00",
+                }
+            ],
+        ]
+
+        data = await self._run(
+            mock_mcp,
+            ha_url,
+            ha_token,
+            _history_and_states(history),
+            entity_ids="switch.one,switch.two",
+            start_utc="2026-01-01T00:00:00+00:00",
+            end_utc="2026-01-01T01:00:00+00:00",
+        )
+
+        assert data["covered_utc_window"]["retention_coverage"] == "PARTIAL"
+
+    @pytest.mark.asyncio
+    async def test_retention_follows_the_domain_filter(self, mock_mcp, ha_url, ha_token):
+        history = [
+            [
+                {
+                    "entity_id": "switch.a",
+                    "state": "off",
+                    "last_changed": "2025-12-31T23:50:00+00:00",
+                },
+                {
+                    "entity_id": "switch.a",
+                    "state": "on",
+                    "last_changed": "2026-01-01T00:10:00+00:00",
+                },
+            ],
+            [
+                {
+                    "entity_id": "sensor.b",
+                    "state": "21",
+                    "last_changed": "2026-01-01T00:30:00+00:00",
+                }
+            ],
+        ]
+
+        data = await self._run(
+            mock_mcp,
+            ha_url,
+            ha_token,
+            _history_and_states(history),
+            entity_ids="switch.a,sensor.b",
+            domains="switch",
+            start_utc="2026-01-01T00:00:00+00:00",
+            end_utc="2026-01-01T01:00:00+00:00",
+        )
+
+        assert data["covered_utc_window"]["retention_coverage"] == "COVERS_REQUESTED_WINDOW"
+
+    @pytest.mark.asyncio
+    async def test_dropped_earlier_baseline_invalidates_the_cursor(
+        self, mock_mcp, ha_url, ha_token
+    ):
+        """A changed per-entity earliest sample is part of the evidence digest."""
+        history = [
+            [
+                {
+                    "entity_id": "switch.one",
+                    "state": "off",
+                    "last_changed": "2025-12-31T23:50:00+00:00",
+                }
+            ],
+            [
+                {
+                    "entity_id": "switch.one",
+                    "state": "off",
+                    "last_changed": "2025-12-31T23:55:00+00:00",
+                },
+                {
+                    "entity_id": "switch.one",
+                    "state": "on",
+                    "last_changed": "2026-01-01T00:10:00+00:00",
+                },
+                {
+                    "entity_id": "switch.one",
+                    "state": "off",
+                    "last_changed": "2026-01-01T00:30:00+00:00",
+                },
+            ],
+        ]
+        holder = {"history": history}
+
+        def request(_url, _token, endpoint, **_kwargs):
+            if endpoint.startswith("/api/states/"):
+                return {
+                    "success": False,
+                    "error": "current state unavailable",
+                    "error_code": "HTTP_ERROR",
+                    "retryable": False,
+                }
+            return {"success": True, "data": [list(group) for group in holder["history"]]}
+
+        register_history_tools(mock_mcp, ha_url, ha_token)
+        with patch("tools.history.make_ha_request", side_effect=request):
+            first = json.loads(
+                await mock_mcp._tools["get_recent_state_changes"](
+                    entity_ids="switch.one",
+                    start_utc="2026-01-01T00:00:00+00:00",
+                    end_utc="2026-01-01T01:00:00+00:00",
+                    limit=1,
+                )
+            )
+            holder["history"] = history[1:]
+            second = json.loads(
+                await mock_mcp._tools["get_recent_state_changes"](
+                    entity_ids="switch.one",
+                    start_utc="2026-01-01T00:00:00+00:00",
+                    end_utc="2026-01-01T01:00:00+00:00",
+                    limit=1,
+                    cursor=first["continuation"]["next_cursor"],
+                )
+            )
+
+        assert first["success"] is True
+        assert first["continuation"]["truncated"] is True
+        assert second["success"] is False
+
+    @pytest.mark.asyncio
+    async def test_dropped_baseline_only_group_invalidates_the_cursor(
+        self, mock_mcp, ha_url, ha_token
+    ):
+        """A baseline-only entity that loses its group cannot flip coverage silently."""
+        history = [
+            [
+                {
+                    "entity_id": "switch.one",
+                    "state": "off",
+                    "last_changed": "2025-12-31T23:50:00+00:00",
+                }
+            ],
+            [
+                {
+                    "entity_id": "switch.two",
+                    "state": "off",
+                    "last_changed": "2025-12-31T23:55:00+00:00",
+                },
+                {
+                    "entity_id": "switch.two",
+                    "state": "on",
+                    "last_changed": "2026-01-01T00:10:00+00:00",
+                },
+                {
+                    "entity_id": "switch.two",
+                    "state": "off",
+                    "last_changed": "2026-01-01T00:30:00+00:00",
+                },
+            ],
+        ]
+        holder = {"history": history}
+
+        def request(_url, _token, endpoint, **_kwargs):
+            if endpoint.startswith("/api/states/"):
+                return {
+                    "success": False,
+                    "error": "current state unavailable",
+                    "error_code": "HTTP_ERROR",
+                    "retryable": False,
+                }
+            return {"success": True, "data": [list(group) for group in holder["history"]]}
+
+        register_history_tools(mock_mcp, ha_url, ha_token)
+        with patch("tools.history.make_ha_request", side_effect=request):
+            first = json.loads(
+                await mock_mcp._tools["get_recent_state_changes"](
+                    entity_ids="switch.one,switch.two",
+                    start_utc="2026-01-01T00:00:00+00:00",
+                    end_utc="2026-01-01T01:00:00+00:00",
+                    limit=1,
+                )
+            )
+            holder["history"] = [
+                group for group in history if group[0]["entity_id"] != "switch.one"
+            ]
+            second = json.loads(
+                await mock_mcp._tools["get_recent_state_changes"](
+                    entity_ids="switch.one,switch.two",
+                    start_utc="2026-01-01T00:00:00+00:00",
+                    end_utc="2026-01-01T01:00:00+00:00",
+                    limit=1,
+                    cursor=first["continuation"]["next_cursor"],
+                )
+            )
+
+        assert first["success"] is True
+        assert first["covered_utc_window"]["retention_coverage"] == "COVERS_REQUESTED_WINDOW"
+        assert first["continuation"]["truncated"] is True
+        assert second["success"] is False
+
+    @pytest.mark.asyncio
+    async def test_dropped_baseline_between_pages_invalidates_the_cursor(
+        self, mock_mcp, ha_url, ha_token
+    ):
+        baseline_row = {
+            "entity_id": "switch.one",
+            "state": "off",
+            "last_changed": (datetime.now(UTC) - timedelta(minutes=3)).isoformat(),
+        }
+        first_row = {
+            "entity_id": "switch.one",
+            "state": "on",
+            "last_changed": (datetime.now(UTC) - timedelta(seconds=90)).isoformat(),
+        }
+        second_row = {
+            "entity_id": "switch.one",
+            "state": "off",
+            "last_changed": (datetime.now(UTC) - timedelta(seconds=30)).isoformat(),
+        }
+        holder = {"rows": [baseline_row, first_row, second_row]}
+
+        def request(_url, _token, endpoint, **_kwargs):
+            if endpoint.startswith("/api/states/"):
+                return {
+                    "success": False,
+                    "error": "current state unavailable",
+                    "error_code": "HTTP_ERROR",
+                    "retryable": False,
+                }
+            return {"success": True, "data": [list(holder["rows"])]}
+
+        register_history_tools(mock_mcp, ha_url, ha_token)
+        with patch("tools.history.make_ha_request", side_effect=request):
+            first = json.loads(
+                await mock_mcp._tools["get_recent_state_changes"](
+                    entity_ids="switch.one", minutes=2, limit=1
+                )
+            )
+            holder["rows"] = [first_row, second_row]
+            second = json.loads(
+                await mock_mcp._tools["get_recent_state_changes"](
+                    entity_ids="switch.one",
+                    minutes=2,
+                    limit=1,
+                    cursor=first["continuation"]["next_cursor"],
+                )
+            )
+
+        assert first["success"] is True
+        assert first["continuation"]["truncated"] is True
+        assert second["success"] is False
+
+    @pytest.mark.asyncio
+    async def test_registry_existence_is_reported(self, mock_mcp, ha_url, ha_token, tmp_path):
+        storage = tmp_path / ".storage"
+        storage.mkdir()
+        (storage / "core.entity_registry").write_text(
+            '{"data": {"entities": [{"entity_id": "switch.one"}]}}', encoding="utf-8"
+        )
+
+        data = await self._run(
+            mock_mcp,
+            ha_url,
+            ha_token,
+            _history_and_states(
+                self._history(),
+                current_states={"switch.one": self._current_state("on")},
+            ),
+            config_path=str(tmp_path),
+        )
+
+        assert data["covered_utc_window"]["registry_status"] == "COMPLETE"
+        assert data["current_state"]["entities"][0]["registry"] == "EXISTS_IN_REGISTRY"
+
+    @pytest.mark.asyncio
+    async def test_entity_missing_from_a_present_registry_is_named(
+        self, mock_mcp, ha_url, ha_token, tmp_path
+    ):
+        storage = tmp_path / ".storage"
+        storage.mkdir()
+        (storage / "core.entity_registry").write_text(
+            '{"data": {"entities": [{"entity_id": "switch.two"}]}}', encoding="utf-8"
+        )
+
+        data = await self._run(
+            mock_mcp,
+            ha_url,
+            ha_token,
+            _history_and_states(
+                self._history(),
+                current_states={"switch.one": self._current_state("on")},
+            ),
+            config_path=str(tmp_path),
+        )
+
+        assert data["current_state"]["entities"][0]["registry"] == "NOT_IN_REGISTRY"
+
+    @pytest.mark.asyncio
+    async def test_unreadable_registry_is_reported_unavailable(
+        self, mock_mcp, ha_url, ha_token, tmp_path
+    ):
+        storage = tmp_path / ".storage"
+        storage.mkdir()
+        (storage / "core.entity_registry").write_bytes(b"{invalid-utf8\xff")
+
+        data = await self._run(
+            mock_mcp,
+            ha_url,
+            ha_token,
+            _history_and_states(
+                self._history(),
+                current_states={"switch.one": self._current_state("on")},
+            ),
+            config_path=str(tmp_path),
+        )
+
+        assert data["covered_utc_window"]["registry_status"] == "REGISTRY_UNAVAILABLE"
+        assert data["current_state"]["entities"][0]["registry"] is None
+
+    @pytest.mark.asyncio
+    async def test_malformed_registry_rows_are_reported_unavailable(
+        self, mock_mcp, ha_url, ha_token, tmp_path
+    ):
+        storage = tmp_path / ".storage"
+        storage.mkdir()
+        (storage / "core.entity_registry").write_text(
+            '{"data": {"entities": [{}]}}', encoding="utf-8"
+        )
+
+        data = await self._run(
+            mock_mcp,
+            ha_url,
+            ha_token,
+            _history_and_states(
+                self._history(),
+                current_states={"switch.one": self._current_state("on")},
+            ),
+            config_path=str(tmp_path),
+        )
+
+        assert data["covered_utc_window"]["registry_status"] == "REGISTRY_UNAVAILABLE"
+        assert data["current_state"]["entities"][0]["registry"] is None
+
+    @pytest.mark.asyncio
+    async def test_no_resolved_entities_skips_current_state(self, mock_mcp, ha_url, ha_token):
+        data = await self._run(
+            mock_mcp,
+            ha_url,
+            ha_token,
+            _history_and_states(self._history()),
+            entity_ids=None,
+            domains="climate",
+        )
+
+        assert data["covered_utc_window"]["current_state_status"] == "NOT_QUERIED"
+        assert data["current_state"]["reason"] == "NO_RESOLVED_ENTITIES"
+        assert data["recorder_qualification"]["backend_calls"] == 1
 
 
 if __name__ == "__main__":

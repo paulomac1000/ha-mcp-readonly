@@ -110,7 +110,7 @@ def real_mcp() -> MockMCP:
     register_config_entry_tools(mcp, HA_CONFIG_PATH, HA_URL, HA_TOKEN)
     register_device_tools(mcp, HA_CONFIG_PATH, HA_URL, HA_TOKEN)
     register_entity_dependency_tools(mcp, HA_CONFIG_PATH, HA_URL, HA_TOKEN)
-    register_history_tools(mcp, HA_URL, HA_TOKEN)
+    register_history_tools(mcp, HA_URL, HA_TOKEN, HA_CONFIG_PATH)
     register_area_tools(mcp, HA_CONFIG_PATH, HA_URL, HA_TOKEN)
     register_integration_tools(mcp, HA_CONFIG_PATH, HA_URL, HA_TOKEN)
     register_traces_tools(mcp, HA_URL, HA_TOKEN)

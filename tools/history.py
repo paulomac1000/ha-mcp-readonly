@@ -9,6 +9,7 @@ Provides tools for analyzing entity history:
 import hashlib
 import json
 import logging
+import re
 from collections import Counter, defaultdict
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -22,11 +23,21 @@ from tools.history_cursor import (
     history_sort_key,
     issue_cursor,
 )
-from tools.utils import _build_history_url, _error_response, _success_response, make_ha_request
+from tools.utils import (
+    _build_history_url,
+    _error_response,
+    _success_response,
+    load_registry_with_status,
+    make_ha_request,
+)
 
 _logger = logging.getLogger(__name__)
 
 TOOLS_VERSION = "1.0.0"
+
+# Entity ids are interpolated into an authenticated /api/states/<id> path, so
+# only Home Assistant's lowercase domain.object_id shape may be fetched live.
+_LIVE_ENTITY_ID = re.compile(r"^[a-z0-9_]+\.[a-z0-9_]+$")
 
 # =============================================================================
 # CONFIG
@@ -304,6 +315,192 @@ def _summarize_buckets(buckets: dict[str, list[float]]) -> dict[str, dict[str, f
     }
 
 
+def _entity_registry_view(
+    config_path: str | None,
+) -> tuple[str, set[str] | None]:
+    """Report whether the entity registry can be trusted for existence claims.
+
+    Args:
+        config_path: Home Assistant configuration directory, or ``None`` when
+            no configuration directory is configured.
+
+    Returns:
+        ``("NOT_VERIFIED", None)`` without a configuration path,
+        ``("COMPLETE", entity_ids)`` for a present, readable registry whose
+        rows all carry a clean identity, and ``("REGISTRY_UNAVAILABLE", None)``
+        for an absent, unreadable or malformed source. Only a registry that is
+        present can prove that an entity exists or not.
+    """
+    if config_path is None:
+        return "NOT_VERIFIED", None
+    payload, _readable = load_registry_with_status(
+        "core.entity_registry", config_path, use_cache=False
+    )
+    if not getattr(payload, "present", True) or not getattr(payload, "readable", True):
+        return "REGISTRY_UNAVAILABLE", None
+    data = payload.get("data")
+    rows = data.get("entities") if isinstance(data, dict) else None
+    if not isinstance(rows, list) or not all(
+        isinstance(row, dict)
+        and isinstance(row.get("entity_id"), str)
+        and bool(row["entity_id"])
+        and row["entity_id"] == row["entity_id"].strip()
+        for row in rows
+    ):
+        return "REGISTRY_UNAVAILABLE", None
+    return "COMPLETE", {row["entity_id"] for row in rows}
+
+
+def _correlate_current_states(
+    ha_url: str,
+    ha_token: str,
+    entity_ids: tuple[str, ...],
+    last_observed: dict[str, str],
+    baseline_states: dict[str, str],
+    end_time: datetime,
+    registry_entities: set[str] | None,
+) -> tuple[list[dict[str, Any]], bool, int]:
+    """Fetch bounded current state for the resolved selection.
+
+    Args:
+        ha_url: Home Assistant HTTP base URL.
+        ha_token: Home Assistant access token.
+        entity_ids: Resolved entity selection, already bounded.
+        last_observed: Last in-window state per entity from the timeline.
+        baseline_states: Last pre-window state per entity. An entity that did
+            not change inside the window has only this as its historical
+            comparison.
+        end_time: Requested UTC window end.
+        registry_entities: Entity ids the registry knows, or ``None`` when the
+            registry cannot be trusted.
+
+    Returns:
+        One observation per entity, whether every entity was observed, and the
+        number of backend calls made.
+    """
+    observations: list[dict[str, Any]] = []
+    all_observed = True
+    backend_calls = 0
+
+    def registry_view(entity_id: str) -> str | None:
+        if registry_entities is None:
+            return None
+        return "EXISTS_IN_REGISTRY" if entity_id in registry_entities else "NOT_IN_REGISTRY"
+
+    for entity_id in entity_ids:
+        if not _LIVE_ENTITY_ID.fullmatch(entity_id):
+            # The id is interpolated into the state path; an id outside the
+            # Home Assistant shape is never fetched live.
+            all_observed = False
+            observations.append(
+                {
+                    "entity_id": entity_id,
+                    "observation": "INVALID_ENTITY_ID",
+                    "state": None,
+                    "relation_to_window": None,
+                    "registry": registry_view(entity_id),
+                }
+            )
+            continue
+        backend_calls += 1
+        result = make_ha_request(ha_url, ha_token, f"/api/states/{entity_id}")
+        payload = result.get("data")
+        if not result.get("success"):
+            all_observed = False
+            observations.append(
+                {
+                    "entity_id": entity_id,
+                    "observation": "CURRENT_STATE_UNAVAILABLE",
+                    "state": None,
+                    "relation_to_window": None,
+                    "registry": registry_view(entity_id),
+                    "error_code": result.get("error_code"),
+                }
+            )
+            continue
+        if not isinstance(payload, dict):
+            # A successful response that is not a state object is malformed
+            # evidence, not an observation of absence.
+            all_observed = False
+            observations.append(
+                {
+                    "entity_id": entity_id,
+                    "observation": "CURRENT_STATE_UNAVAILABLE",
+                    "state": None,
+                    "relation_to_window": None,
+                    "registry": registry_view(entity_id),
+                    "reason": "MALFORMED_STATE_ROW",
+                }
+            )
+            continue
+        row = payload
+        state_value = row.get("state")
+        if row.get("entity_id") != entity_id or not isinstance(state_value, str):
+            # A malformed or misbound payload is not an observation of this
+            # entity and cannot stand in for its absence or presence.
+            all_observed = False
+            observations.append(
+                {
+                    "entity_id": entity_id,
+                    "observation": "CURRENT_STATE_UNAVAILABLE",
+                    "state": None,
+                    "relation_to_window": None,
+                    "registry": registry_view(entity_id),
+                    "reason": "MALFORMED_STATE_ROW",
+                }
+            )
+            continue
+        raw_last_changed = row.get("last_changed")
+        last_changed = (
+            _parse_timestamp(raw_last_changed) if isinstance(raw_last_changed, str) else None
+        )
+        if last_changed is None:
+            # Provenance requires a real, timezone-aware instant; without one
+            # the observation cannot be placed relative to the window.
+            all_observed = False
+            observations.append(
+                {
+                    "entity_id": entity_id,
+                    "observation": "CURRENT_STATE_UNAVAILABLE",
+                    "state": None,
+                    "relation_to_window": None,
+                    "registry": registry_view(entity_id),
+                    "reason": "MALFORMED_STATE_ROW",
+                }
+            )
+            continue
+        last_seen = last_observed.get(entity_id)
+        baseline_seen = baseline_states.get(entity_id)
+        if state_value in {"unavailable", "unknown"}:
+            relation = "CURRENTLY_UNAVAILABLE"
+        elif last_seen is not None and state_value == last_seen:
+            relation = "MATCHES_LAST_OBSERVED_IN_WINDOW"
+        elif last_seen is None and baseline_seen is not None and state_value == baseline_seen:
+            # No in-window change exists, so the pre-window baseline is the
+            # historical state the live state still matches.
+            relation = "MATCHES_BASELINE_BEFORE_WINDOW"
+        elif last_changed is not None and last_changed.astimezone(UTC) > end_time:
+            relation = "CHANGED_AFTER_WINDOW"
+        elif last_seen is not None or baseline_seen is not None:
+            relation = "DIFFERS_FROM_LAST_OBSERVED"
+        else:
+            # Without any historical state a difference cannot be claimed.
+            relation = "NO_HISTORICAL_STATE"
+        observations.append(
+            {
+                "entity_id": entity_id,
+                "observation": "OBSERVED",
+                "state": state_value,
+                "last_changed": row.get("last_changed"),
+                "last_updated": row.get("last_updated"),
+                "last_reported": row.get("last_reported"),
+                "relation_to_window": relation,
+                "registry": registry_view(entity_id),
+            }
+        )
+    return observations, all_observed, backend_calls
+
+
 def _do_get_recent_state_changes(
     minutes: int,
     domains: str | None,
@@ -314,14 +511,17 @@ def _do_get_recent_state_changes(
     end_utc: str | None = None,
     limit: int = MAX_RETURNED_CHANGES,
     cursor: str | None = None,
+    config_path: str | None = None,
 ) -> str:
     """Retrieve a bounded, cursor-qualified state-change timeline.
 
     A continuation cursor freezes the exact entity/domain selection and UTC
     window. Rows are normalized and deterministically ordered before slicing,
-    so equal timestamps cannot create gaps or duplicates between pages.
-    Recorder retention and current registry state remain explicit unknowns
-    unless a supported source proves them.
+    so equal timestamps cannot create gaps or duplicates between pages. Fresh
+    requests also correlate current state and entity-registry existence for
+    the resolved selection; Recorder retention is derived from the earliest
+    sample the backend returned. Recorder and boot generations remain explicit
+    unknowns unless a supported source proves them.
     """
     minutes = min(max(int(minutes), 1), MAX_RECENT_MINUTES)
     limit = min(max(int(limit), 1), 200)
@@ -437,8 +637,17 @@ def _do_get_recent_state_changes(
     observed_entities: set[str] = set()
     row_kinds: Counter[str] = Counter()
     original_index = 0
-
-    for entity_history in history_data:
+    earliest_sample_utc: datetime | None = None
+    earliest_by_entity: dict[str, datetime] = {}
+    baseline_states: dict[str, str] = {}
+    baseline_keys: dict[str, tuple[datetime, int, int]] = {}
+    # Per-entity last in-window state, tracked during chronological
+    # reconstruction by (UTC timestamp, group index, source index) so equal
+    # timestamps follow source order and split groups cannot overwrite newer
+    # rows with older ones; the descending display sort is presentation only.
+    last_observed: dict[str, str] = {}
+    last_seen_keys: dict[str, tuple[datetime, int, int]] = {}
+    for group_index, entity_history in enumerate(history_data):
         if not isinstance(entity_history, list) or not entity_history:
             continue
         entity_id = entity_history[0].get("entity_id")
@@ -461,20 +670,39 @@ def _do_get_recent_state_changes(
             if ts is None or not isinstance(state.get("state"), str):
                 row_kinds["malformed"] += 1
                 continue
-            parsed_rows.append((ts.astimezone(UTC), source_index, state))
+            ts = ts.astimezone(UTC)
+            if earliest_sample_utc is None or ts < earliest_sample_utc:
+                earliest_sample_utc = ts
+            entity_earliest = earliest_by_entity.get(entity_id)
+            if entity_earliest is None or ts < entity_earliest:
+                earliest_by_entity[entity_id] = ts
+            parsed_rows.append((ts, source_index, state))
         parsed_rows.sort(key=lambda item: (item[0], item[1]))
 
         prev_state: str | None = None
         previous_identity: tuple[str, str, str | None] | None = None
-        for ts, _source_index, state in parsed_rows:
+        for ts, source_index, state in parsed_rows:
             to_state = state["state"]
             if ts < start_time:
+                baseline_key = (ts, group_index, source_index)
+                previous_baseline = baseline_keys.get(entity_id)
+                if previous_baseline is None or baseline_key > previous_baseline:
+                    baseline_keys[entity_id] = baseline_key
+                    baseline_states[entity_id] = to_state
                 prev_state = to_state
                 previous_identity = (entity_id, ts.isoformat(), to_state)
                 row_kinds["baseline"] += 1
                 continue
             if ts > end_time:
                 continue
+            # (UTC timestamp, group index, source index) decides which row is
+            # the entity's last in-window state, so split groups and equal
+            # timestamps cannot let an older row overwrite a newer one.
+            seen_key = (ts, group_index, source_index)
+            previous_key = last_seen_keys.get(entity_id)
+            if previous_key is None or seen_key > previous_key:
+                last_seen_keys[entity_id] = seen_key
+                last_observed[entity_id] = to_state
             identity = (entity_id, ts.isoformat(), to_state)
             row_kind = (
                 "duplicate"
@@ -505,12 +733,30 @@ def _do_get_recent_state_changes(
         change["sequence"] = sequence
         change.pop("original_index", None)
 
+    # The summary's last observed change is the newest per-entity winner; ties
+    # on the timestamp keep the ascending entity-id order of the old display
+    # sort instead of depending on group arrival order.
+    latest_change: tuple[datetime, str, str, str] | None = None
+    if last_seen_keys:
+        latest_ts = max(key[0] for key in last_seen_keys.values())
+        winner_entity = min(entity for entity, key in last_seen_keys.items() if key[0] == latest_ts)
+        latest_change = (
+            latest_ts,
+            winner_entity,
+            latest_ts.isoformat(),
+            last_observed[winner_entity],
+        )
+
     covered = sorted(item["utc_timestamp"] for item in changes_list)
     evidence = json.dumps(
         {
             "entity_ids": sorted(observed_entities),
             "domains": list(domain_list),
             "requested": [start_time.isoformat(), end_time.isoformat()],
+            "earliest_by_entity": {
+                entity_id: sample.isoformat()
+                for entity_id, sample in sorted(earliest_by_entity.items())
+            },
             "changes": changes_list,
         },
         sort_keys=True,
@@ -523,6 +769,54 @@ def _do_get_recent_state_changes(
         return _error_response(
             f"Resolved history selection exceeds the {MAX_CURSOR_ENTITIES}-entity backend bound"
         )
+    # Live lookups follow the domain filter even when an explicit entity
+    # selection conflicts with it; the frozen cursor request is unchanged.
+    live_entities = tuple(
+        entity_id
+        for entity_id in request_entities
+        if not domain_list or entity_id.split(".", 1)[0] in domain_list
+    )
+
+    if cursor is not None:
+        # Continuation pages only re-slice the frozen timeline; live reads
+        # would make pages non-comparable.
+        registry_status = "NOT_QUERIED"
+        registry_entities = None
+        current_state: dict[str, Any] = {
+            "status": "NOT_QUERIED",
+            "reason": "CONTINUATION_PAGE",
+            "observed_at_utc": None,
+            "entities": [],
+        }
+        current_state_calls = 0
+    else:
+        registry_status, registry_entities = _entity_registry_view(config_path)
+        if not live_entities:
+            current_state = {
+                "status": "NOT_QUERIED",
+                "reason": (
+                    "NO_RESOLVED_ENTITIES" if not request_entities else "EXCLUDED_BY_DOMAIN_FILTER"
+                ),
+                "observed_at_utc": None,
+                "entities": [],
+            }
+            current_state_calls = 0
+        else:
+            observations, all_observed, current_state_calls = _correlate_current_states(
+                ha_url,
+                ha_token,
+                live_entities,
+                last_observed,
+                baseline_states,
+                end_time,
+                registry_entities,
+            )
+            current_state = {
+                "status": "COMPLETE" if all_observed else "PARTIAL",
+                "observed_at_utc": datetime.now(UTC).isoformat(),
+                "entities": observations,
+            }
+
     request = HistoryCursorRequest(
         entity_ids=request_entities,
         domains=domain_list,
@@ -557,6 +851,18 @@ def _do_get_recent_state_changes(
         if truncated
         else None
     )
+    # Recorder retention must hold for every in-scope entity: a global
+    # earliest sample can hide one entity's missing history behind another
+    # entity's baseline, and entities the domain filter excluded are not part
+    # of this timeline.
+    retention_coverage = "UNKNOWN_NO_SAMPLES"
+    if live_entities and earliest_by_entity:
+        samples = [earliest_by_entity.get(entity_id) for entity_id in live_entities]
+        if all(sample is not None and sample <= start_time for sample in samples):
+            retention_coverage = "COVERS_REQUESTED_WINDOW"
+        else:
+            retention_coverage = "PARTIAL"
+
     response = {
         "period_minutes": period_minutes,
         "total_changes": len(changes_list),
@@ -575,17 +881,19 @@ def _do_get_recent_state_changes(
             "end_utc": covered[-1] if covered else None,
             "observed_rows": len(changes_list),
             "completeness": "NO_SAMPLES_IN_WINDOW" if not changes_list else "PARTIAL",
-            "retention_coverage": "UNKNOWN",
+            "retention_coverage": retention_coverage,
+            "earliest_sample_utc": earliest_sample_utc.isoformat() if earliest_sample_utc else None,
             "recorder_generation": "UNKNOWN",
             "ha_boot_generation": "UNKNOWN",
-            "current_state_status": "NOT_QUERIED",
-            "last_observed_state": changes_list[0]["to_state"] if changes_list else None,
-            "last_observed_state_utc": changes_list[0]["utc_timestamp"] if changes_list else None,
-            "registry_status": "NOT_VERIFIED",
+            "current_state_status": current_state["status"],
+            "last_observed_state": latest_change[3] if latest_change else None,
+            "last_observed_state_utc": latest_change[2] if latest_change else None,
+            "registry_status": registry_status,
         },
+        "current_state": current_state,
         "recorder_qualification": {
             "row_kinds": dict(row_kinds),
-            "backend_calls": 1,
+            "backend_calls": 1 + current_state_calls,
             "bounds": {
                 "max_entities": MAX_CURSOR_ENTITIES,
                 "max_window_minutes": MAX_EXACT_WINDOW_MINUTES,
@@ -616,7 +924,7 @@ def _do_get_recent_state_changes(
     return _success_response(response)
 
 
-def register_history_tools(mcp, ha_url: str, ha_token: str) -> None:  # type: ignore[no-untyped-def]
+def register_history_tools(mcp, ha_url: str, ha_token: str, config_path: str | None = None) -> None:  # type: ignore[no-untyped-def]
     """Register history analysis tools on the MCP server."""
 
     @mcp.tool()
@@ -679,7 +987,11 @@ def register_history_tools(mcp, ha_url: str, ha_token: str) -> None:  # type: ig
         Returns:
             JSON string with total_changes, bounded changes, requested/covered
             UTC windows, Recorder completeness, event-class capability status,
-            continuation metadata and a stable evidence digest.
+            continuation metadata and a stable evidence digest. Fresh requests
+            also carry a ``current_state`` section with per-entity live state,
+            its relation to the window and registry existence; Recorder
+            retention is derived from the earliest returned sample, and
+            unresolved generations stay explicit unknowns.
         """
         try:
             return _do_get_recent_state_changes(
@@ -692,6 +1004,7 @@ def register_history_tools(mcp, ha_url: str, ha_token: str) -> None:  # type: ig
                 end_utc=end_utc,
                 limit=limit,
                 cursor=cursor,
+                config_path=config_path,
             )
         except Exception as e:
             return _error_response(str(e))
