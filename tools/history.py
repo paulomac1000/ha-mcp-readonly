@@ -507,6 +507,7 @@ TRACE_RUNS_PER_ITEM = 3
 MAX_TRACE_ITEM_ID_CHARS = 128
 MAX_CAUSAL_TIMELINE_ENTRIES = 40
 MAX_CAUSAL_TRACE_ENTRIES = 10
+MAX_TRACE_PROJECTION_BYTES = 32768
 _TRACE_DOMAINS = ("automation", "script")
 
 
@@ -733,7 +734,13 @@ def _build_causal_timeline(
         }
         for index, change in enumerate(changes_list)
     ]
-    trace_budget = trace_entries[:MAX_CAUSAL_TRACE_ENTRIES]
+    markers = [entry for entry in trace_entries if entry["kind"] != "TRACE_RUN"][
+        :MAX_CAUSAL_TRACE_ENTRIES
+    ]
+    runs = [entry for entry in trace_entries if entry["kind"] == "TRACE_RUN"][
+        : max(0, MAX_CAUSAL_TRACE_ENTRIES - len(markers))
+    ]
+    trace_budget = markers + runs
     remaining = max(0, MAX_CAUSAL_TIMELINE_ENTRIES - len(trace_budget))
     entries = trace_budget + state_entries[:remaining]
     entries.sort(key=lambda entry: (entry["at_utc"] is None, entry["at_utc"] or ""))
@@ -1194,6 +1201,29 @@ def _do_get_recent_state_changes(
         trace_results = []
         trace_calls = 0
         automation_trace_status = "NOT_QUERIED" if parsed_traces is not None else "NOT_REQUESTED"
+    trace_projection_bytes = len(json.dumps(trace_results, separators=(",", ":")).encode("utf-8"))
+
+    def _projection_bytes() -> int:
+        return len(json.dumps(trace_results, separators=(",", ":")).encode("utf-8"))
+
+    trace_projection_truncated = False
+    if trace_projection_bytes > MAX_TRACE_PROJECTION_BYTES:
+        # Belt and braces: identifiers are already bounded upstream, so the
+        # projection can only exceed this budget if the shape changes. Shed
+        # optional detail in stages and name the truncation instead of
+        # shipping bytes.
+        trace_projection_truncated = True
+        for item in trace_results:
+            item["run_windows"] = item.get("run_windows", [])[:1]
+            item["run_ids"] = item.get("run_ids", [])[:1]
+        if _projection_bytes() > MAX_TRACE_PROJECTION_BYTES:
+            for item in trace_results:
+                item.pop("requested_utc_window", None)
+                item.pop("evidence_digest", None)
+        if _projection_bytes() > MAX_TRACE_PROJECTION_BYTES:
+            for item in trace_results:
+                item.pop("run_windows", None)
+        trace_projection_bytes = _projection_bytes()
     causal_timeline = _build_causal_timeline(trace_results, page)
     generation = _runtime_generation_evidence()
 
@@ -1249,6 +1279,11 @@ def _do_get_recent_state_changes(
             "automation_trace": automation_trace_status,
         },
         "automation_traces": trace_results,
+        "trace_projection": {
+            "bytes": trace_projection_bytes,
+            "max_bytes": MAX_TRACE_PROJECTION_BYTES,
+            "truncated": trace_projection_truncated,
+        },
         "causal_timeline": causal_timeline,
         "continuation": {
             "truncated": truncated,

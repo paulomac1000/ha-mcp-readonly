@@ -48,6 +48,7 @@ MIN_LIMIT = 1
 MAX_LIMIT = 20
 DEFAULT_LIMIT = 5
 MAX_TRACE_LIST_ENTRIES = 500
+MAX_RUN_ID_CHARS = 128
 MAX_CHANGED_VARIABLE_ENTRIES = 10
 MAX_ACTIONS = 20
 MAX_ERRORS = 10
@@ -239,6 +240,25 @@ def _validate(
     return canonical_domain, canonical_item_id, canonical_run_id, int(hours), canonical_limit
 
 
+def _bounded_identity(value: str) -> bool:
+    """Report whether a backend identifier fits the bounded response contract.
+
+    Args:
+        value: A run identifier returned by ``trace/list`` or ``trace/get``.
+
+    Returns:
+        True for a non-empty identifier without control characters that fits
+        ``MAX_RUN_ID_CHARS``; identifiers are never truncated, because a
+        shortened identifier names nothing.
+    """
+    return (
+        bool(value)
+        and len(value) <= MAX_RUN_ID_CHARS
+        and value == value.strip()
+        and not any(character.isspace() or ord(character) < 32 for character in value)
+    )
+
+
 def _bounded_trigger(trigger: Any) -> Any:
     """Bound the official trigger description string and never echo a structured payload.
 
@@ -363,10 +383,13 @@ def _project_evidence(domain: str, item_id: str, detail: dict[str, Any]) -> dict
         if isinstance(context, dict)
         else {"id": None, "parent_id": None, "user_id": None}
     )
+    projected_run_id = _text_field(detail, "run_id")
+    if projected_run_id is not None and not _bounded_identity(projected_run_id):
+        raise _TraceFailure("TRACE_MALFORMED", "returned a malformed run_id")
     evidence: dict[str, Any] = {
         "domain": domain,
         "item_id": item_id,
-        "run_id": _text_field(detail, "run_id"),
+        "run_id": projected_run_id,
         "state": _text_field(detail, "state"),
         "script_execution": _text_field(detail, "script_execution"),
         "last_step": _text_field(detail, "last_step"),
@@ -401,6 +424,11 @@ def _matching_summaries(trace_list: Any, domain: str, item_id: str) -> list[dict
         entry_domain = entry.get("domain")
         if not isinstance(entry_run_id, str) or not entry_run_id:
             raise _TraceFailure("TRACE_MALFORMED", "trace/list entry lacks a run_id")
+        if not _bounded_identity(entry_run_id):
+            # Trace identifiers are echoed into the bounded response, so an
+            # oversized or control-bearing value is malformed evidence rather
+            # than something to carry through.
+            raise _TraceFailure("TRACE_MALFORMED", "trace/list entry has a malformed run_id")
         if not isinstance(entry_item_id, str) or not isinstance(entry_domain, str):
             raise _TraceFailure("TRACE_MALFORMED", "trace/list entry lacks identity fields")
         if entry_item_id != item_id or entry_domain != domain:

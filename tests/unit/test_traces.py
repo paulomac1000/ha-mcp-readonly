@@ -1171,3 +1171,40 @@ class TestSharedCollectorWindowContract:
 
         assert data["success"] is False
         assert "in the last 12 hours" in data["error"]["message"]
+
+
+class TestBackendIdentifierBounds:
+    """Backend run identifiers cannot bypass the bounded response contract."""
+
+    def test_oversized_list_run_id_is_malformed_without_echo(self):
+        summary = _summary("a" * 200, _ts())
+        session = _ok_session(trace_get=_detail("run3"), **{"trace/list": [summary]})
+
+        with patch("tools.traces._open_session", return_value=session):
+            result = traces_module.collect_execution_evidence(
+                "automation",
+                ITEM_ID,
+                None,
+                NOW - timedelta(hours=2),
+                NOW,
+                5,
+                "http://localhost:8123",
+                "token",
+                strict_window=True,
+            )
+
+        assert result["success"] is False
+        assert result["error_code"] == "TRACE_MALFORMED"
+        assert "a" * 200 not in str(result)
+
+    @pytest.mark.asyncio
+    async def test_public_tool_rejects_an_oversized_detail_run_id(self, mock_mcp):
+        detail = _detail("b" * 200)
+        summary = _summary("b" * 200, _ts())
+        session = _ok_session(trace_get=detail, **{"trace/list": [summary]})
+        with patch("tools.traces._open_session", return_value=session):
+            tool = _register(mock_mcp)
+            data = await _call(tool, domain="automation", item_id=ITEM_ID)
+
+        assert data["success"] is False
+        assert "b" * 200 not in json.dumps(data)
