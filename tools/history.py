@@ -380,6 +380,7 @@ def _correlate_current_states(
     """
     observations: list[dict[str, Any]] = []
     all_observed = True
+    backend_calls = 0
 
     def registry_view(entity_id: str) -> str | None:
         if registry_entities is None:
@@ -401,8 +402,10 @@ def _correlate_current_states(
                 }
             )
             continue
+        backend_calls += 1
         result = make_ha_request(ha_url, ha_token, f"/api/states/{entity_id}")
-        if not result.get("success") or not isinstance(result.get("data"), dict):
+        payload = result.get("data")
+        if not result.get("success"):
             all_observed = False
             observations.append(
                 {
@@ -415,7 +418,22 @@ def _correlate_current_states(
                 }
             )
             continue
-        row = result["data"]
+        if not isinstance(payload, dict):
+            # A successful response that is not a state object is malformed
+            # evidence, not an observation of absence.
+            all_observed = False
+            observations.append(
+                {
+                    "entity_id": entity_id,
+                    "observation": "CURRENT_STATE_UNAVAILABLE",
+                    "state": None,
+                    "relation_to_window": None,
+                    "registry": registry_view(entity_id),
+                    "reason": "MALFORMED_STATE_ROW",
+                }
+            )
+            continue
+        row = payload
         state_value = row.get("state")
         if row.get("entity_id") != entity_id or not isinstance(state_value, str):
             # A malformed or misbound payload is not an observation of this
@@ -432,10 +450,9 @@ def _correlate_current_states(
                 }
             )
             continue
+        raw_last_changed = row.get("last_changed")
         last_changed = (
-            _parse_timestamp(row.get("last_changed"))
-            if isinstance(row.get("last_changed"), str)
-            else None
+            _parse_timestamp(raw_last_changed) if isinstance(raw_last_changed, str) else None
         )
         last_seen = last_observed.get(entity_id)
         baseline_seen = baseline_states.get(entity_id)
@@ -466,7 +483,7 @@ def _correlate_current_states(
                 "registry": registry_view(entity_id),
             }
         )
-    return observations, all_observed, len(entity_ids)
+    return observations, all_observed, backend_calls
 
 
 def _do_get_recent_state_changes(
@@ -608,9 +625,12 @@ def _do_get_recent_state_changes(
     earliest_sample_utc: datetime | None = None
     baseline_states: dict[str, str] = {}
     # Per-entity last in-window state, tracked during chronological
-    # reconstruction so equal timestamps follow source order rather than the
-    # descending display sort.
+    # reconstruction by (UTC timestamp, source index) so equal timestamps
+    # follow source order and split groups cannot overwrite newer rows with
+    # older ones; the descending display sort is presentation only.
     last_observed: dict[str, str] = {}
+    last_seen_keys: dict[str, tuple[datetime, int]] = {}
+    latest_change: tuple[datetime, str, str | None, str] | None = None
 
     for entity_history in history_data:
         if not isinstance(entity_history, list) or not entity_history:
@@ -643,7 +663,7 @@ def _do_get_recent_state_changes(
 
         prev_state: str | None = None
         previous_identity: tuple[str, str, str | None] | None = None
-        for ts, _source_index, state in parsed_rows:
+        for ts, source_index, state in parsed_rows:
             to_state = state["state"]
             if ts < start_time:
                 prev_state = to_state
@@ -653,6 +673,17 @@ def _do_get_recent_state_changes(
                 continue
             if ts > end_time:
                 continue
+            # (UTC timestamp, source index) decides which row is the entity's
+            # last in-window state, so split groups and equal timestamps
+            # cannot let an older row overwrite a newer one.
+            seen_key = (ts, source_index)
+            previous_key = last_seen_keys.get(entity_id)
+            if previous_key is None or seen_key > previous_key:
+                last_seen_keys[entity_id] = seen_key
+                last_observed[entity_id] = to_state
+            overall_key = (ts, entity_id)
+            if latest_change is None or overall_key > (latest_change[0], latest_change[1]):
+                latest_change = (ts, entity_id, state.get("last_changed"), to_state)
             identity = (entity_id, ts.isoformat(), to_state)
             row_kind = (
                 "duplicate"
@@ -675,7 +706,6 @@ def _do_get_recent_state_changes(
             original_index += 1
             entity_counts[entity_id] += 1
             row_kinds[row_kind] += 1
-            last_observed[entity_id] = to_state
             prev_state = to_state
             previous_identity = identity
 
@@ -813,8 +843,8 @@ def _do_get_recent_state_changes(
             "recorder_generation": "UNKNOWN",
             "ha_boot_generation": "UNKNOWN",
             "current_state_status": current_state["status"],
-            "last_observed_state": changes_list[0]["to_state"] if changes_list else None,
-            "last_observed_state_utc": changes_list[0]["utc_timestamp"] if changes_list else None,
+            "last_observed_state": latest_change[3] if latest_change else None,
+            "last_observed_state_utc": latest_change[2] if latest_change else None,
             "registry_status": registry_status,
         },
         "current_state": current_state,

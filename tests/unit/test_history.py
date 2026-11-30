@@ -1047,6 +1047,67 @@ class TestCurrentStateCorrelation:
         assert observation["observation"] == "INVALID_ENTITY_ID"
         assert observation["relation_to_window"] is None
         assert not any(endpoint.startswith("/api/states/") for endpoint in endpoints)
+        assert data["recorder_qualification"]["backend_calls"] == 1
+
+    @pytest.mark.asyncio
+    async def test_non_object_live_payload_is_malformed(self, mock_mcp, ha_url, ha_token):
+        def request(_url, _token, endpoint, **_kwargs):
+            if endpoint.startswith("/api/states/"):
+                return {"success": True, "data": []}
+            return {"success": True, "data": self._history()}
+
+        register_history_tools(mock_mcp, ha_url, ha_token)
+        with patch("tools.history.make_ha_request", side_effect=request):
+            data = json.loads(
+                await mock_mcp._tools["get_recent_state_changes"](
+                    entity_ids="switch.one", minutes=2
+                )
+            )
+
+        assert data["current_state"]["status"] == "PARTIAL"
+        observation = data["current_state"]["entities"][0]
+        assert observation["observation"] == "CURRENT_STATE_UNAVAILABLE"
+        assert observation["reason"] == "MALFORMED_STATE_ROW"
+
+    @pytest.mark.asyncio
+    async def test_split_groups_keep_the_latest_state(self, mock_mcp, ha_url, ha_token):
+        history = [
+            [
+                {
+                    "entity_id": "switch.one",
+                    "state": "on",
+                    "last_changed": "2026-01-01T00:40:00+00:00",
+                }
+            ],
+            [
+                {
+                    "entity_id": "switch.one",
+                    "state": "off",
+                    "last_changed": "2026-01-01T00:20:00+00:00",
+                }
+            ],
+        ]
+
+        data = await self._run(
+            mock_mcp,
+            ha_url,
+            ha_token,
+            _history_and_states(
+                history,
+                current_states={
+                    "switch.one": self._current_state(
+                        "on", last_changed="2026-01-01T00:45:00+00:00"
+                    )
+                },
+            ),
+            start_utc="2026-01-01T00:00:00+00:00",
+            end_utc="2026-01-01T01:00:00+00:00",
+        )
+
+        observation = data["current_state"]["entities"][0]
+        assert observation["relation_to_window"] == "MATCHES_LAST_OBSERVED_IN_WINDOW"
+        assert data["covered_utc_window"]["last_observed_state"] == "on"
+        assert data["covered_utc_window"]["last_observed_state_utc"] == "2026-01-01T00:40:00+00:00"
 
     @pytest.mark.asyncio
     async def test_equal_timestamp_last_state_follows_source_order(
