@@ -738,6 +738,10 @@ def _do_get_recent_state_changes(
             "entity_ids": sorted(observed_entities),
             "domains": list(domain_list),
             "requested": [start_time.isoformat(), end_time.isoformat()],
+            "earliest_by_entity": {
+                entity_id: sample.isoformat()
+                for entity_id, sample in sorted(earliest_by_entity.items())
+            },
             "changes": changes_list,
         },
         sort_keys=True,
@@ -832,12 +836,13 @@ def _do_get_recent_state_changes(
         if truncated
         else None
     )
-    # Recorder retention must hold for every selected entity: a global
+    # Recorder retention must hold for every in-scope entity: a global
     # earliest sample can hide one entity's missing history behind another
-    # entity's baseline.
+    # entity's baseline, and entities the domain filter excluded are not part
+    # of this timeline.
     retention_coverage = "UNKNOWN_NO_SAMPLES"
-    if request_entities and earliest_by_entity:
-        samples = [earliest_by_entity.get(entity_id) for entity_id in request_entities]
+    if live_entities and earliest_by_entity:
+        samples = [earliest_by_entity.get(entity_id) for entity_id in live_entities]
         if all(sample is not None and sample <= start_time for sample in samples):
             retention_coverage = "COVERS_REQUESTED_WINDOW"
         else:
