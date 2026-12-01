@@ -481,7 +481,10 @@ class HaWebSocketSession:
         wait = self._bounded_wait(deadline)
         sock = getattr(self._connection, "socket", None)
         if sock is None or not hasattr(sock, "settimeout"):
-            self._connection.send(raw)
+            try:
+                self._connection.send(raw)
+            except ConnectionClosedError as exc:
+                raise WebSocketTransportError("the connection closed while sending") from exc
             if time.monotonic() > min(deadline, self._deadline):
                 raise WebSocketDeadlineError("the response send arrived after its wait budget")
             return

@@ -13,6 +13,7 @@ malformed context identifier degrade into an unscoped read.
 
 from __future__ import annotations
 
+import math
 import re
 import time
 from collections.abc import Callable
@@ -142,33 +143,23 @@ def _membership_label(entries: list[dict[str, Any]]) -> str:
 
 
 def _within_window(raw_when: Any, start_utc: str, end_utc: str) -> bool:
-    """Report whether the raw upstream timestamp lies inside the exact window.
+    """Report whether the raw upstream instant lies inside the exact window.
 
-    Numeric epochs are floats with sub-microsecond precision, so membership is
-    decided on the raw value before any display normalization.
+    Both bounds are parsed once into aware instants and compared directly, so
+    no display rounding can move a row across a boundary.
     """
-    try:
-        start = datetime.fromisoformat(start_utc.replace("Z", "+00:00")).timestamp()
-        end = datetime.fromisoformat(end_utc.replace("Z", "+00:00")).timestamp()
-    except ValueError:
+    start = _parse_instant(start_utc)
+    end = _parse_instant(end_utc)
+    if start is None or end is None:
         return False
-    if isinstance(raw_when, bool):
-        return False
-    if isinstance(raw_when, (int, float)):
-        moment = float(raw_when)
-    elif isinstance(raw_when, str):
-        fraction = raw_when.split(".", 1)[1] if "." in raw_when else ""
-        fraction = fraction.rstrip("Z+0123456789:-") or fraction
-        digits = "".join(character for character in fraction if character.isdigit())
-        if len(digits) > 6:
-            # Python cannot represent sub-microsecond precision, so a value
-            # finer than the accepted bound precision cannot be proven inside.
+    if isinstance(raw_when, (int, float)) and not isinstance(raw_when, bool):
+        # Compare the original number against exact epoch bounds; converting
+        # it to a datetime would round the value to microseconds first.
+        if math.isnan(raw_when) if isinstance(raw_when, float) else False:
             return False
-        try:
-            moment = datetime.fromisoformat(raw_when.replace("Z", "+00:00")).timestamp()
-        except ValueError:
-            return False
-    else:
+        return start.timestamp() <= raw_when <= end.timestamp()
+    moment = _parse_instant(raw_when)
+    if moment is None:
         return False
     return start <= moment <= end
 
@@ -182,31 +173,63 @@ def _bounded_identifier(value: Any, limit: int) -> str | None:
     return value
 
 
-def _parse_when(value: Any) -> str | None:
-    """Return a normalized UTC ISO timestamp, or None.
+_ISO_INSTANT = re.compile(
+    r"^(?P<date>[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})"
+    r"(?:\.(?P<fraction>[0-9]{1,6}))?"
+    r"(?P<offset>Z|[+-][0-9]{2}:[0-9]{2})$"
+)
 
-    Home Assistant's Logbook WebSocket command is requested with
-    ``timestamp=True``, so real entries carry a numeric epoch value; some
-    versions also render an ISO string. Anything else is not an instant.
+
+def _parse_instant(value: Any) -> datetime | None:
+    """Parse one upstream timestamp into a timezone-aware instant, or None.
+
+    The fractional field is validated on its own group, so offset digits can
+    never be mistaken for precision, and a value finer than microseconds is
+    rejected instead of being silently truncated.
+
+    Args:
+        value: A numeric epoch or an ISO string from the upstream response.
+
+    Returns:
+        The aware instant, or None when the value is not a representable one.
     """
-    if isinstance(value, bool):
+    if isinstance(value, bool) or value is None:
         return None
-    if isinstance(value, (int, float)):
+    if isinstance(value, int):
         try:
-            parsed = datetime.fromtimestamp(float(value), tz=UTC)
+            return datetime.fromtimestamp(value, tz=UTC)
         except (OverflowError, OSError, ValueError):
             return None
-        return parsed.isoformat()
-    if not isinstance(value, str) or not value or len(value) > 64:
+    if isinstance(value, float):
+        if math.isnan(value) or math.isinf(value):
+            return None
+        try:
+            return datetime.fromtimestamp(value, tz=UTC)
+        except (OverflowError, OSError, ValueError):
+            return None
+    if not isinstance(value, str):
         return None
+    match = _ISO_INSTANT.fullmatch(value)
+    if match is None:
+        return None
+    base = match.group("date")
+    fraction = match.group("fraction") or ""
+    offset = match.group("offset")
+    offset = "+00:00" if offset == "Z" else offset
+    fraction = (fraction + "000000")[:6] if fraction else "000000"
     try:
-        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return datetime.fromisoformat(f"{base}.{fraction}{offset}")
     except ValueError:
         return None
-    if parsed.tzinfo is None or parsed.utcoffset() is None:
+
+
+def _parse_when(value: Any) -> str | None:
+    """Return the normalized UTC display text for an upstream timestamp."""
+    instant = _parse_instant(value)
+    if instant is None:
         return None
     try:
-        return parsed.astimezone(UTC).isoformat()
+        return instant.astimezone(UTC).isoformat()
     except (OverflowError, ValueError):
         return None
 
@@ -520,10 +543,11 @@ def collect_logbook_context_events(
                 "authorization_scope": "EXACT_ENTITY_ONLY",
                 "excluded_context_conflicts": excluded_conflict,
                 "membership_note": (
-                    "automation Logbook rows echo context_id; other humanified "
-                    "rows may not, so membership is labelled per row and the "
-                    "batch is confirmed only when every retained row echoes it. "
-                    "Membership never proves a specific action executed."
+                    "membership is derived from the echoed context_id when the "
+                    "upstream row provides one, and from the qualified request "
+                    "scope otherwise; the batch is confirmed only when every "
+                    "retained row echoes it. Membership never proves that a "
+                    "specific action executed."
                 ),
                 "entity_scope": sorted(allowed),
                 "entries": filtered,

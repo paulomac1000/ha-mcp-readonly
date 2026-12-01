@@ -390,7 +390,7 @@ class TestRecordedLogbookCassette:
         assert cassette["recording_provenance"]["payload_shape"].startswith("upstream result list")
         assert session.close_calls == 1
 
-    def test_recorded_row_confirms_context_membership(self) -> None:
+    def test_recorded_row_echo_confirms_context_membership(self) -> None:
         cassette = self._cassette()
         row = dict(cassette["payload"][0])
         session = FakeSession([row])
@@ -475,3 +475,37 @@ def test_single_representable_step_outside_the_bound_is_dropped() -> None:
     result = _run(logbook.collect_logbook_entity_events, session, *WINDOW, ["switch.desk"])
 
     assert result["evidence"]["entries"] == []
+
+
+@pytest.mark.parametrize(
+    ("when", "kept"),
+    [
+        ("2026-12-01T00:30:00.123456+00:00", True),
+        ("2026-12-01T01:00:00.0000001Z", False),
+        ("2026-12-01T00:30:00", False),
+        (10**309, False),
+        (-(10**309), False),
+        ("9999-12-31T23:59:59.9999997Z", False),
+    ],
+)
+def test_timestamp_parsing_is_bounded_and_precise(when: object, kept: bool) -> None:
+    session = FakeSession([_entry(when=when)])
+
+    result = _run(logbook.collect_logbook_entity_events, session, *WINDOW, ["switch.desk"])
+
+    evidence = result["evidence"]
+    if kept:
+        assert len(evidence["entries"]) == 1
+        assert evidence["entries"][0]["when"].endswith("+00:00")
+    else:
+        assert evidence["entries"] == []
+
+
+def test_overflowing_numeric_timestamp_does_not_abort_siblings() -> None:
+    session = FakeSession([_entry(when=10**309), _entry(entity_id="switch.desk")])
+
+    result = _run(logbook.collect_logbook_entity_events, session, *WINDOW, ["switch.desk"])
+
+    evidence = result["evidence"]
+    assert len(evidence["entries"]) == 1
+    assert evidence["excluded_entries"] == 1
