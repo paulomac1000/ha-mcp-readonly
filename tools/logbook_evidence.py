@@ -282,8 +282,6 @@ def _project_entry(entry: Any) -> dict[str, Any] | None:
         return None
     if not isinstance(domain, str):
         domain = None
-    if not isinstance(entry, dict):
-        raise _LogbookFailure("LOGBOOK_MALFORMED", "logbook entry is not an object")
     entity_id = entry.get("entity_id")
     if entity_id is not None and (
         not isinstance(entity_id, str) or not _ENTITY_ID.fullmatch(entity_id)
