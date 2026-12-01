@@ -380,6 +380,10 @@ class HaWebSocketSession:
                 close_timeout=CLOSE_TIMEOUT_S,
                 max_size=active_limits.max_frame_bytes,
                 proxy=None,
+                # The auth frame carries the access token; raw frame dumps at
+                # DEBUG would expose it. Frame logging is disabled for every
+                # connection owned by this transport.
+                logger=None,
             )
         except TimeoutError as exc:
             _close_quietly(sock)

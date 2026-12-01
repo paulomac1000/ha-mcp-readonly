@@ -12,6 +12,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import re
 import time
 from typing import Any
 
@@ -67,13 +68,20 @@ def _open_session(ha_url: str, ha_token: str) -> HaWebSocketSession:
     )
 
 
-def _bounded_text(value: Any, limit: int) -> str | None:
-    """Return a short, clean identifier or None; never truncate an identity."""
+_DOMAIN_ID = re.compile(r"^[a-z0-9_]+$")
+_ISSUE_ID = re.compile(r"^[A-Za-z0-9_.:-]+$")
+_TIMESTAMP = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}")
+
+
+def _bounded_text(value: Any, limit: int, pattern: re.Pattern[str]) -> str | None:
+    """Return a short identifier matching its allowlist, or None.
+
+    Identities are never truncated or rewritten: a value outside the allowlist
+    (including Unicode bidi overrides and control characters) is rejected.
+    """
     if not isinstance(value, str) or not value or len(value) > limit:
         return None
-    if value != value.strip() or any(
-        character.isspace() or ord(character) < 32 for character in value
-    ):
+    if not pattern.fullmatch(value):
         return None
     return value
 
@@ -82,15 +90,19 @@ def _project_issue(issue: Any) -> dict[str, Any] | None:
     """Project one official issue into the bounded, value-free evidence shape."""
     if not isinstance(issue, dict):
         raise _RepairsFailure("REPAIRS_MALFORMED", "repairs issue is not an object")
-    domain = _bounded_text(issue.get("domain"), MAX_DOMAIN_CHARS)
-    issue_id = _bounded_text(issue.get("issue_id"), MAX_ISSUE_ID_CHARS)
+    domain = _bounded_text(issue.get("domain"), MAX_DOMAIN_CHARS, _DOMAIN_ID)
+    issue_id = _bounded_text(issue.get("issue_id"), MAX_ISSUE_ID_CHARS, _ISSUE_ID)
     if domain is None or issue_id is None:
         raise _RepairsFailure("REPAIRS_MALFORMED", "repairs issue lacks a bounded identity")
     severity = issue.get("severity")
-    if severity not in KNOWN_SEVERITIES:
+    if not isinstance(severity, str) or severity not in KNOWN_SEVERITIES:
         severity = "UNKNOWN"
     created = issue.get("created")
-    if not isinstance(created, str) or len(created) > MAX_CREATED_CHARS:
+    if (
+        not isinstance(created, str)
+        or len(created) > MAX_CREATED_CHARS
+        or not _TIMESTAMP.match(created)
+    ):
         created = None
     return {
         "domain": domain,
@@ -148,7 +160,11 @@ def collect_repairs_evidence(ha_url: str, ha_token: str) -> dict[str, Any]:
         return {"success": False, "error_code": "REPAIRS_UNAUTHORIZED"}
     except WebSocketDeadlineError:
         return {"success": False, "error_code": "REPAIRS_DEADLINE_EXCEEDED"}
-    except (WebSocketOversizedError, WebSocketProtocolError, WebSocketRemoteError):
+    except WebSocketRemoteError as exc:
+        if exc.remote_code == "unauthorized":
+            return {"success": False, "error_code": "REPAIRS_UNAUTHORIZED"}
+        return {"success": False, "error_code": "REPAIRS_MALFORMED"}
+    except (WebSocketOversizedError, WebSocketProtocolError):
         return {"success": False, "error_code": "REPAIRS_MALFORMED"}
     except WebSocketTransportError:
         return {"success": False, "error_code": "REPAIRS_UNAVAILABLE"}

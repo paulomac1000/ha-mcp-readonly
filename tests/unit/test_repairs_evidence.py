@@ -10,6 +10,7 @@ from tools import repairs_evidence as repairs
 from tools.ws_transport import (
     WebSocketAuthError,
     WebSocketOversizedError,
+    WebSocketRemoteError,
     WebSocketTransportError,
 )
 
@@ -21,7 +22,7 @@ class FakeSession:
         self.payload = payload
         self.error = error
         self.calls: list[tuple[str, dict[str, object] | None]] = []
-        self.closed = False
+        self.close_calls = 0
 
     def request(self, command: str, payload: dict[str, object] | None = None) -> object:
         self.calls.append((command, payload))
@@ -30,7 +31,7 @@ class FakeSession:
         return self.payload
 
     def close(self) -> None:
-        self.closed = True
+        self.close_calls += 1
 
 
 def _issue(index: int = 1, **overrides: object) -> dict[str, object]:
@@ -75,7 +76,7 @@ def test_collects_bounded_issue_identity_without_free_form_data() -> None:
     assert "alarm-code-1234" not in str(result)
     assert "do-not-return" not in str(result)
     assert session.calls == [("repairs/list_issues", None)]
-    assert session.closed is True
+    assert session.close_calls == 1
 
 
 def test_empty_active_list_is_not_a_clean_claim() -> None:
@@ -86,7 +87,7 @@ def test_empty_active_list_is_not_a_clean_claim() -> None:
     evidence = result["evidence"]
     assert evidence["status"] == "REPAIRS_EMPTY_ACTIVE"
     assert "active, non-hidden issue" in evidence["note"]
-    assert session.closed is True
+    assert session.close_calls == 1
 
 
 def test_digest_is_stable_for_the_same_evidence() -> None:
@@ -131,7 +132,7 @@ def test_oversized_list_is_rejected() -> None:
     result = _collect(session)
 
     assert result == {"success": False, "error_code": "REPAIRS_OVERSIZED"}
-    assert session.closed is True
+    assert session.close_calls == 1
 
 
 @pytest.mark.parametrize(
@@ -148,7 +149,51 @@ def test_transport_failures_are_typed_and_close_the_session(error: Exception, co
     result = _collect(session)
 
     assert result == {"success": False, "error_code": code}
-    assert session.closed is True
+    assert session.close_calls == 1
+
+
+@pytest.mark.parametrize(
+    ("overrides", "expected"),
+    [
+        ({"created": "private alarm note"}, None),
+        ({"created": "not-a-timestamp"}, None),
+        ({"severity": []}, "UNKNOWN"),
+        ({"severity": 7}, "UNKNOWN"),
+    ],
+)
+def test_free_form_fields_are_never_projected(overrides: object, expected: object) -> None:
+    result = _collect(FakeSession({"issues": [_issue(**overrides)]}))
+
+    assert result["success"] is True
+    issue = result["evidence"]["issues"][0]
+    if "created" in overrides:
+        assert issue["created"] is expected
+    else:
+        assert issue["severity"] == expected
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"domain": "not/a/domain"},
+        {"issue_id": "issue\u202eoverride"},
+        {"issue_id": "bad id"},
+    ],
+)
+def test_invalid_identities_are_rejected(overrides: object) -> None:
+    result = _collect(FakeSession({"issues": [_issue(**overrides)]}))
+
+    assert result == {"success": False, "error_code": "REPAIRS_MALFORMED"}
+
+
+def test_remote_unauthorized_is_an_authorization_failure() -> None:
+    error = WebSocketRemoteError("unauthorized", "denied")
+    session = FakeSession({}, error=error)
+
+    result = _collect(session)
+
+    assert result == {"success": False, "error_code": "REPAIRS_UNAUTHORIZED"}
+    assert session.close_calls == 1
 
 
 def test_missing_configuration_fails_before_opening_a_session() -> None:
