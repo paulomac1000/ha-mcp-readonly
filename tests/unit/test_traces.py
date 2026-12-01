@@ -1105,8 +1105,16 @@ class TestToolExecution:
                 finally:
                     ticker.cancel()
         assert json.loads(result.content[0].text)["success"] is True
-        assert len(stalls) > 5
-        assert max(stalls) < 0.2, "trace collection blocked the shared event loop"
+        # Signal separation: a blocked loop yields ~0 ticker wakes for the
+        # whole ~0.9 s of blocking commands, while a free loop yields dozens
+        # even on a slow runner. The stall threshold stays below one 0.3 s
+        # blocking command, but tolerates runner jitter far better than the
+        # old 0.2 s cap.
+        assert len(stalls) >= 20, (
+            "the event loop barely ran during trace collection: "
+            f"{len(stalls)} wakes for ~0.9 s of blocking commands"
+        )
+        assert max(stalls) < 0.25, "trace collection blocked the shared event loop"
 
 
 class TestSharedCollectorWindowContract:
