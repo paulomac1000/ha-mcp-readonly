@@ -256,6 +256,25 @@ def test_oversized_response_is_rejected() -> None:
     assert session.close_calls == 1
 
 
+@pytest.mark.parametrize("epoch", [1764547200, 1764547200.5])
+def test_numeric_event_times_are_preserved(epoch: float) -> None:
+    session = FakeSession([_entry(when=epoch)])
+
+    result = _run(logbook.collect_logbook_entity_events, session, *WINDOW, ["switch.desk"])
+
+    when = result["evidence"]["entries"][0]["when"]
+    assert isinstance(when, str)
+    assert when.endswith("+00:00")
+
+
+def test_free_form_event_times_are_dropped() -> None:
+    session = FakeSession([_entry(when="yesterday-ish")])
+
+    result = _run(logbook.collect_logbook_entity_events, session, *WINDOW, ["switch.desk"])
+
+    assert result["evidence"]["entries"][0]["when"] is None
+
+
 def test_messages_are_bounded_and_sanitized() -> None:
     long_secret = "password=" + "s" * 400
     session = FakeSession([_entry(message=long_secret, extra={"secret": "do-not-return"})])

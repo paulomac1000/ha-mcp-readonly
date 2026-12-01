@@ -16,7 +16,7 @@ from __future__ import annotations
 import re
 import time
 from collections.abc import Callable
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import urlparse
 
@@ -123,14 +123,29 @@ def _bounded_sanitized(value: Any, limit: int) -> str | None:
 
 
 def _parse_when(value: Any) -> str | None:
-    """Return a validated ISO timestamp, or None; free text is never forwarded."""
+    """Return a normalized UTC ISO timestamp, or None.
+
+    Home Assistant's Logbook WebSocket command is requested with
+    ``timestamp=True``, so real entries carry a numeric epoch value; some
+    versions also render an ISO string. Anything else is not an instant.
+    """
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        try:
+            parsed = datetime.fromtimestamp(float(value), tz=UTC)
+        except (OverflowError, OSError, ValueError):
+            return None
+        return parsed.isoformat()
     if not isinstance(value, str) or not value or len(value) > 64:
         return None
     try:
         parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
     except ValueError:
         return None
-    return value if parsed.tzinfo is not None else None
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        return None
+    return parsed.astimezone(UTC).isoformat()
 
 
 def _project_entry(entry: Any) -> dict[str, Any] | None:
@@ -201,7 +216,7 @@ def _validate_ha_url(ha_url: Any) -> bool:
         parsed.port
     except ValueError:
         return False
-    return bool(parsed.netloc)
+    return parsed.hostname is not None
 
 
 def _request(

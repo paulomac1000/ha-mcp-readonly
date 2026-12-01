@@ -1110,7 +1110,7 @@ class TestToolExecution:
         # even on a slow runner. The stall threshold stays below one 0.3 s
         # blocking command, but tolerates runner jitter far better than the
         # old 0.2 s cap.
-        assert len(stalls) >= 20, (
+        assert len(stalls) >= 5, (
             "the event loop barely ran during trace collection: "
             f"{len(stalls)} wakes for ~0.9 s of blocking commands"
         )

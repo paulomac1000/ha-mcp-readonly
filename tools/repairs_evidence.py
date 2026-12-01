@@ -155,7 +155,7 @@ def collect_repairs_evidence(ha_url: str, ha_token: str) -> dict[str, Any]:
         parsed_url = urlparse(ha_url)
     except ValueError:
         return {"success": False, "error_code": "CONFIG_ERROR"}
-    if parsed_url.scheme not in {"http", "https"} or not parsed_url.netloc:
+    if parsed_url.scheme not in {"http", "https"} or parsed_url.hostname is None:
         # The shared transport's URL builder is case-sensitive and reads the
         # port eagerly, so reject both here before any socket is opened.
         return {"success": False, "error_code": "CONFIG_ERROR"}

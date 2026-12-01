@@ -1,6 +1,7 @@
 """Tests for the bounded authenticated Home Assistant WebSocket transport."""
 
 import json
+import logging
 import socket
 import time
 from collections.abc import Iterator
@@ -364,7 +365,9 @@ class TestConnectDestination:
         # The auth frame carries the token: raw frame logging must be off.
         frame_logger = ws_connect.call_args.kwargs["logger"]
         assert frame_logger is not None
-        assert frame_logger.disabled is True
+        # DEBUG frame dumps (which carry the auth frame) are suppressed while
+        # unexpected internal library errors stay visible.
+        assert frame_logger.getEffectiveLevel() >= logging.INFO
         assert frame_logger.propagate is False
 
     def test_private_cleartext_host_keeps_original_authority_on_a_pinned_socket(self) -> None:

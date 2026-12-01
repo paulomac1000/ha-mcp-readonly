@@ -822,12 +822,8 @@ def _do_analyze_log_errors(
         if owner_counts["ERROR"] or owner_counts["WARNING"]:
             owner_outcome = "OWNER_ERRORS_OBSERVED"
             owner_clean_claim = "NOT_APPLICABLE"
-        elif source_coverage not in {"PARTIAL", "WINDOW_UNVERIFIED"} and clock.zone is not None:
-            # Only a fully covered snapshot on a trusted clock can support a
-            # verified clean claim; the same predicates drive clean_claim().
-            owner_outcome = "OWNER_WINDOW_NO_ERRORS"
-            owner_clean_claim = "VERIFIED_FOR_COVERED_WINDOW"
         else:
+            # Provisional: the verification gate below has the final word.
             owner_outcome = "OWNER_NO_ERRORS_OBSERVED_UNVERIFIED"
             owner_clean_claim = "UNVERIFIED"
     else:
@@ -936,6 +932,16 @@ def _do_analyze_log_errors(
         pattern_limit=max_results,
     )
     clean_claim_status, clean_claim_reasons = log_evidence.clean_claim(evidence, owner_outcome)
+    if owner_counts is not None and not (owner_counts["ERROR"] or owner_counts["WARNING"]):
+        # Drive the owner verdict from the single verification gate so a clean
+        # claim can never contradict it (partial coverage, untrusted or
+        # DST-ambiguous clocks).
+        if clean_claim_status == "VERIFIED":
+            summary["owner_receipt"]["owner_outcome"] = "OWNER_WINDOW_NO_ERRORS"
+            summary["owner_receipt"]["owner_clean_claim"] = "VERIFIED_FOR_COVERED_WINDOW"
+        else:
+            summary["owner_receipt"]["owner_outcome"] = "OWNER_NO_ERRORS_OBSERVED_UNVERIFIED"
+            summary["owner_receipt"]["owner_clean_claim"] = "UNVERIFIED"
     summary["owner_receipt"]["clean_claim"] = clean_claim_status
     summary["owner_receipt"]["clean_claim_reasons"] = clean_claim_reasons
     summary["replay_status"] = "OBSERVED"

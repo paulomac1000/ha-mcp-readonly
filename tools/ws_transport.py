@@ -41,7 +41,9 @@ _LOGGER = logging.getLogger(__name__)
 # dump the authentication frame at DEBUG. Every connection owned by this
 # transport uses an explicitly disabled logger instead.
 _FRAME_SILENT_LOGGER = logging.getLogger("ha_mcp.ws_transport.frames")
-_FRAME_SILENT_LOGGER.disabled = True
+# Frame dumps are DEBUG; keeping the logger at INFO hides the auth frame while
+# preserving unexpected internal errors from the library.
+_FRAME_SILENT_LOGGER.setLevel(logging.INFO)
 _FRAME_SILENT_LOGGER.propagate = False
 
 WS_PATH = "/api/websocket"
