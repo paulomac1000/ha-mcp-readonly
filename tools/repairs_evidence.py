@@ -146,15 +146,15 @@ def collect_repairs_evidence(ha_url: str, ha_token: str) -> dict[str, Any]:
     """
     if not ha_url or not ha_token:
         return {"success": False, "error_code": "CONFIG_ERROR"}
+    # urlparse strips leading whitespace and removes tabs, so validate the raw
+    # string before parsing: the transport's URL builder does neither.
+    if any(character in ha_url for character in ("\t", "\r", "\n")) or not (
+        ha_url.startswith("http://") or ha_url.startswith("https://")
+    ):
+        return {"success": False, "error_code": "CONFIG_ERROR"}
     try:
         parsed_url = urlparse(ha_url)
     except ValueError:
-        return {"success": False, "error_code": "CONFIG_ERROR"}
-    if (ha_url[:7].lower() == "http://" and not ha_url.startswith("http://")) or (
-        ha_url[:8].lower() == "https://" and not ha_url.startswith("https://")
-    ):
-        # urlparse lowercases the scheme, but the transport's URL builder does
-        # not; reject mixed-case schemes at this boundary.
         return {"success": False, "error_code": "CONFIG_ERROR"}
     if parsed_url.scheme not in {"http", "https"} or not parsed_url.netloc:
         # The shared transport's URL builder is case-sensitive and reads the

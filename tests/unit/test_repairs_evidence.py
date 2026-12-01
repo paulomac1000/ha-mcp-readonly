@@ -220,7 +220,15 @@ def test_invalid_url_configuration_fails_before_connecting(url: str) -> None:
     connect.assert_not_called()
 
 
-@pytest.mark.parametrize("url", ["HTTP://localhost:8123", "http://localhost:abc"])
+@pytest.mark.parametrize(
+    "url",
+    [
+        "HTTP://localhost:8123",
+        "http://localhost:abc",
+        " HtTp://localhost:8123",
+        "http://localhost:81\t23",
+    ],
+)
 def test_unusable_url_fails_before_connecting(url: str) -> None:
     with patch.object(repairs.HaWebSocketSession, "connect") as connect:
         result = repairs.collect_repairs_evidence(url, "token")
