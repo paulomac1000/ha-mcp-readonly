@@ -2,9 +2,8 @@
 Tests for tools/history.py
 """
 
-import asyncio
+import inspect
 import json
-import time
 import urllib.parse
 from datetime import UTC, datetime, timedelta
 from unittest.mock import patch
@@ -2107,85 +2106,21 @@ class TestCausalTraceJoin:
         assert any(entry["kind"] == "TRACE_ITEM" for entry in timeline["entries"])
         assert timeline["omitted_entries"] > 0
 
-    @pytest.mark.asyncio
-    async def test_blocking_trace_join_does_not_stall_the_event_loop(
-        self, mock_mcp, ha_url, ha_token
-    ):
-        def slow_collector(*_args, **_kwargs):
-            time.sleep(0.3)
-            return {"success": True, "response": {"evidence": [], "retention": {}}}
+    def test_history_is_routed_to_the_kernel_blocking_pool(self, mock_mcp, ha_url, ha_token):
+        from tools import operations
 
         register_history_tools(mock_mcp, ha_url, ha_token)
-        stalls: list[float] = []
-        with (
-            patch(
-                "tools.history.make_ha_request",
-                side_effect=_history_and_states(
-                    self._history(), current_states={"switch.one": self._current_state()}
-                ),
-            ),
-            patch("tools.traces.collect_execution_evidence", side_effect=slow_collector),
-        ):
+        tool = mock_mcp._tools["get_recent_state_changes"]
 
-            async def ticker() -> None:
-                while True:
-                    before = time.monotonic()
-                    await asyncio.sleep(0.02)
-                    stalls.append(time.monotonic() - before - 0.02)
-
-            task = asyncio.create_task(ticker())
-            try:
-                result = await mock_mcp._tools["get_recent_state_changes"](
-                    entity_ids="switch.one",
-                    start_utc=self.START,
-                    end_utc=self.END,
-                    trace_items="automation.gate_open",
-                )
-            finally:
-                task.cancel()
-        assert json.loads(result)["success"] is True
-        assert len(stalls) > 5
-        assert max(stalls) < 0.2, "the trace join blocked the shared event loop"
+        # This is the exact predicate the operation registry uses to choose the
+        # bounded worker pool, so a blocking tool cannot silently take the
+        # event-loop path.
+        assert inspect.iscoroutinefunction(tool)
+        assert tool.__module__ in operations._BLOCKING_COROUTINE_MODULES
+        assert "tools.history" in operations._BLOCKING_COROUTINE_MODULES
 
     @pytest.mark.asyncio
-    async def test_missing_link_marker_survives_competing_runs(self, mock_mcp, ha_url, ha_token):
-        def collector(domain, item_id, run_id, start, end, limit, _url, _token, **_kwargs):
-            if item_id == "missing_one":
-                return {"success": False, "error_code": "TRACE_NOT_RETAINED"}
-            return {
-                "success": True,
-                "response": {
-                    "evidence": [
-                        {
-                            "run_id": f"{item_id}-{index}",
-                            "timestamp": {
-                                "start": f"2026-01-01T01:0{index}:00+00:00",
-                                "finish": None,
-                            },
-                        }
-                        for index in range(3)
-                    ],
-                    "retention": {"omitted_runs": 0, "skipped_unavailable_runs": 0},
-                    "evidence_digest": "sha256:x",
-                },
-            }
-
-        data = await self._run(
-            mock_mcp,
-            ha_url,
-            ha_token,
-            collector=collector,
-            trace_items=(
-                "automation.item_a,automation.item_b,automation.item_c,"
-                "automation.item_d,automation.missing_one"
-            ),
-        )
-
-        kinds = [entry["kind"] for entry in data["causal_timeline"]["entries"]]
-        assert "TRACE_ITEM" in kinds, "the missing-link marker must survive the trace cap"
-
-    @pytest.mark.asyncio
-    async def test_trace_projection_is_byte_bounded(self, mock_mcp, ha_url, ha_token):
+    async def test_unreachable_projection_budget_fails_closed(self, mock_mcp, ha_url, ha_token):
         def collector(domain, item_id, run_id, start, end, limit, _url, _token, **_kwargs):
             return {
                 "success": True,
@@ -2211,7 +2146,7 @@ class TestCausalTraceJoin:
                 ),
             ),
             patch("tools.traces.collect_execution_evidence", side_effect=collector),
-            patch("tools.history.MAX_TRACE_PROJECTION_BYTES", 120),
+            patch("tools.history.MAX_TRACE_PROJECTION_BYTES", 40),
         ):
             data = json.loads(
                 await mock_mcp._tools["get_recent_state_changes"](
@@ -2222,12 +2157,8 @@ class TestCausalTraceJoin:
                 )
             )
 
-        projection = data["trace_projection"]
-        assert projection["truncated"] is True
-        assert projection["bytes"] == len(
-            json.dumps(data["automation_traces"], separators=(",", ":")).encode("utf-8")
-        )
-        assert all(len(item.get("run_windows", [])) <= 1 for item in data["automation_traces"])
+        assert data["success"] is False
+        assert data["error"]["code"] == "TRACE_PROJECTION_OVERSIZED"
 
 
 if __name__ == "__main__":

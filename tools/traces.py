@@ -22,6 +22,7 @@ import hashlib
 import json
 import logging
 import time
+import unicodedata
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -255,7 +256,9 @@ def _bounded_identity(value: str) -> bool:
         bool(value)
         and len(value) <= MAX_RUN_ID_CHARS
         and value == value.strip()
-        and not any(character.isspace() or ord(character) < 32 for character in value)
+        and not any(
+            character.isspace() or unicodedata.category(character) == "Cc" for character in value
+        )
     )
 
 

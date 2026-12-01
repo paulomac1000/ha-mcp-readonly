@@ -1208,3 +1208,35 @@ class TestBackendIdentifierBounds:
 
         assert data["success"] is False
         assert "b" * 200 not in json.dumps(data)
+
+    @pytest.mark.parametrize("control", ["\x7f", "\u0080", "\u009f"])
+    def test_unicode_control_characters_are_rejected(self, control):
+        run_id = f"run{control}1"
+        summary = _summary(run_id, _ts())
+        session = _ok_session(trace_get=_detail(run_id), **{"trace/list": [summary]})
+
+        with patch("tools.traces._open_session", return_value=session):
+            result = traces_module.collect_execution_evidence(
+                "automation",
+                ITEM_ID,
+                None,
+                NOW - timedelta(hours=2),
+                NOW,
+                5,
+                "http://localhost:8123",
+                "token",
+                strict_window=True,
+            )
+
+        assert result["success"] is False
+        assert result["error_code"] == "TRACE_MALFORMED"
+        assert control not in str(result)
+
+    def test_detail_projector_enforces_the_identity_bound_independently(self):
+        detail = _detail("run1")
+        detail["run_id"] = "c" * 200
+
+        with pytest.raises(traces_module._TraceFailure) as raised:
+            traces_module._project_evidence("automation", ITEM_ID, detail)
+
+        assert raised.value.code == "TRACE_MALFORMED"

@@ -6,7 +6,6 @@ Provides tools for analyzing entity history:
 - get_recent_state_changes(minutes, domains)
 """
 
-import asyncio
 import hashlib
 import json
 import logging
@@ -30,6 +29,7 @@ from tools.utils import (
     _success_response,
     load_registry_with_status,
     make_ha_request,
+    sanitize_response_data,
 )
 
 _logger = logging.getLogger(__name__)
@@ -1204,7 +1204,8 @@ def _do_get_recent_state_changes(
     trace_projection_bytes = len(json.dumps(trace_results, separators=(",", ":")).encode("utf-8"))
 
     def _projection_bytes() -> int:
-        return len(json.dumps(trace_results, separators=(",", ":")).encode("utf-8"))
+        sanitized = sanitize_response_data(trace_results)
+        return len(json.dumps(sanitized, separators=(",", ":")).encode("utf-8"))
 
     trace_projection_truncated = False
     if trace_projection_bytes > MAX_TRACE_PROJECTION_BYTES:
@@ -1224,6 +1225,16 @@ def _do_get_recent_state_changes(
             for item in trace_results:
                 item.pop("run_windows", None)
         trace_projection_bytes = _projection_bytes()
+        if trace_projection_bytes > MAX_TRACE_PROJECTION_BYTES:
+            # Shipping an over-budget projection would silently break the
+            # response contract, so the request fails closed instead.
+            return _error_response(
+                {
+                    "code": "TRACE_PROJECTION_OVERSIZED",
+                    "message": "trace projection exceeds the response budget",
+                    "retryable": False,
+                }
+            )
     causal_timeline = _build_causal_timeline(trace_results, page)
     generation = _runtime_generation_evidence()
 
@@ -1379,10 +1390,11 @@ def register_history_tools(mcp, ha_url: str, ha_token: str, config_path: str | N
         """
         try:
             # The Recorder, live-state and trace reads are blocking HTTP and
-            # WebSocket calls; running them in a worker thread keeps the
-            # server event loop responsive while they complete.
-            return await asyncio.to_thread(
-                _do_get_recent_state_changes,
+            # WebSocket calls. This module is registered in the kernel's
+            # blocking-coroutine set, so the kernel runs the whole call in its
+            # bounded worker pool: the event loop stays responsive and the
+            # invocation's permits are retained until the work really exits.
+            return _do_get_recent_state_changes(
                 minutes,
                 domains,
                 ha_url,
