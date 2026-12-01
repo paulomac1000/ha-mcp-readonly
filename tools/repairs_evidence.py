@@ -160,8 +160,10 @@ def collect_repairs_evidence(ha_url: str, ha_token: str) -> dict[str, Any]:
         # port eagerly, so reject both here before any socket is opened.
         return {"success": False, "error_code": "CONFIG_ERROR"}
     try:
-        parsed_url.port
+        port = parsed_url.port
     except ValueError:
+        return {"success": False, "error_code": "CONFIG_ERROR"}
+    if port is None and ha_url.rsplit("/", 1)[-1].endswith(":"):
         return {"success": False, "error_code": "CONFIG_ERROR"}
     session: HaWebSocketSession | None = None
     try:

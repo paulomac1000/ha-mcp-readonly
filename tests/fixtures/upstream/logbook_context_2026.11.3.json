@@ -5,19 +5,35 @@
     "ha_version": "2026.11.3",
     "credential_class": "administrator long-lived access token (disposable lab)",
     "command": "logbook/get_events",
-    "request_mode": "CONTEXT_SCOPED",
-    "note": "exact context_id was obtained from the automation trace run; the humanified response does not echo it back, so membership is proven by the qualified request scope",
-    "identity_note": "message text kept as recorded because it is the producer evidence; entity ids are synthetic lab values"
+    "request_mode": "ENTITY_SCOPED (automation.qual47_probe)",
+    "field_names": [
+      "context_id",
+      "context_user_id",
+      "domain",
+      "entity_id",
+      "item_id",
+      "message",
+      "name",
+      "run_id",
+      "source",
+      "when"
+    ],
+    "timestamp_type": "float",
+    "identity_note": "field names, types and structure are as recorded; identity values (entity/item/run/context ids and context_user_id) were substituted with same-type synthetic values, and the epoch was moved into the cassette window"
   },
-  "requested_context_id_shape": "ULID(26)",
-  "entries_count": 1,
   "payload": {
     "entries": [
       {
+        "entity_id": "automation.qual47_probe",
+        "item_id": "qual47_probe",
+        "run_id": "run0000000000000000000000000001",
+        "context_id": "01M8SDS0YNVZTBZ7HYGAEWMGSB",
         "domain": "automation",
+        "source": "event 'qual47_probe'",
         "name": "<stripped>",
-        "when": "<recorded-timestamp>",
-        "message": "triggered by event 'qual47_probe'"
+        "message": "triggered by event 'qual47_probe'",
+        "when": 1796085000.0,
+        "context_user_id": "<stripped>"
       }
     ]
   }

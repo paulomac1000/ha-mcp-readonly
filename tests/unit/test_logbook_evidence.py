@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime
 from unittest.mock import patch
 
 import pytest
@@ -38,12 +39,22 @@ class FakeSession:
         self.close_calls += 1
 
 
+def _epoch(hour: int = 0, minute: int = 30) -> float:
+    return datetime(2026, 12, 1, hour, minute, tzinfo=UTC).timestamp()
+
+
 def _entry(**overrides: object) -> dict[str, object]:
     row: dict[str, object] = {
         "domain": "switch",
+        "entity_id": "switch.desk",
+        "item_id": "desk_probe",
+        "run_id": "run0001",
+        "context_id": CONTEXT,
+        "source": "event 'probe'",
         "name": "Desk lamp",
-        "when": "2026-12-01T00:30:00.000000+00:00",
+        "when": _epoch(),
         "message": "turned on",
+        "context_user_id": "must-not-leak",
         "icon": "mdi:lamp",
     }
     row.update(overrides)
@@ -83,14 +94,19 @@ def test_context_scoped_query_proves_membership_without_echoing_the_id() -> None
         *WINDOW,
         CONTEXT,
         ["switch.desk"],
-        allow_domain_scope=True,
     )
 
     evidence = result["evidence"]
     assert evidence["mode"] == "CONTEXT_SCOPED"
-    assert evidence["context_membership"] == "QUALIFIED_BY_REQUEST_SCOPE"
+    # Upstream echoes context_id for automation entries, so membership is
+    # confirmed rather than only inferred from the request scope.
+    assert evidence["context_membership"] == "CONFIRMED_BY_UPSTREAM_CONTEXT_ID"
     assert evidence["requested_context_id"] == CONTEXT
-    assert "context_id" not in evidence["entries"][0]
+    assert evidence["entries"][0]["context_id"] == CONTEXT
+    assert evidence["entries"][0]["item_id"] == "desk_probe"
+    assert evidence["entries"][0]["run_id"] == "run0001"
+    assert "context_user_id" not in evidence["entries"][0]
+    assert "must-not-leak" not in json.dumps(result)
     assert session.calls[0][1] == {
         "start_time": WINDOW[0],
         "end_time": WINDOW[1],
@@ -142,7 +158,12 @@ def test_same_domain_but_unauthorized_entity_is_excluded() -> None:
         [
             _entry(entity_id="switch.desk"),
             _entry(entity_id="switch.garage"),
-            {"domain": "switch", "name": "No subject", "when": None, "message": "x"},
+            {
+                "domain": "switch",
+                "name": "No subject",
+                "when": _epoch(),
+                "message": "x",
+            },
         ]
     )
 
@@ -151,22 +172,37 @@ def test_same_domain_but_unauthorized_entity_is_excluded() -> None:
     )
 
     evidence = result["evidence"]
-    # A row with no subject id is dropped unless the caller explicitly opts
-    # into domain-granularity authorization.
-    assert [entry.get("entity_id") for entry in evidence["entries"]] == ["switch.desk"]
-    assert evidence["excluded_entries"] == 2
+    # Only the exact authorized entity survives; a subject-less row is dropped
+    # because the read capability is entity-scoped, not domain-scoped.
+    assert [entry["entity_id"] for entry in evidence["entries"]] == ["switch.desk"]
     assert evidence["authorization_scope"] == "EXACT_ENTITY_ONLY"
 
-    opted_in = _run(
-        logbook.collect_logbook_context_events,
-        session,
-        *WINDOW,
-        CONTEXT,
-        ["switch.desk"],
-        allow_domain_scope=True,
+
+def test_conflicting_upstream_context_is_excluded() -> None:
+    session = FakeSession(
+        [
+            _entry(entity_id="switch.desk"),
+            _entry(entity_id="switch.desk", context_id="01J8ZQ6N8K7Y3M2V4R5T6W7X8Z"),
+        ]
     )
-    assert len(opted_in["evidence"]["entries"]) == 2
-    assert opted_in["evidence"]["authorization_scope"] == "ENTITY_AND_APPROVED_DOMAIN"
+
+    result = _run(
+        logbook.collect_logbook_context_events, session, *WINDOW, CONTEXT, ["switch.desk"]
+    )
+
+    evidence = result["evidence"]
+    assert len(evidence["entries"]) == 1
+    assert evidence["excluded_context_conflicts"] == 1
+
+
+def test_entries_outside_the_requested_window_are_excluded() -> None:
+    session = FakeSession([_entry(entity_id="switch.desk", when=_epoch(hour=5))])
+
+    result = _run(
+        logbook.collect_logbook_context_events, session, *WINDOW, CONTEXT, ["switch.desk"]
+    )
+
+    assert result["evidence"]["entries"] == []
 
 
 @pytest.mark.parametrize(
@@ -330,29 +366,24 @@ class TestRecordedLogbookCassette:
 
     def test_recorded_context_membership_projects_the_producer_entry(self) -> None:
         cassette = self._cassette()
-        entries = [
-            {
-                "domain": entry["domain"],
-                "name": "Recorded Probe",
-                "when": "2026-12-01T00:30:00.000000+00:00",
-                "message": entry["message"],
-            }
-            for entry in cassette["payload"]["entries"]
-        ]
-        session = FakeSession(entries)
+        session = FakeSession(cassette["payload"]["entries"])
 
         result = _run(
             logbook.collect_logbook_context_events,
             session,
-            *WINDOW,
-            CONTEXT,
+            "2026-12-01T00:00:00+00:00",
+            "2026-12-01T01:00:00+00:00",
+            cassette["payload"]["entries"][0]["context_id"],
             ["automation.qual47_probe"],
-            allow_domain_scope=True,
         )
 
         evidence = result["evidence"]
-        assert evidence["context_membership"] == "QUALIFIED_BY_REQUEST_SCOPE"
-        assert evidence["entries"][0]["domain"] == "automation"
-        assert "triggered by event" in evidence["entries"][0]["message"]
+        assert evidence["context_membership"] == "CONFIRMED_BY_UPSTREAM_CONTEXT_ID"
+        entry = evidence["entries"][0]
+        assert entry["domain"] == "automation"
+        assert entry["item_id"] == "qual47_probe"
+        assert entry["run_id"].startswith("run")
+        assert "triggered by event" in entry["message"]
         assert cassette["recording_provenance"]["ha_version"] == "2026.11.3"
+        assert cassette["recording_provenance"]["timestamp_type"] in {"int", "float"}
         assert session.close_calls == 1

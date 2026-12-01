@@ -366,9 +366,9 @@ class TestConnectDestination:
         frame_logger = ws_connect.call_args.kwargs["logger"]
         assert frame_logger is not None
         # DEBUG frame dumps (which carry the auth frame) are suppressed while
-        # unexpected internal library errors stay visible.
+        # INFO/ERROR records still reach application handlers.
         assert frame_logger.getEffectiveLevel() >= logging.INFO
-        assert frame_logger.propagate is False
+        assert frame_logger.propagate is True
 
     def test_private_cleartext_host_keeps_original_authority_on_a_pinned_socket(self) -> None:
         connection = FakeConnection(list(AUTH_OK_SESSION))
