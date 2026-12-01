@@ -498,7 +498,7 @@ class HaWebSocketSession:
             cause = exc.__cause__
             if isinstance(cause, TimeoutError):
                 raise WebSocketDeadlineError("the frame send exceeded its wait budget") from exc
-            raise
+            raise WebSocketTransportError("the connection closed while sending") from exc
         finally:
             try:
                 sock.settimeout(previous_timeout)

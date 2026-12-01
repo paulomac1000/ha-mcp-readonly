@@ -354,7 +354,7 @@ def test_invalid_configuration_fails_before_connecting() -> None:
 
 
 class TestRecordedLogbookCassette:
-    """Replay of a real recorded context-scoped response (HA 2026.11.3)."""
+    """Replay of a real recorded entity-scoped response (HA 2026.11.3)."""
 
     def _cassette(self) -> dict:
         import pathlib
@@ -465,11 +465,9 @@ def test_malformed_domain_is_rejected() -> None:
     assert result["evidence"]["rejected_rows"] == 1
 
 
-def test_single_representable_step_outside_the_bound_is_dropped() -> None:
-    import math
-
+def test_one_microsecond_outside_the_bound_is_dropped() -> None:
     end = datetime(2026, 12, 1, 1, 0, tzinfo=UTC).timestamp()
-    just_outside = _entry(when=math.nextafter(end, math.inf))
+    just_outside = _entry(when=end + 1e-06)
 
     session = FakeSession([just_outside])
     result = _run(logbook.collect_logbook_entity_events, session, *WINDOW, ["switch.desk"])
@@ -509,3 +507,35 @@ def test_overflowing_numeric_timestamp_does_not_abort_siblings() -> None:
     evidence = result["evidence"]
     assert len(evidence["entries"]) == 1
     assert evidence["excluded_entries"] == 1
+
+
+@pytest.mark.parametrize(
+    ("bound", "raw", "kept"),
+    [
+        ("2026-12-01T01:00:00.000003Z", 1796086800.000003, True),
+        ("9999-12-31T23:59:59.999999Z", 253402300800, False),
+    ],
+)
+def test_numeric_bounds_are_compared_in_exact_microseconds(
+    bound: str, raw: float, kept: bool
+) -> None:
+    session = FakeSession([_entry(when=raw)])
+
+    result = _run(
+        logbook.collect_logbook_entity_events,
+        session,
+        "2026-12-01T00:00:00+00:00",
+        bound,
+        ["switch.desk"],
+    )
+
+    assert bool(result["evidence"]["entries"]) is kept
+
+
+@pytest.mark.parametrize("offset", ["+00:60", "+24:00", "-00:60"])
+def test_out_of_range_offsets_are_rejected(offset: str) -> None:
+    session = FakeSession([_entry(when=f"2026-12-01T01:30:00{offset}")])
+
+    result = _run(logbook.collect_logbook_entity_events, session, *WINDOW, ["switch.desk"])
+
+    assert result["evidence"]["entries"] == []

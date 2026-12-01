@@ -2,9 +2,9 @@
 
 Home Assistant's ``logbook/get_events`` accepts an exact UTC window plus either
 entity selectors (``entity_ids``/``device_ids``) or an exact ``context_id`` —
-never both. The context-scoped query proves that the returned observations
-belong to that context within the qualified API scope, even though the
-humanified response does not echo the identifier back.
+never both. Automation rows usually echo ``context_id`` back, which confirms
+membership directly; other humanified rows may omit it, in which case
+membership is derived from the qualified request scope only.
 
 This module keeps that distinction explicit: membership is evidence about the
 request scope, not proof that a specific action executed, and it never lets a
@@ -17,7 +17,7 @@ import math
 import re
 import time
 from collections.abc import Callable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from urllib.parse import urlparse
 
@@ -142,6 +142,14 @@ def _membership_label(entries: list[dict[str, Any]]) -> str:
     return "QUALIFIED_BY_REQUEST_SCOPE"
 
 
+_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+
+
+def _epoch_us(moment: datetime) -> int:
+    """Return exact microseconds since the epoch, without float rounding."""
+    return (moment - _EPOCH) // timedelta(microseconds=1)
+
+
 def _within_window(raw_when: Any, start_utc: str, end_utc: str) -> bool:
     """Report whether the raw upstream instant lies inside the exact window.
 
@@ -153,11 +161,17 @@ def _within_window(raw_when: Any, start_utc: str, end_utc: str) -> bool:
     if start is None or end is None:
         return False
     if isinstance(raw_when, (int, float)) and not isinstance(raw_when, bool):
-        # Compare the original number against exact epoch bounds; converting
-        # it to a datetime would round the value to microseconds first.
-        if math.isnan(raw_when) if isinstance(raw_when, float) else False:
+        # Compare in exact integer microseconds. Converting a bound through
+        # ``.timestamp()`` reintroduces float rounding at the boundary.
+        if isinstance(raw_when, float) and math.isnan(raw_when):
             return False
-        return start.timestamp() <= raw_when <= end.timestamp()
+        try:
+            raw_us = round(float(raw_when) * 1_000_000)
+        except (OverflowError, ValueError):
+            return False
+        if math.isinf(raw_us):
+            return False
+        return _epoch_us(start) <= raw_us <= _epoch_us(end)
     moment = _parse_instant(raw_when)
     if moment is None:
         return False
@@ -215,7 +229,14 @@ def _parse_instant(value: Any) -> datetime | None:
     base = match.group("date")
     fraction = match.group("fraction") or ""
     offset = match.group("offset")
-    offset = "+00:00" if offset == "Z" else offset
+    if offset != "Z":
+        hours = int(offset[1:3])
+        minutes = int(offset[4:6])
+        if hours > 23 or minutes > 59:
+            return None
+        offset = f"{offset[0]}{hours:02d}:{minutes:02d}"
+    else:
+        offset = "+00:00"
     fraction = (fraction + "000000")[:6] if fraction else "000000"
     try:
         return datetime.fromisoformat(f"{base}.{fraction}{offset}")
@@ -474,9 +495,12 @@ def collect_logbook_context_events(
     The context identifier must be an explicit, well-formed ULID that the
     caller obtained from authoritative evidence (for example a trace run). A
     malformed identifier is rejected before any I/O so it can never degrade
-    into an unscoped Logbook read. Because Home Assistant does not intersect a
-    context query with entity selectors, entries are additionally filtered
-    against the caller's allowed entity names.
+    into an unscoped Logbook read. Rows that echo a different context id are
+    excluded; rows without an echo are kept only under the qualified request
+    scope, and the batch is confirmed only when every retained row echoes.
+    Because Home Assistant does not intersect a context query with entity
+    selectors, entries are additionally filtered against the caller's allowed
+    entity names.
 
     Args:
         ha_url: Home Assistant base URL.
