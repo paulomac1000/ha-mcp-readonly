@@ -451,6 +451,50 @@ class HaWebSocketSession:
             raise WebSocketDeadlineError("the wait budget was exhausted before the next frame")
         return min(self._limits.command_timeout_s, remaining)
 
+    @staticmethod
+    def _map_send_error(exc: BaseException) -> None:
+        """Map a send-side failure onto the transport's classified errors.
+
+        A direct or chained ``TimeoutError`` is a deadline failure; every other
+        closure or I/O error is a transport failure.
+        """
+        if isinstance(exc, TimeoutError):
+            raise WebSocketDeadlineError("the frame send exceeded its wait budget") from exc
+        if isinstance(getattr(exc, "__cause__", None), TimeoutError):
+            raise WebSocketDeadlineError("the frame send exceeded its wait budget") from exc
+        raise WebSocketTransportError("the connection closed while sending") from exc
+
+    def _send_json(self, payload: dict[str, Any], deadline: float) -> None:
+        """Send one frame without letting a blocking socket outlive the deadline."""
+        raw = json.dumps(payload)
+        wait = self._bounded_wait(deadline)
+        sock = getattr(self._connection, "socket", None)
+        if sock is None or not hasattr(sock, "settimeout"):
+            try:
+                self._connection.send(raw)
+            except (ConnectionClosed, TimeoutError, OSError) as exc:
+                self._map_send_error(exc)
+            if time.monotonic() > min(deadline, self._deadline):
+                raise WebSocketDeadlineError("the response send arrived after its wait budget")
+            return
+        previous_timeout: float | None = None
+        timeout_set = False
+        try:
+            previous_timeout = sock.gettimeout()
+            sock.settimeout(wait)
+            timeout_set = True
+            self._connection.send(raw)
+        except (ConnectionClosed, TimeoutError, OSError) as exc:
+            self._map_send_error(exc)
+        finally:
+            if timeout_set:
+                try:
+                    sock.settimeout(previous_timeout)
+                except OSError:
+                    _LOGGER.debug("WebSocket socket closed before send timeout restoration")
+        if time.monotonic() > min(deadline, self._deadline):
+            raise WebSocketDeadlineError("the frame send arrived after its wait budget")
+
     def _recv_json(self, wait: float) -> dict[str, Any]:
         try:
             raw = self._connection.recv(timeout=wait)
@@ -475,48 +519,6 @@ class HaWebSocketSession:
         if not isinstance(payload, dict):
             raise WebSocketProtocolError("frame is not a JSON object")
         return payload
-
-    @staticmethod
-    def _map_send_error(exc: BaseException) -> None:
-        """Map a send-side failure onto the transport's classified errors."""
-        if isinstance(exc, TimeoutError):
-            raise WebSocketDeadlineError("the frame send exceeded its wait budget") from exc
-        if isinstance(exc, OSError):
-            raise WebSocketTransportError("the connection closed while sending") from exc
-        cause = getattr(exc, "__cause__", None)
-        if isinstance(cause, TimeoutError):
-            raise WebSocketDeadlineError("the frame send exceeded its wait budget") from exc
-        raise WebSocketTransportError("the connection closed while sending") from exc
-
-    def _send_json(self, payload: dict[str, Any], deadline: float) -> None:
-        """Send one frame without letting a blocking socket outlive the deadline."""
-        raw = json.dumps(payload)
-        wait = self._bounded_wait(deadline)
-        sock = getattr(self._connection, "socket", None)
-        if sock is None or not hasattr(sock, "settimeout"):
-            try:
-                self._connection.send(raw)
-            except (ConnectionClosed, TimeoutError) as exc:
-                self._map_send_error(exc)
-            if time.monotonic() > min(deadline, self._deadline):
-                raise WebSocketDeadlineError("the response send arrived after its wait budget")
-            return
-        previous_timeout = sock.gettimeout()
-        try:
-            sock.settimeout(wait)
-            self._connection.send(raw)
-        except (ConnectionClosed, TimeoutError) as exc:
-            self._map_send_error(exc)
-        except OSError as exc:
-            # The peer may have closed the socket before timeout setup.
-            raise WebSocketTransportError("the connection closed while sending") from exc
-        finally:
-            try:
-                sock.settimeout(previous_timeout)
-            except OSError:
-                _LOGGER.debug("WebSocket socket closed before send timeout restoration")
-        if time.monotonic() > min(deadline, self._deadline):
-            raise WebSocketDeadlineError("the frame send arrived after its wait budget")
 
     def _authenticate(self) -> None:
         handshake_deadline = time.monotonic() + self._limits.command_timeout_s

@@ -573,7 +573,7 @@ def collect_logbook_context_events(
                 ),
                 "entity_scope": sorted(allowed),
                 "entries": filtered,
-                "excluded_entries": len(entries) - len(filtered),
+                "excluded_entries": excluded_scope,
                 "rejected_rows": rejected_rows,
                 "coverage": "LOGBOOK_HUMANIFIED_EVENTS_ONLY",
             },
