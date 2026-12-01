@@ -72,7 +72,10 @@ def _open_session(ha_url: str, ha_token: str) -> HaWebSocketSession:
 
 _DOMAIN_ID = re.compile(r"^[a-z0-9_]+$")
 _ISSUE_ID = re.compile(r"^[A-Za-z0-9_.:-]+$")
-_TIMESTAMP = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$")
+_TIMESTAMP = re.compile(
+    r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}"
+    r"(?:\.[0-9]+)?(?:Z|[+-][0-9]{2}:[0-9]{2})$"
+)
 
 
 def _bounded_text(value: Any, limit: int, pattern: re.Pattern[str]) -> str | None:
@@ -86,6 +89,11 @@ def _bounded_text(value: Any, limit: int, pattern: re.Pattern[str]) -> str | Non
     if not pattern.fullmatch(value):
         return None
     return value
+
+
+def _valid_offset(value: str) -> bool:
+    """Reject offsets whose minute field is out of range before parsing normalizes them."""
+    return int(value[1:3]) <= 23 and int(value[4:6]) <= 59
 
 
 def _project_issue(issue: Any) -> dict[str, Any] | None:
@@ -106,9 +114,15 @@ def _project_issue(issue: Any) -> dict[str, Any] | None:
         created = None
     else:
         try:
-            datetime.fromisoformat(created.replace("Z", "+00:00"))
+            parsed = datetime.fromisoformat(created.replace("Z", "+00:00"))
         except ValueError:
             created = None
+        else:
+            offset = parsed.utcoffset()
+            if offset is None or not (-(24 * 60) < offset.total_seconds() / 60 < 24 * 60):
+                created = None
+            elif created[-6] in "+-" and not _valid_offset(created[-6:]):
+                created = None
     return {
         "domain": domain,
         "issue_id": issue_id,
@@ -130,7 +144,13 @@ def collect_repairs_evidence(ha_url: str, ha_token: str) -> dict[str, Any]:
         A structured result with ``success``, a value-free ``issues`` list, a
         coverage status and a stable evidence digest, or a typed failure code.
     """
-    if not ha_url or not ha_token or urlparse(ha_url).scheme not in {"http", "https"}:
+    if not ha_url or not ha_token:
+        return {"success": False, "error_code": "CONFIG_ERROR"}
+    try:
+        parsed_url = urlparse(ha_url)
+    except ValueError:
+        return {"success": False, "error_code": "CONFIG_ERROR"}
+    if parsed_url.scheme.lower() not in {"http", "https"} or not parsed_url.netloc:
         return {"success": False, "error_code": "CONFIG_ERROR"}
     session: HaWebSocketSession | None = None
     try:

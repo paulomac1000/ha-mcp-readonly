@@ -159,6 +159,8 @@ def test_transport_failures_are_typed_and_close_the_session(error: Exception, co
         ({"created": "not-a-timestamp"}, None),
         ({"created": "2026-11-30T10:00:00 PRIVATE alarm-code-1234"}, None),
         ({"created": "2026-13-45T99:99:99Z"}, None),
+        ({"created": "2026-11-30T10:00:00+00:60"}, None),
+        ({"created": "２０２６-11-30T10:00:00Z"}, None),
         ({"severity": []}, "UNKNOWN"),
         ({"severity": 7}, "UNKNOWN"),
     ],
@@ -206,12 +208,25 @@ def test_unknown_command_is_an_availability_failure() -> None:
     assert session.close_calls == 1
 
 
-def test_unsupported_url_scheme_fails_before_connecting() -> None:
+@pytest.mark.parametrize(
+    "url",
+    ["ftp://localhost:8123", "http://[::1", "not-a-url", "http://"],
+)
+def test_invalid_url_configuration_fails_before_connecting(url: str) -> None:
     with patch.object(repairs.HaWebSocketSession, "connect") as connect:
-        result = repairs.collect_repairs_evidence("ftp://localhost:8123", "token")
+        result = repairs.collect_repairs_evidence(url, "token")
 
     assert result == {"success": False, "error_code": "CONFIG_ERROR"}
     connect.assert_not_called()
+
+
+def test_uppercase_scheme_is_normalized_before_connecting() -> None:
+    session = FakeSession({"issues": []})
+    with patch.object(repairs.HaWebSocketSession, "connect", return_value=session) as connect:
+        result = repairs.collect_repairs_evidence("HTTP://localhost:8123", "token")
+
+    assert result["success"] is True
+    assert connect.call_args.args[0] == "HTTP://localhost:8123"
 
 
 def test_remote_unauthorized_is_an_authorization_failure() -> None:
