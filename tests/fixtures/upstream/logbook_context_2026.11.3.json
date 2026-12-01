@@ -19,22 +19,21 @@
       "when"
     ],
     "timestamp_type": "float",
-    "identity_note": "field names, types and structure are as recorded; identity values (entity/item/run/context ids and context_user_id) were substituted with same-type synthetic values, and the epoch was moved into the cassette window"
+    "identity_note": "field names, types and structure are as recorded; identity values (entity/item/run/context ids and context_user_id) were substituted with same-type synthetic values, and the epoch was moved into the cassette window",
+    "payload_shape": "upstream result list (logbook/get_events)"
   },
-  "payload": {
-    "entries": [
-      {
-        "entity_id": "automation.qual47_probe",
-        "item_id": "qual47_probe",
-        "run_id": "run0000000000000000000000000001",
-        "context_id": "01M8SDS0YNVZTBZ7HYGAEWMGSB",
-        "domain": "automation",
-        "source": "event 'qual47_probe'",
-        "name": "<stripped>",
-        "message": "triggered by event 'qual47_probe'",
-        "when": 1796085000.0,
-        "context_user_id": "<stripped>"
-      }
-    ]
-  }
+  "payload": [
+    {
+      "entity_id": "automation.qual47_probe",
+      "item_id": "qual47_probe",
+      "run_id": "run0000000000000000000000000001",
+      "context_id": "01M8SDS0YNVZTBZ7HYGAEWMGSB",
+      "domain": "automation",
+      "source": "event 'qual47_probe'",
+      "name": "<stripped>",
+      "message": "triggered by event 'qual47_probe'",
+      "when": 1796085000.0,
+      "context_user_id": "<stripped>"
+    }
+  ]
 }

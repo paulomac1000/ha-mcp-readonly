@@ -128,6 +128,18 @@ def _bounded_sanitized(value: Any, limit: int) -> str | None:
 _IDENTIFIER = re.compile(r"^[A-Za-z0-9_.:-]+$")
 
 
+def _membership_label(entries: list[dict[str, Any]]) -> str:
+    """Label the batch only as strongly as every retained row supports."""
+    if not entries:
+        return "NO_ENTRIES"
+    echoes = [entry.get("context_echo") for entry in entries]
+    if all(echo == "CONFIRMED" for echo in echoes):
+        return "CONFIRMED_BY_UPSTREAM_CONTEXT_ID"
+    if any(echo == "CONFIRMED" for echo in echoes):
+        return "PARTIAL_UPSTREAM_CONTEXT_ECHO"
+    return "QUALIFIED_BY_REQUEST_SCOPE"
+
+
 def _within_window(when: Any, start_utc: str, end_utc: str) -> bool:
     """Report whether a normalized entry timestamp lies inside the window."""
     if not isinstance(when, str):
@@ -195,14 +207,20 @@ def _project_entry(entry: Any) -> dict[str, Any] | None:
     if not isinstance(entity_id, str):
         entity_id = None
     context_id = entry.get("context_id")
+    context_echo = "ABSENT"
     if context_id is not None:
-        context_id = validate_context_id(context_id)
+        canonical_echo = validate_context_id(context_id)
+        if canonical_echo is None:
+            raise _LogbookFailure("LOGBOOK_MALFORMED", "logbook entry has a malformed context_id")
+        context_id = canonical_echo
+        context_echo = "CONFIRMED"
     return {
         "domain": domain,
         "entity_id": entity_id,
         "item_id": _bounded_identifier(entry.get("item_id"), MAX_ITEM_ID_CHARS),
         "run_id": _bounded_identifier(entry.get("run_id"), MAX_RUN_ID_CHARS),
         "context_id": context_id,
+        "context_echo": context_echo,
         "source": _bounded_sanitized(entry.get("source"), MAX_SOURCE_CHARS),
         "when": _parse_when(entry.get("when")),
         "name": _bounded_sanitized(entry.get("name"), MAX_NAME_CHARS),
@@ -228,7 +246,7 @@ def _validate_entity_allowlist(values: Any) -> list[str] | None:
 
 
 _UTC_WINDOW = re.compile(
-    r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?(?:Z|\+00:00)$"
+    r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?(?:Z|\+00:00)$"
 )
 
 
@@ -265,7 +283,8 @@ def _validate_ha_url(ha_url: Any) -> bool:
         return False
     # An explicit empty port (``host:``) is unusable configuration, while an
     # omitted port is fine.
-    if port is None and ha_url.rsplit("/", 1)[-1].endswith(":"):
+    authority = parsed.netloc.rsplit("@", 1)[-1]
+    if port is None and authority.endswith(":"):
         return False
     return parsed.hostname is not None
 
@@ -350,10 +369,22 @@ def collect_logbook_entity_events(
     start_utc, end_utc = window
 
     def collect(session: HaWebSocketSession) -> dict[str, Any]:
-        entries = _request(
+        raw_entries = _request(
             session,
             {"start_time": start_utc, "end_time": end_utc, "entity_ids": entities},
         )
+        allowed = set(entities)
+        entries = []
+        excluded_scope = 0
+        for entry in raw_entries:
+            entity_id = entry.get("entity_id")
+            if entity_id is None or entity_id not in allowed:
+                excluded_scope += 1
+                continue
+            if not _within_window(entry.get("when"), start_utc, end_utc):
+                excluded_scope += 1
+                continue
+            entries.append(entry)
         return {
             "success": True,
             "evidence": {
@@ -362,6 +393,7 @@ def collect_logbook_entity_events(
                 "requested_utc_window": {"start_utc": start_utc, "end_utc": end_utc},
                 "entity_scope": entities,
                 "entries": entries,
+                "excluded_entries": excluded_scope,
                 "coverage": "LOGBOOK_HUMANIFIED_EVENTS_ONLY",
                 "note": (
                     "the Logbook is not a complete Recorder read; continuous "
@@ -446,17 +478,14 @@ def collect_logbook_context_events(
                 "mode": "CONTEXT_SCOPED",
                 "requested_utc_window": {"start_utc": start_utc, "end_utc": end_utc},
                 "requested_context_id": canonical,
-                "context_membership": (
-                    "CONFIRMED_BY_UPSTREAM_CONTEXT_ID"
-                    if any(entry.get("context_id") == canonical for entry in filtered)
-                    else "QUALIFIED_BY_REQUEST_SCOPE"
-                ),
+                "context_membership": _membership_label(filtered),
                 "authorization_scope": "EXACT_ENTITY_ONLY",
                 "excluded_context_conflicts": excluded_conflict,
                 "membership_note": (
-                    "upstream filters by context_id_bin; the humanified response "
-                    "does not echo the identifier, so membership is evidence "
-                    "about the qualified query scope, not proof of an action"
+                    "automation Logbook rows echo context_id; other humanified "
+                    "rows may not, so membership is labelled per row and the "
+                    "batch is confirmed only when every retained row echoes it. "
+                    "Membership never proves a specific action executed."
                 ),
                 "entity_scope": sorted(allowed),
                 "entries": filtered,

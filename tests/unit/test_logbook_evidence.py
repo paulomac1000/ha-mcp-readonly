@@ -292,7 +292,7 @@ def test_oversized_response_is_rejected() -> None:
     assert session.close_calls == 1
 
 
-@pytest.mark.parametrize("epoch", [1764547200, 1764547200.5])
+@pytest.mark.parametrize("epoch", [_epoch(), _epoch() + 0.5])
 def test_numeric_event_times_are_preserved(epoch: float) -> None:
     session = FakeSession([_entry(when=epoch)])
 
@@ -303,12 +303,15 @@ def test_numeric_event_times_are_preserved(epoch: float) -> None:
     assert when.endswith("+00:00")
 
 
-def test_free_form_event_times_are_dropped() -> None:
+def test_free_form_event_times_are_excluded() -> None:
     session = FakeSession([_entry(when="yesterday-ish")])
 
     result = _run(logbook.collect_logbook_entity_events, session, *WINDOW, ["switch.desk"])
 
-    assert result["evidence"]["entries"][0]["when"] is None
+    # An unparseable timestamp cannot prove window membership, so the row is
+    # excluded rather than returned with a null time.
+    assert result["evidence"]["entries"] == []
+    assert result["evidence"]["excluded_entries"] == 1
 
 
 def test_messages_are_bounded_and_sanitized() -> None:
@@ -364,21 +367,19 @@ class TestRecordedLogbookCassette:
         )
         return json.loads(path.read_text(encoding="utf-8"))
 
-    def test_recorded_context_membership_projects_the_producer_entry(self) -> None:
+    def test_recorded_entity_scoped_payload_replays_through_the_collector(self) -> None:
         cassette = self._cassette()
-        session = FakeSession(cassette["payload"]["entries"])
+        session = FakeSession(cassette["payload"])
 
         result = _run(
-            logbook.collect_logbook_context_events,
+            logbook.collect_logbook_entity_events,
             session,
             "2026-12-01T00:00:00+00:00",
             "2026-12-01T01:00:00+00:00",
-            cassette["payload"]["entries"][0]["context_id"],
             ["automation.qual47_probe"],
         )
 
         evidence = result["evidence"]
-        assert evidence["context_membership"] == "CONFIRMED_BY_UPSTREAM_CONTEXT_ID"
         entry = evidence["entries"][0]
         assert entry["domain"] == "automation"
         assert entry["item_id"] == "qual47_probe"
@@ -386,4 +387,21 @@ class TestRecordedLogbookCassette:
         assert "triggered by event" in entry["message"]
         assert cassette["recording_provenance"]["ha_version"] == "2026.11.3"
         assert cassette["recording_provenance"]["timestamp_type"] in {"int", "float"}
+        assert cassette["recording_provenance"]["payload_shape"].startswith("upstream result list")
         assert session.close_calls == 1
+
+    def test_recorded_row_confirms_context_membership(self) -> None:
+        cassette = self._cassette()
+        row = dict(cassette["payload"][0])
+        session = FakeSession([row])
+
+        result = _run(
+            logbook.collect_logbook_context_events,
+            session,
+            "2026-12-01T00:00:00+00:00",
+            "2026-12-01T01:00:00+00:00",
+            row["context_id"],
+            ["automation.qual47_probe"],
+        )
+
+        assert result["evidence"]["context_membership"] == "CONFIRMED_BY_UPSTREAM_CONTEXT_ID"
