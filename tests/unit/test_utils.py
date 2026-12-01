@@ -13,6 +13,16 @@ from tests.fixtures import ENTITY_ID_LIGHT
 from tools.utils import make_ha_request
 
 
+def _posix_root() -> bool:
+    """Return whether this process runs as root on a platform that exposes it.
+
+    ``os.geteuid`` does not exist on every platform, so the ownership test is
+    skipped off POSIX instead of failing at collection time.
+    """
+    geteuid = getattr(os, "geteuid", None)
+    return geteuid is not None and geteuid() == 0
+
+
 class TestMakeHaRequest:
     """Tests for make_ha_request function."""
 
@@ -538,7 +548,10 @@ class TestRegistryPayloadStatus:
         assert payload.present is True
         assert payload.readable is False
 
-    @pytest.mark.skipif(os.geteuid() == 0, reason="root bypasses directory permissions")
+    @pytest.mark.skipif(
+        os.name != "posix" or _posix_root(),
+        reason="directory permissions are only enforced on POSIX non-root",
+    )
     def test_untraversable_storage_directory_is_unreadable(self, tmp_path):
         from tools.utils import load_registry_with_status
 

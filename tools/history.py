@@ -29,6 +29,7 @@ from tools.utils import (
     _success_response,
     load_registry_with_status,
     make_ha_request,
+    sanitize_response_data,
 )
 
 _logger = logging.getLogger(__name__)
@@ -501,6 +502,304 @@ def _correlate_current_states(
     return observations, all_observed, backend_calls
 
 
+MAX_TRACE_ITEMS = 5
+TRACE_RUNS_PER_ITEM = 3
+MAX_TRACE_ITEM_ID_CHARS = 128
+MAX_CAUSAL_TIMELINE_ENTRIES = 40
+MAX_CAUSAL_TRACE_ENTRIES = 10
+MAX_TRACE_PROJECTION_BYTES = 32768
+_TRACE_DOMAINS = ("automation", "script")
+
+
+def _parse_trace_items(
+    value: str | None,
+) -> tuple[tuple[str, str], ...] | tuple[str, str] | None:
+    """Parse the optional exact trace selection into canonical items.
+
+    A configured identifier is an exact, case-sensitive configuration id, not
+    an entity slug, so only its length and shape are bounded here; the same
+    identifier is accepted by the standalone trace tool. Failures are typed and
+    never echo the supplied value back into the response.
+
+    Args:
+        value: Comma-separated ``<automation|script>.<item_id>`` pairs, or
+            ``None`` when the caller did not request execution traces.
+
+    Returns:
+        ``None`` when traces were not requested, the de-duplicated canonical
+        items, or a ``(code, message)`` pair when the value is not admissible.
+    """
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        return ("INVALID_TRACE_ITEM", "trace_items must be a comma-separated list")
+    items: list[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for position, raw in enumerate(value.split(","), start=1):
+        candidate = raw.strip()
+        if not candidate:
+            continue
+        domain, separator, item_id = candidate.partition(".")
+        if (
+            not separator
+            or domain not in _TRACE_DOMAINS
+            or not item_id
+            or item_id != item_id.strip()
+            or len(item_id) > MAX_TRACE_ITEM_ID_CHARS
+            or any(character.isspace() or ord(character) < 32 for character in item_id)
+        ):
+            return (
+                "INVALID_TRACE_ITEM",
+                (
+                    f"trace item at position {position} is not a bounded "
+                    "'<automation|script>.<item_id>' pair"
+                ),
+            )
+        if (domain, item_id) in seen:
+            continue
+        seen.add((domain, item_id))
+        items.append((domain, item_id))
+    if not items:
+        return ("INVALID_TRACE_ITEM", "trace_items was provided without any exact item")
+    if len(items) > MAX_TRACE_ITEMS:
+        return (
+            "TRACE_ITEMS_TOO_MANY",
+            f"trace_items is limited to {MAX_TRACE_ITEMS} exact items per request",
+        )
+    return tuple(items)
+
+
+def _join_automation_traces(
+    items: tuple[tuple[str, str], ...],
+    ha_url: str,
+    ha_token: str,
+    start_time: datetime,
+    end_time: datetime,
+) -> tuple[list[dict[str, Any]], bool, int]:
+    """Join exact execution traces for the requested items and window.
+
+    The shared trace collector is invoked with the timeline's exact UTC
+    window, never with an approximate lookback, so a historical Recorder
+    window is never correlated with a trace from a different interval. Each
+    item is collected at most once and the per-item result stays bounded to
+    run identities and the shared evidence digest.
+
+    Args:
+        items: Canonical ``(domain, item_id)`` pairs, already bounded.
+        ha_url: Home Assistant base URL.
+        ha_token: Home Assistant access token.
+        start_time: Inclusive lower bound of the timeline window.
+        end_time: Inclusive upper bound of the timeline window.
+
+    Returns:
+        Per-item trace results, whether every item was collected, and the
+        number of backend sessions opened.
+    """
+    from tools.traces import collect_execution_evidence
+
+    results: list[dict[str, Any]] = []
+    complete = True
+    calls = 0
+    for domain, item_id in items:
+        calls += 1
+        collected = collect_execution_evidence(
+            domain,
+            item_id,
+            None,
+            start_time,
+            end_time,
+            TRACE_RUNS_PER_ITEM,
+            ha_url,
+            ha_token,
+            no_runs_label="in the requested window",
+            strict_window=True,
+        )
+        if not collected.get("success"):
+            complete = False
+            results.append(
+                {
+                    "domain": domain,
+                    "item_id": item_id,
+                    "status": (
+                        "TRACE_NOT_RETAINED"
+                        if collected.get("error_code") == "TRACE_NOT_RETAINED"
+                        else "TRACE_UNAVAILABLE"
+                    ),
+                    "reason": collected.get("error_code"),
+                }
+            )
+            continue
+        response = collected["response"]
+        evidence = response.get("evidence")
+        runs = evidence if isinstance(evidence, list) else []
+        retention = response.get("retention")
+        retention_view = retention if isinstance(retention, dict) else {}
+        omitted = retention_view.get("omitted_runs")
+        skipped = retention_view.get("skipped_unavailable_runs")
+        omitted_count = omitted if isinstance(omitted, int) else 0
+        skipped_count = skipped if isinstance(skipped, int) else 0
+        partial = not runs or omitted_count > 0 or skipped_count > 0
+        if partial:
+            complete = False
+        results.append(
+            {
+                "domain": domain,
+                "item_id": item_id,
+                "status": (
+                    "TRACE_COLLECTED"
+                    if runs and not partial
+                    else "TRACE_PARTIAL"
+                    if runs
+                    else "TRACE_NOT_RETAINED"
+                ),
+                "requested_utc_window": response.get("requested_utc_window"),
+                "run_ids": [
+                    run.get("run_id") for run in runs if isinstance(run.get("run_id"), str)
+                ],
+                "run_windows": [
+                    {
+                        "run_id": run.get("run_id"),
+                        "started_utc": (run.get("timestamp") or {}).get("start"),
+                        "finished_utc": (run.get("timestamp") or {}).get("finish"),
+                    }
+                    for run in runs
+                    if isinstance(run.get("run_id"), str)
+                ],
+                "omitted_runs": omitted_count,
+                "skipped_unavailable_runs": skipped_count,
+                "evidence_digest": response.get("evidence_digest"),
+            }
+        )
+    return results, complete, calls
+
+
+def _build_causal_timeline(
+    trace_results: list[dict[str, Any]],
+    changes_list: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Project trace runs and state changes into one chronological, bounded view.
+
+    Temporal adjacency alone never proves causality: trace runs and Recorder
+    rows share no producer key, so every entry is explicitly unproven and the
+    missing link is named. Physical acknowledgement is never inferred from
+    Home Assistant state or retained messages.
+
+    Args:
+        trace_results: Per-item results produced by the trace join.
+        changes_list: Bound Recorder rows for the same exact window.
+
+    Returns:
+        The bounded causal projection with typed missing links.
+    """
+    trace_entries: list[dict[str, Any]] = []
+    for position, result in enumerate(trace_results):
+        if result.get("status") not in {"TRACE_COLLECTED", "TRACE_PARTIAL"}:
+            trace_entries.append(
+                {
+                    "kind": "TRACE_ITEM",
+                    "domain": result.get("domain"),
+                    "item_id": result.get("item_id"),
+                    "at_utc": None,
+                    "causality": "UNKNOWN_LINK",
+                    "missing_link_reason": result.get("status"),
+                    "evidence_ref": f"automation_traces[{position}]",
+                }
+            )
+            continue
+        for run in result.get("run_windows", []):
+            trace_entries.append(
+                {
+                    "kind": "TRACE_RUN",
+                    "domain": result.get("domain"),
+                    "item_id": result.get("item_id"),
+                    "run_id": run.get("run_id"),
+                    "at_utc": run.get("started_utc"),
+                    "causality": "TRACE_RECORDED",
+                    "missing_link_reason": None,
+                    "evidence_ref": f"automation_traces[{position}]",
+                }
+            )
+    # Trace links are the scarce evidence this section exists for, so they keep
+    # their slots before state rows fill the remaining budget. State values are
+    # never copied: the row reference already resolves them inside the bounded
+    # page budget.
+    state_entries: list[dict[str, Any]] = [
+        {
+            "kind": "STATE_CHANGE",
+            "entity_id": change.get("entity_id"),
+            "at_utc": change.get("utc_timestamp"),
+            "causality": "UNPROVEN_TEMPORAL_ADJACENCY",
+            "missing_link_reason": "NO_SHARED_PRODUCER_KEY",
+            "evidence_ref": f"changes[{index}]",
+        }
+        for index, change in enumerate(changes_list)
+    ]
+    markers = [entry for entry in trace_entries if entry["kind"] != "TRACE_RUN"][
+        :MAX_CAUSAL_TRACE_ENTRIES
+    ]
+    runs = [entry for entry in trace_entries if entry["kind"] == "TRACE_RUN"][
+        : max(0, MAX_CAUSAL_TRACE_ENTRIES - len(markers))
+    ]
+    trace_budget = markers + runs
+    remaining = max(0, MAX_CAUSAL_TIMELINE_ENTRIES - len(trace_budget))
+    entries = trace_budget + state_entries[:remaining]
+    entries.sort(key=lambda entry: (entry["at_utc"] is None, entry["at_utc"] or ""))
+    bounded = entries
+    return {
+        "schema": "ha-causal-timeline/v1",
+        "status": "NOT_REQUESTED"
+        if not trace_results
+        else (
+            "PARTIAL"
+            if any(result.get("status") != "TRACE_COLLECTED" for result in trace_results)
+            else "TRACE_JOINED"
+        ),
+        "links_are_causal": False,
+        "note": (
+            "Trace runs and Recorder rows are ordered by time only; no shared "
+            "producer key exists, so no adjacency is reported as causation"
+        ),
+        "physical_ack": "PHYSICAL_ACK_UNKNOWN",
+        "physical_ack_reason": "HA_STATE_AND_RETAINED_MESSAGES_ARE_NOT_DEVICE_ACKNOWLEDGEMENTS",
+        "entries": bounded,
+        "omitted_entries": max(0, len(trace_entries) + len(state_entries) - len(bounded)),
+    }
+
+
+def _runtime_generation_evidence() -> dict[str, Any]:
+    """Report why Recorder and boot generations are unknown on this surface.
+
+    The Recorder history API exposes no generation identity, and the boot
+    identity is owned by the canonical log evidence contract rather than by
+    this REST surface. Naming the authoritative owner instead of inventing an
+    identifier keeps the record honest.
+
+    Returns:
+        Typed unknown generation evidence with the authoritative sources.
+    """
+    return {
+        "recorder_generation": {
+            "status": "UNKNOWN",
+            "reason": "HA_RECORDER_HISTORY_API_EXPOSES_NO_GENERATION_IDENTITY",
+            "authoritative_source": "Home Assistant Recorder internal storage metadata",
+        },
+        "ha_boot_generation": {
+            "status": "UNKNOWN",
+            "reason": "BOOT_IDENTITY_NOT_EXPOSED_BY_THE_RECORDER_HISTORY_API",
+            "authoritative_source": "tools.log_evidence ha_start_generation (get_ha_log_evidence)",
+        },
+        "config_generation": {
+            "status": "UNKNOWN",
+            "reason": "CONFIGURATION_RELOAD_GENERATION_NOT_EXPOSED_BY_THE_HISTORY_API",
+            "authoritative_source": "tools.config_entry_lifecycle loaded configuration evidence",
+        },
+        "observation_revision": {
+            "status": "DIGEST_ONLY",
+            "reason": "EVIDENCE_CONTENT_DIGEST_IS_NOT_A_RUNTIME_GENERATION",
+        },
+    }
+
+
 def _do_get_recent_state_changes(
     minutes: int,
     domains: str | None,
@@ -512,6 +811,7 @@ def _do_get_recent_state_changes(
     limit: int = MAX_RETURNED_CHANGES,
     cursor: str | None = None,
     config_path: str | None = None,
+    trace_items: str | None = None,
 ) -> str:
     """Retrieve a bounded, cursor-qualified state-change timeline.
 
@@ -520,11 +820,18 @@ def _do_get_recent_state_changes(
     so equal timestamps cannot create gaps or duplicates between pages. Fresh
     requests also correlate current state and entity-registry existence for
     the resolved selection; Recorder retention is derived from the earliest
-    sample the backend returned. Recorder and boot generations remain explicit
-    unknowns unless a supported source proves them.
+    sample the backend returned. Requested execution traces are joined through
+    the shared trace collector with this exact window, and the resulting
+    causal projection never promotes temporal adjacency to causation.
+    Recorder and boot generations remain explicit unknowns unless a supported
+    source proves them.
     """
     minutes = min(max(int(minutes), 1), MAX_RECENT_MINUTES)
     limit = min(max(int(limit), 1), 200)
+    parsed_traces = _parse_trace_items(trace_items)
+    if parsed_traces is not None and len(parsed_traces) == 2 and isinstance(parsed_traces[0], str):
+        code, message = parsed_traces
+        return _error_response({"code": code, "message": message, "retryable": False})
     secret = hashlib.sha256(ha_token.encode("utf-8")).hexdigest()
     source_fingerprint = hashlib.sha256((ha_url + "\0" + ha_token).encode("utf-8")).hexdigest()
 
@@ -856,12 +1163,87 @@ def _do_get_recent_state_changes(
     # entity's baseline, and entities the domain filter excluded are not part
     # of this timeline.
     retention_coverage = "UNKNOWN_NO_SAMPLES"
+    retention_support = "NONE"
+    baseline_available = False
     if live_entities and earliest_by_entity:
         samples = [earliest_by_entity.get(entity_id) for entity_id in live_entities]
         if all(sample is not None and sample <= start_time for sample in samples):
             retention_coverage = "COVERS_REQUESTED_WINDOW"
+            retention_support = "BASELINE_ONLY"
         else:
             retention_coverage = "PARTIAL"
+            retention_support = "PARTIAL_WINDOW"
+        baseline_available = all(sample is not None and sample <= start_time for sample in samples)
+    # A baseline sample at or before the requested start proves availability,
+    # not continuity: purge gaps, restarts, Recorder exclusions and partial
+    # writes inside the window are invisible to this surface.
+    retention_qualification = {
+        "baseline_available": baseline_available,
+        "earliest_observed_sample_utc": (
+            earliest_sample_utc.isoformat() if earliest_sample_utc else None
+        ),
+        "retention_support": retention_support,
+        "observed_interval": {
+            "start_utc": covered[0] if covered else None,
+            "end_utc": covered[-1] if covered else None,
+        },
+        "continuity": "NOT_ESTABLISHED",
+        "continuity_reason": ("THE_HISTORY_API_REPORTS_SAMPLES_NOT_A_CONTINUOUS_RECORDING_CLAIM"),
+        "truncation": ("ROW_LIMIT_REACHED" if len(changes_list) >= MAX_HISTORY_EVENTS else "NONE"),
+    }
+
+    if parsed_traces is not None and cursor is None:
+        trace_results, traces_complete, trace_calls = _join_automation_traces(
+            parsed_traces, ha_url, ha_token, start_time, end_time
+        )
+        automation_trace_status = "COLLECTED" if traces_complete else "PARTIAL"
+    else:
+        trace_results = []
+        trace_calls = 0
+        automation_trace_status = "NOT_QUERIED" if parsed_traces is not None else "NOT_REQUESTED"
+
+    def _projection_bytes() -> int:
+        # Measure exactly the sanitized subtree as the response envelope ships
+        # it: same sanitizer, same indentation, same non-ASCII policy. A compact
+        # count under-reports the bytes that actually leave the process.
+        sanitized = sanitize_response_data(trace_results)
+        return len(
+            json.dumps({"automation_traces": sanitized}, indent=2, ensure_ascii=False).encode(
+                "utf-8"
+            )
+        )
+
+    trace_projection_truncated = False
+    trace_projection_bytes = _projection_bytes()
+    if trace_projection_bytes > MAX_TRACE_PROJECTION_BYTES:
+        # Belt and braces: identifiers are already bounded upstream, so the
+        # projection can only exceed this budget if the shape changes. Shed
+        # optional detail in stages and name the truncation instead of
+        # shipping bytes.
+        trace_projection_truncated = True
+        for item in trace_results:
+            item["run_windows"] = item.get("run_windows", [])[:1]
+            item["run_ids"] = item.get("run_ids", [])[:1]
+        if _projection_bytes() > MAX_TRACE_PROJECTION_BYTES:
+            for item in trace_results:
+                item.pop("requested_utc_window", None)
+                item.pop("evidence_digest", None)
+        if _projection_bytes() > MAX_TRACE_PROJECTION_BYTES:
+            for item in trace_results:
+                item.pop("run_windows", None)
+        trace_projection_bytes = _projection_bytes()
+        if trace_projection_bytes > MAX_TRACE_PROJECTION_BYTES:
+            # Shipping an over-budget projection would silently break the
+            # response contract, so the request fails closed instead.
+            return _error_response(
+                {
+                    "code": "TRACE_PROJECTION_OVERSIZED",
+                    "message": "trace projection exceeds the response budget",
+                    "retryable": False,
+                }
+            )
+    causal_timeline = _build_causal_timeline(trace_results, page)
+    generation = _runtime_generation_evidence()
 
     response = {
         "period_minutes": period_minutes,
@@ -890,24 +1272,37 @@ def _do_get_recent_state_changes(
             "last_observed_state_utc": latest_change[2] if latest_change else None,
             "registry_status": registry_status,
         },
+        "retention": retention_qualification,
+        "runtime_generation": generation,
         "current_state": current_state,
         "recorder_qualification": {
             "row_kinds": dict(row_kinds),
-            "backend_calls": 1 + current_state_calls,
+            "backend_calls": 1 + current_state_calls + trace_calls,
             "bounds": {
                 "max_entities": MAX_CURSOR_ENTITIES,
                 "max_window_minutes": MAX_EXACT_WINDOW_MINUTES,
                 "max_events": MAX_HISTORY_EVENTS,
                 "max_page_bytes": MAX_HISTORY_PAGE_BYTES,
+                "max_trace_items": MAX_TRACE_ITEMS,
+                "trace_runs_per_item": TRACE_RUNS_PER_ITEM,
+                "max_causal_entries": MAX_CAUSAL_TIMELINE_ENTRIES,
                 "backend_event_limit": "POST_FETCH_FAIL_CLOSED",
+                "query_scope": "ONE_BOUND_RECORDER_QUERY_PER_PAGE_PLUS_PER_ITEM_WEBSOCKET_SESSION",
             },
             "pagination_semantics": "CLIENT_SIDE_SLICE_OF_BOUND_QUERY",
         },
         "event_classes": {
             "state_transitions": "OBSERVED" if changes_list else "NO_SAMPLES_IN_WINDOW",
             "transient_events": "EVENT_BUS_NOT_PERSISTED",
-            "automation_trace": "TRACE_UNAVAILABLE",
+            "automation_trace": automation_trace_status,
         },
+        "automation_traces": trace_results,
+        "trace_projection": {
+            "bytes": trace_projection_bytes,
+            "max_bytes": MAX_TRACE_PROJECTION_BYTES,
+            "truncated": trace_projection_truncated,
+        },
+        "causal_timeline": causal_timeline,
         "continuation": {
             "truncated": truncated,
             "limit": limit,
@@ -972,6 +1367,7 @@ def register_history_tools(mcp, ha_url: str, ha_token: str, config_path: str | N
         end_utc: str | None = None,
         limit: int = MAX_RETURNED_CHANGES,
         cursor: str | None = None,
+        trace_items: str | None = None,
     ) -> str:
         """[READ] Retrieve a bounded state-change timeline with coverage.
 
@@ -983,6 +1379,9 @@ def register_history_tools(mcp, ha_url: str, ha_token: str, config_path: str | N
             end_utc: Optional timezone-aware ISO end; defaults to now when omitted.
             limit: Maximum returned events (1-200, default 50).
             cursor: Opaque continuation from the previous exact-window page.
+            trace_items: Optional comma-separated ``<automation|script>.<item_id>``
+                pairs (max 5) whose execution traces are joined with this exact
+                window through the shared trace collector.
 
         Returns:
             JSON string with total_changes, bounded changes, requested/covered
@@ -990,10 +1389,18 @@ def register_history_tools(mcp, ha_url: str, ha_token: str, config_path: str | N
             continuation metadata and a stable evidence digest. Fresh requests
             also carry a ``current_state`` section with per-entity live state,
             its relation to the window and registry existence; Recorder
-            retention is derived from the earliest returned sample, and
-            unresolved generations stay explicit unknowns.
+            retention is derived from the earliest returned sample and is
+            qualified as baseline availability rather than continuity, and
+            unresolved generations stay explicit unknowns. When traces are
+            requested, ``automation_traces`` and a bounded ``causal_timeline``
+            join them by exact time without asserting causation.
         """
         try:
+            # The Recorder, live-state and trace reads are blocking HTTP and
+            # WebSocket calls. This module is registered in the kernel's
+            # blocking-coroutine set, so the kernel runs the whole call in its
+            # bounded worker pool: the event loop stays responsive and the
+            # invocation's permits are retained until the work really exits.
             return _do_get_recent_state_changes(
                 minutes,
                 domains,
@@ -1005,6 +1412,7 @@ def register_history_tools(mcp, ha_url: str, ha_token: str, config_path: str | N
                 limit=limit,
                 cursor=cursor,
                 config_path=config_path,
+                trace_items=trace_items,
             )
         except Exception as e:
             return _error_response(str(e))

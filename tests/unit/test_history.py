@@ -2,6 +2,7 @@
 Tests for tools/history.py
 """
 
+import inspect
 import json
 import urllib.parse
 from datetime import UTC, datetime, timedelta
@@ -588,7 +589,8 @@ class TestExactUtcTimeline:
         assert observation["relation_to_window"] == "MATCHES_LAST_OBSERVED_IN_WINDOW"
         assert observation["registry"] is None
         assert data["event_classes"]["transient_events"] == "EVENT_BUS_NOT_PERSISTED"
-        assert data["event_classes"]["automation_trace"] == "TRACE_UNAVAILABLE"
+        # No trace selection was requested, so the capability is not a failure.
+        assert data["event_classes"]["automation_trace"] == "NOT_REQUESTED"
         assert data["continuation"]["truncated"] is True
         assert data["continuation"]["next_cursor"].startswith("v1.")
         assert data["continuation"]["offset"] == 0
@@ -1697,6 +1699,565 @@ class TestCurrentStateCorrelation:
         assert data["covered_utc_window"]["current_state_status"] == "NOT_QUERIED"
         assert data["current_state"]["reason"] == "NO_RESOLVED_ENTITIES"
         assert data["recorder_qualification"]["backend_calls"] == 1
+
+
+class TestCausalTraceJoin:
+    """Issue #53 slice 2: exact-window trace join and causal projection."""
+
+    START = "2026-01-01T00:00:00+00:00"
+    END = "2026-01-01T02:00:00+00:00"
+
+    def _history(self):
+        return [
+            [
+                {
+                    "entity_id": "switch.one",
+                    "state": "off",
+                    "last_changed": "2025-12-31T23:50:00+00:00",
+                },
+                {
+                    "entity_id": "switch.one",
+                    "state": "off",
+                    "last_changed": "2026-01-01T00:30:00+00:00",
+                },
+                {
+                    "entity_id": "switch.one",
+                    "state": "on",
+                    "last_changed": "2026-01-01T01:30:00+00:00",
+                },
+            ]
+        ]
+
+    def _current_state(self):
+        return {
+            "entity_id": "switch.one",
+            "state": "on",
+            "last_changed": "2026-01-01T01:30:00+00:00",
+            "last_updated": "2026-01-01T01:30:00+00:00",
+            "last_reported": "2026-01-01T01:30:00+00:00",
+        }
+
+    async def _run(self, mock_mcp, ha_url, ha_token, collector=None, **kwargs):
+        register_history_tools(mock_mcp, ha_url, ha_token)
+        patches = [
+            patch(
+                "tools.history.make_ha_request",
+                side_effect=_history_and_states(
+                    self._history(), current_states={"switch.one": self._current_state()}
+                ),
+            )
+        ]
+        if collector is not None:
+            patches.append(patch("tools.traces.collect_execution_evidence", side_effect=collector))
+        for item in patches:
+            item.start()
+        try:
+            return json.loads(
+                await mock_mcp._tools["get_recent_state_changes"](
+                    entity_ids="switch.one",
+                    start_utc=self.START,
+                    end_utc=self.END,
+                    **kwargs,
+                )
+            )
+        finally:
+            for item in patches:
+                item.stop()
+
+    @pytest.mark.asyncio
+    async def test_default_request_does_not_join_traces(self, mock_mcp, ha_url, ha_token):
+        calls = []
+
+        def collector(*_args):
+            calls.append(_args)
+            return {"success": True, "response": {"evidence": []}}
+
+        data = await self._run(mock_mcp, ha_url, ha_token, collector=collector)
+
+        assert data["event_classes"]["automation_trace"] == "NOT_REQUESTED"
+        assert data["automation_traces"] == []
+        assert data["causal_timeline"]["status"] == "NOT_REQUESTED"
+        assert data["causal_timeline"]["links_are_causal"] is False
+        assert data["causal_timeline"]["physical_ack"] == "PHYSICAL_ACK_UNKNOWN"
+        assert calls == []
+
+    @pytest.mark.asyncio
+    async def test_trace_join_uses_the_exact_window(self, mock_mcp, ha_url, ha_token):
+        calls = []
+
+        def collector(domain, item_id, run_id, start, end, limit, _url, _token, **kwargs):
+            calls.append((domain, item_id, run_id, start, end, limit, kwargs))
+            return {
+                "success": True,
+                "response": {
+                    "evidence": [
+                        {
+                            "run_id": "run-1",
+                            "timestamp": {
+                                "start": "2026-01-01T01:00:00+00:00",
+                                "finish": "2026-01-01T01:00:05+00:00",
+                            },
+                        }
+                    ],
+                    "requested_utc_window": {
+                        "start_utc": start.isoformat(),
+                        "end_utc": end.isoformat(),
+                    },
+                    "evidence_digest": "sha256:abc123",
+                },
+            }
+
+        data = await self._run(
+            mock_mcp,
+            ha_url,
+            ha_token,
+            collector=collector,
+            trace_items="automation.gate_open,script.bedroom_helper",
+        )
+
+        assert data["event_classes"]["automation_trace"] == "COLLECTED"
+        assert [item["item_id"] for item in data["automation_traces"]] == [
+            "gate_open",
+            "bedroom_helper",
+        ]
+        assert data["automation_traces"][0]["run_ids"] == ["run-1"]
+        assert data["automation_traces"][0]["evidence_digest"] == "sha256:abc123"
+        assert len(calls) == 2
+        assert calls[0][0] == "automation" and calls[1][0] == "script"
+        assert calls[0][3] == datetime(2026, 1, 1, 0, 0, tzinfo=UTC)
+        assert calls[0][4] == datetime(2026, 1, 1, 2, 0, tzinfo=UTC)
+        assert calls[0][6]["strict_window"] is True
+        # One history query, one live state read, one session per trace item.
+        assert data["recorder_qualification"]["backend_calls"] == 4
+
+    @pytest.mark.asyncio
+    async def test_causal_timeline_orders_without_claiming_causation(
+        self, mock_mcp, ha_url, ha_token
+    ):
+        def collector(domain, item_id, run_id, start, end, limit, _url, _token, **kwargs):
+            return {
+                "success": True,
+                "response": {
+                    "evidence": [
+                        {
+                            "run_id": "run-1",
+                            "timestamp": {
+                                "start": "2026-01-01T01:00:00+00:00",
+                                "finish": "2026-01-01T01:00:05+00:00",
+                            },
+                        }
+                    ],
+                    "requested_utc_window": {
+                        "start_utc": start.isoformat(),
+                        "end_utc": end.isoformat(),
+                    },
+                    "evidence_digest": "sha256:abc123",
+                },
+            }
+
+        data = await self._run(
+            mock_mcp, ha_url, ha_token, collector=collector, trace_items="automation.gate_open"
+        )
+
+        timeline = data["causal_timeline"]
+        assert timeline["status"] == "TRACE_JOINED"
+        assert timeline["links_are_causal"] is False
+        assert timeline["physical_ack"] == "PHYSICAL_ACK_UNKNOWN"
+        entries = timeline["entries"]
+        assert [entry["at_utc"] for entry in entries] == sorted(
+            entry["at_utc"] for entry in entries
+        )
+        state_changes = [entry for entry in entries if entry["kind"] == "STATE_CHANGE"]
+        assert state_changes
+        assert all(entry["causality"] == "UNPROVEN_TEMPORAL_ADJACENCY" for entry in state_changes)
+        assert all(
+            entry["missing_link_reason"] == "NO_SHARED_PRODUCER_KEY" for entry in state_changes
+        )
+        trace_runs = [entry for entry in entries if entry["kind"] == "TRACE_RUN"]
+        assert trace_runs[0]["run_id"] == "run-1"
+        assert trace_runs[0]["causality"] == "TRACE_RECORDED"
+
+    @pytest.mark.asyncio
+    async def test_unavailable_trace_degrades_to_partial(self, mock_mcp, ha_url, ha_token):
+        def collector(*_args, **_kwargs):
+            return {
+                "success": False,
+                "error_code": "TRACE_NOT_RETAINED",
+                "message": "no runs retained",
+                "suggestion": None,
+            }
+
+        data = await self._run(
+            mock_mcp, ha_url, ha_token, collector=collector, trace_items="automation.gate_open"
+        )
+
+        assert data["event_classes"]["automation_trace"] == "PARTIAL"
+        assert data["automation_traces"][0]["status"] == "TRACE_NOT_RETAINED"
+        assert data["automation_traces"][0]["reason"] == "TRACE_NOT_RETAINED"
+        unknown_links = [
+            entry for entry in data["causal_timeline"]["entries"] if entry["kind"] == "TRACE_ITEM"
+        ]
+        assert unknown_links[0]["causality"] == "UNKNOWN_LINK"
+        assert unknown_links[0]["missing_link_reason"] == "TRACE_NOT_RETAINED"
+
+    @pytest.mark.asyncio
+    async def test_trace_items_are_bounded_and_shaped(self, mock_mcp, ha_url, ha_token):
+        too_many = ",".join(f"automation.item_{index}" for index in range(6))
+        data = await self._run(mock_mcp, ha_url, ha_token, trace_items=too_many)
+        assert data["success"] is False
+        assert "limited to 5" in str(data)
+
+        malformed = await self._run(mock_mcp, ha_url, ha_token, trace_items="light.kitchen")
+        assert malformed["success"] is False
+        assert "is not" in str(malformed)
+
+    @pytest.mark.asyncio
+    async def test_continuation_page_does_not_rejoin_traces(self, mock_mcp, ha_url, ha_token):
+        calls = []
+
+        def collector(*args, **kwargs):
+            calls.append(args)
+            return {"success": True, "response": {"evidence": []}}
+
+        first = await self._run(
+            mock_mcp,
+            ha_url,
+            ha_token,
+            collector=collector,
+            trace_items="automation.gate_open",
+            limit=1,
+        )
+        cursor = first["continuation"]["next_cursor"]
+        calls.clear()
+        second = await self._run(
+            mock_mcp,
+            ha_url,
+            ha_token,
+            collector=collector,
+            trace_items="automation.gate_open",
+            limit=1,
+            cursor=cursor,
+        )
+
+        assert calls == []
+        assert second["event_classes"]["automation_trace"] == "NOT_QUERIED"
+        assert second["causal_timeline"]["status"] == "NOT_REQUESTED"
+
+    @pytest.mark.asyncio
+    async def test_retention_is_baseline_availability_not_continuity(
+        self, mock_mcp, ha_url, ha_token
+    ):
+        data = await self._run(mock_mcp, ha_url, ha_token)
+
+        assert data["covered_utc_window"]["retention_coverage"] == "COVERS_REQUESTED_WINDOW"
+        retention = data["retention"]
+        assert retention["baseline_available"] is True
+        assert retention["retention_support"] == "BASELINE_ONLY"
+        assert retention["continuity"] == "NOT_ESTABLISHED"
+        assert retention["truncation"] == "NONE"
+        assert retention["observed_interval"]["start_utc"] == "2026-01-01T00:30:00+00:00"
+        generation = data["runtime_generation"]
+        assert generation["recorder_generation"]["status"] == "UNKNOWN"
+        assert (
+            generation["recorder_generation"]["reason"]
+            == "HA_RECORDER_HISTORY_API_EXPOSES_NO_GENERATION_IDENTITY"
+        )
+        assert "authoritative_source" in generation["ha_boot_generation"]
+        # The historical string fields keep their compatibility value.
+        assert data["covered_utc_window"]["recorder_generation"] == "UNKNOWN"
+        assert (
+            data["recorder_qualification"]["bounds"]["backend_event_limit"]
+            == "POST_FETCH_FAIL_CLOSED"
+        )
+
+    @pytest.mark.asyncio
+    async def test_partial_collection_keeps_identities_and_metadata(
+        self, mock_mcp, ha_url, ha_token
+    ):
+        def collector(domain, item_id, run_id, start, end, limit, _url, _token, **_kwargs):
+            return {
+                "success": True,
+                "response": {
+                    "evidence": [
+                        {
+                            "run_id": "run-1",
+                            "timestamp": {
+                                "start": "2026-01-01T01:00:00+00:00",
+                                "finish": "2026-01-01T01:00:05+00:00",
+                            },
+                        }
+                    ],
+                    "requested_utc_window": {
+                        "start_utc": start.isoformat(),
+                        "end_utc": end.isoformat(),
+                    },
+                    "retention": {"omitted_runs": 1, "skipped_unavailable_runs": 1},
+                    "evidence_digest": "sha256:partial",
+                },
+            }
+
+        data = await self._run(
+            mock_mcp, ha_url, ha_token, collector=collector, trace_items="automation.gate_open"
+        )
+
+        item = data["automation_traces"][0]
+        assert item["status"] == "TRACE_PARTIAL"
+        assert item["run_ids"] == ["run-1"]
+        assert item["omitted_runs"] == 1
+        assert item["skipped_unavailable_runs"] == 1
+        assert data["event_classes"]["automation_trace"] == "PARTIAL"
+
+    @pytest.mark.asyncio
+    async def test_window_start_after_first_sample_has_no_baseline(
+        self, mock_mcp, ha_url, ha_token
+    ):
+        def history_only(_url, _token, endpoint, **_kwargs):
+            return {
+                "success": True,
+                "data": [
+                    [
+                        {
+                            "entity_id": "switch.one",
+                            "state": "off",
+                            "last_changed": "2026-01-01T00:30:00+00:00",
+                        }
+                    ]
+                ],
+            }
+
+        register_history_tools(mock_mcp, ha_url, ha_token)
+        with patch("tools.history.make_ha_request", side_effect=history_only):
+            data = json.loads(
+                await mock_mcp._tools["get_recent_state_changes"](
+                    entity_ids="switch.one",
+                    start_utc=self.START,
+                    end_utc=self.END,
+                )
+            )
+
+        assert data["retention"]["baseline_available"] is False
+        assert data["retention"]["retention_support"] == "PARTIAL_WINDOW"
+
+    @pytest.mark.asyncio
+    async def test_exact_config_identifier_with_uppercase_is_accepted(
+        self, mock_mcp, ha_url, ha_token
+    ):
+        seen = []
+
+        def collector(domain, item_id, run_id, start, end, limit, _url, _token, **_kwargs):
+            seen.append(item_id)
+            return {"success": True, "response": {"evidence": [], "retention": {}}}
+
+        data = await self._run(
+            mock_mcp, ha_url, ha_token, collector=collector, trace_items="automation.Gate-Open"
+        )
+
+        assert seen == ["Gate-Open"]
+        assert data["event_classes"]["automation_trace"] == "PARTIAL"
+        assert data["automation_traces"][0]["status"] == "TRACE_NOT_RETAINED"
+
+    @pytest.mark.asyncio
+    async def test_oversized_identifier_is_rejected_without_echo(self, mock_mcp, ha_url, ha_token):
+        oversized = "automation." + "a" * 200
+        data = await self._run(mock_mcp, ha_url, ha_token, trace_items=oversized)
+
+        assert data["success"] is False
+        assert data["error"]["code"] == "INVALID_TRACE_ITEM"
+        assert "a" * 200 not in json.dumps(data)
+
+    @pytest.mark.asyncio
+    async def test_trace_links_survive_a_busy_page(self, mock_mcp, ha_url, ha_token):
+        busy = [
+            [
+                {
+                    "entity_id": "switch.one",
+                    "state": "off" if index % 2 else "on",
+                    "last_changed": f"2026-01-01T{index // 60:02d}:{index % 60:02d}:00+00:00",
+                }
+                for index in range(55)
+            ]
+        ]
+
+        def collector(*_args, **_kwargs):
+            return {"success": False, "error_code": "TRACE_NOT_RETAINED"}
+
+        register_history_tools(mock_mcp, ha_url, ha_token)
+        with (
+            patch(
+                "tools.history.make_ha_request",
+                side_effect=_history_and_states(
+                    busy, current_states={"switch.one": self._current_state()}
+                ),
+            ),
+            patch("tools.traces.collect_execution_evidence", side_effect=collector),
+        ):
+            data = json.loads(
+                await mock_mcp._tools["get_recent_state_changes"](
+                    entity_ids="switch.one",
+                    start_utc=self.START,
+                    end_utc=self.END,
+                    trace_items="automation.gate_open",
+                    limit=200,
+                )
+            )
+
+        timeline = data["causal_timeline"]
+        assert len(timeline["entries"]) == 40
+        assert any(entry["kind"] == "TRACE_ITEM" for entry in timeline["entries"])
+        assert timeline["omitted_entries"] > 0
+
+    def test_history_is_routed_to_the_kernel_blocking_pool(self, mock_mcp, ha_url, ha_token):
+        from tools import operations
+
+        register_history_tools(mock_mcp, ha_url, ha_token)
+        tool = mock_mcp._tools["get_recent_state_changes"]
+
+        # This is the exact predicate the operation registry uses to choose the
+        # bounded worker pool, so a blocking tool cannot silently take the
+        # event-loop path.
+        assert inspect.iscoroutinefunction(tool)
+        assert tool.__module__ in operations._BLOCKING_COROUTINE_MODULES
+        assert "tools.history" in operations._BLOCKING_COROUTINE_MODULES
+
+    @pytest.mark.asyncio
+    async def test_unreachable_projection_budget_fails_closed(self, mock_mcp, ha_url, ha_token):
+        def collector(domain, item_id, run_id, start, end, limit, _url, _token, **_kwargs):
+            return {
+                "success": True,
+                "response": {
+                    "evidence": [
+                        {
+                            "run_id": f"{item_id}-{index}",
+                            "timestamp": {"start": "2026-01-01T01:00:00+00:00", "finish": None},
+                        }
+                        for index in range(3)
+                    ],
+                    "retention": {"omitted_runs": 0, "skipped_unavailable_runs": 0},
+                    "evidence_digest": "sha256:x",
+                },
+            }
+
+        register_history_tools(mock_mcp, ha_url, ha_token)
+        with (
+            patch(
+                "tools.history.make_ha_request",
+                side_effect=_history_and_states(
+                    self._history(), current_states={"switch.one": self._current_state()}
+                ),
+            ),
+            patch("tools.traces.collect_execution_evidence", side_effect=collector),
+            patch("tools.history.MAX_TRACE_PROJECTION_BYTES", 40),
+        ):
+            data = json.loads(
+                await mock_mcp._tools["get_recent_state_changes"](
+                    entity_ids="switch.one",
+                    start_utc=self.START,
+                    end_utc=self.END,
+                    trace_items="automation.item_a,automation.item_b",
+                )
+            )
+
+        assert data["success"] is False
+        assert data["error"]["code"] == "TRACE_PROJECTION_OVERSIZED"
+
+    def _shipped(self, traces):
+        return len(
+            json.dumps({"automation_traces": traces}, indent=2, ensure_ascii=False).encode("utf-8")
+        )
+
+    @pytest.mark.asyncio
+    async def test_projection_budget_uses_the_shipped_serialization(
+        self, mock_mcp, ha_url, ha_token
+    ):
+        def collector(domain, item_id, run_id, start, end, limit, _url, _token, **_kwargs):
+            return {
+                "success": True,
+                "response": {
+                    "evidence": [
+                        {
+                            "run_id": f"{item_id}-{index}",
+                            "timestamp": {"start": "2026-01-01T01:00:00+00:00", "finish": None},
+                        }
+                        for index in range(3)
+                    ],
+                    "retention": {"omitted_runs": 0, "skipped_unavailable_runs": 0},
+                    "evidence_digest": "sha256:x",
+                },
+            }
+
+        register_history_tools(mock_mcp, ha_url, ha_token)
+        with (
+            patch(
+                "tools.history.make_ha_request",
+                side_effect=_history_and_states(
+                    self._history(), current_states={"switch.one": self._current_state()}
+                ),
+            ),
+            patch("tools.traces.collect_execution_evidence", side_effect=collector),
+            patch("tools.history.MAX_TRACE_PROJECTION_BYTES", 700),
+        ):
+            data = json.loads(
+                await mock_mcp._tools["get_recent_state_changes"](
+                    entity_ids="switch.one",
+                    start_utc=self.START,
+                    end_utc=self.END,
+                    trace_items="automation.item_a,automation.item_b",
+                )
+            )
+
+        projection = data["trace_projection"]
+        assert projection["bytes"] == self._shipped(data["automation_traces"])
+        assert projection["bytes"] <= 700
+        assert projection["truncated"] is True
+        assert all(len(item.get("run_windows", [])) <= 1 for item in data["automation_traces"])
+
+    @pytest.mark.asyncio
+    async def test_projection_budget_invariant_holds_at_every_size(
+        self, mock_mcp, ha_url, ha_token
+    ):
+        def collector(domain, item_id, run_id, start, end, limit, _url, _token, **_kwargs):
+            return {
+                "success": True,
+                "response": {
+                    "evidence": [
+                        {
+                            "run_id": f"{item_id}-{index}",
+                            "timestamp": {"start": "2026-01-01T01:00:00+00:00", "finish": None},
+                        }
+                        for index in range(3)
+                    ],
+                    "retention": {"omitted_runs": 0, "skipped_unavailable_runs": 0},
+                    "evidence_digest": "sha256:x",
+                },
+            }
+
+        register_history_tools(mock_mcp, ha_url, ha_token)
+        for budget in (60, 120, 300, 600, 1200):
+            with (
+                patch(
+                    "tools.history.make_ha_request",
+                    side_effect=_history_and_states(
+                        self._history(), current_states={"switch.one": self._current_state()}
+                    ),
+                ),
+                patch("tools.traces.collect_execution_evidence", side_effect=collector),
+                patch("tools.history.MAX_TRACE_PROJECTION_BYTES", budget),
+            ):
+                data = json.loads(
+                    await mock_mcp._tools["get_recent_state_changes"](
+                        entity_ids="switch.one",
+                        start_utc=self.START,
+                        end_utc=self.END,
+                        trace_items="automation.item_a,automation.item_b",
+                    )
+                )
+
+            if data["success"]:
+                projection = data["trace_projection"]
+                assert projection["bytes"] <= budget, (budget, projection)
+                assert projection["bytes"] == self._shipped(data["automation_traces"]), budget
+            else:
+                assert data["error"]["code"] == "TRACE_PROJECTION_OVERSIZED", (budget, data)
 
 
 if __name__ == "__main__":

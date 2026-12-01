@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 import pytest
 
+from tools import traces as traces_module
 from tools.traces import (
     MAX_ACTIONS,
     MAX_CHANGED_VARIABLE_ENTRIES,
@@ -1106,3 +1107,137 @@ class TestToolExecution:
         assert json.loads(result.content[0].text)["success"] is True
         assert len(stalls) > 5
         assert max(stalls) < 0.2, "trace collection blocked the shared event loop"
+
+
+class TestSharedCollectorWindowContract:
+    """The shared collector separates the legacy lookback from the exact window."""
+
+    def _session(self):
+        inside = {"start": (NOW - timedelta(minutes=1)).isoformat(), "finish": None}
+        outside = {"start": (NOW + timedelta(minutes=1)).isoformat(), "finish": None}
+        detail = _detail("run1")
+        detail["timestamp"] = outside
+        return _ok_session(trace_get=detail, **{"trace/list": [_summary("run1", inside)]})
+
+    def test_strict_window_rejects_a_detail_start_outside_the_window(self):
+        with patch("tools.traces._open_session", return_value=self._session()):
+            result = traces_module.collect_execution_evidence(
+                "automation",
+                ITEM_ID,
+                None,
+                NOW - timedelta(hours=2),
+                NOW,
+                5,
+                "http://localhost:8123",
+                "token",
+                strict_window=True,
+            )
+
+        assert result["success"] is False
+        assert result["error_code"] == "TRACE_WINDOW_MISMATCH"
+
+    def test_legacy_lookback_still_accepts_the_same_detail(self):
+        with patch("tools.traces._open_session", return_value=self._session()):
+            result = traces_module.collect_execution_evidence(
+                "automation",
+                ITEM_ID,
+                None,
+                NOW - timedelta(hours=2),
+                NOW,
+                5,
+                "http://localhost:8123",
+                "token",
+            )
+
+        assert result["success"] is True
+        assert result["response"]["evidence"][0]["run_id"] == "run1"
+
+    @pytest.mark.asyncio
+    async def test_public_hours_validation_order_is_unchanged(self, mock_mcp):
+        tool = _register(mock_mcp)
+
+        data = await _call(tool, domain="automation", item_id=ITEM_ID, hours=0, limit=0)
+
+        assert data["success"] is False
+        assert data["error"]["code"] == "INVALID_ARGUMENTS"
+        assert "hours must be" in data["error"]["message"]
+
+    @pytest.mark.asyncio
+    async def test_public_no_runs_message_keeps_its_hours_wording(self, mock_mcp):
+        session = _ok_session(trace_get=_detail("run3"), **{"trace/list": []})
+        with patch("tools.traces._open_session", return_value=session):
+            tool = _register(mock_mcp)
+            data = await _call(tool, domain="automation", item_id=ITEM_ID, hours=12)
+
+        assert data["success"] is False
+        assert "in the last 12 hours" in data["error"]["message"]
+
+
+class TestBackendIdentifierBounds:
+    """Backend run identifiers cannot bypass the bounded response contract."""
+
+    def test_oversized_list_run_id_is_malformed_without_echo(self):
+        summary = _summary("a" * 200, _ts())
+        session = _ok_session(trace_get=_detail("run3"), **{"trace/list": [summary]})
+
+        with patch("tools.traces._open_session", return_value=session):
+            result = traces_module.collect_execution_evidence(
+                "automation",
+                ITEM_ID,
+                None,
+                NOW - timedelta(hours=2),
+                NOW,
+                5,
+                "http://localhost:8123",
+                "token",
+                strict_window=True,
+            )
+
+        assert result["success"] is False
+        assert result["error_code"] == "TRACE_MALFORMED"
+        assert "a" * 200 not in str(result)
+
+    @pytest.mark.asyncio
+    async def test_public_tool_rejects_an_oversized_detail_run_id(self, mock_mcp):
+        detail = _detail("b" * 200)
+        summary = _summary("b" * 200, _ts())
+        session = _ok_session(trace_get=detail, **{"trace/list": [summary]})
+        with patch("tools.traces._open_session", return_value=session):
+            tool = _register(mock_mcp)
+            data = await _call(tool, domain="automation", item_id=ITEM_ID)
+
+        assert data["success"] is False
+        assert "b" * 200 not in json.dumps(data)
+
+    @pytest.mark.parametrize("control", ["\x7f", "\u0080", "\u009f"])
+    def test_unicode_control_characters_are_rejected(self, control):
+        run_id = f"run{control}1"
+        summary = _summary(run_id, _ts())
+        session = _ok_session(trace_get=_detail(run_id), **{"trace/list": [summary]})
+
+        with patch("tools.traces._open_session", return_value=session):
+            result = traces_module.collect_execution_evidence(
+                "automation",
+                ITEM_ID,
+                None,
+                NOW - timedelta(hours=2),
+                NOW,
+                5,
+                "http://localhost:8123",
+                "token",
+                strict_window=True,
+            )
+
+        assert result["success"] is False
+        assert result["error_code"] == "TRACE_MALFORMED"
+        assert result["message"] == "trace/list entry has a malformed run_id"
+        assert result["suggestion"] is None
+
+    def test_detail_projector_enforces_the_identity_bound_independently(self):
+        detail = _detail("run1")
+        detail["run_id"] = "c" * 200
+
+        with pytest.raises(traces_module._TraceFailure) as raised:
+            traces_module._project_evidence("automation", ITEM_ID, detail)
+
+        assert raised.value.code == "TRACE_MALFORMED"
