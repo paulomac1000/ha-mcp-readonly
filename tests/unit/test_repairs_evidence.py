@@ -220,13 +220,13 @@ def test_invalid_url_configuration_fails_before_connecting(url: str) -> None:
     connect.assert_not_called()
 
 
-def test_uppercase_scheme_is_normalized_before_connecting() -> None:
-    session = FakeSession({"issues": []})
-    with patch.object(repairs.HaWebSocketSession, "connect", return_value=session) as connect:
-        result = repairs.collect_repairs_evidence("HTTP://localhost:8123", "token")
+@pytest.mark.parametrize("url", ["HTTP://localhost:8123", "http://localhost:abc"])
+def test_unusable_url_fails_before_connecting(url: str) -> None:
+    with patch.object(repairs.HaWebSocketSession, "connect") as connect:
+        result = repairs.collect_repairs_evidence(url, "token")
 
-    assert result["success"] is True
-    assert connect.call_args.args[0] == "HTTP://localhost:8123"
+    assert result == {"success": False, "error_code": "CONFIG_ERROR"}
+    connect.assert_not_called()
 
 
 def test_remote_unauthorized_is_an_authorization_failure() -> None:
