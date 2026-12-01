@@ -405,3 +405,42 @@ class TestRecordedLogbookCassette:
         )
 
         assert result["evidence"]["context_membership"] == "CONFIRMED_BY_UPSTREAM_CONTEXT_ID"
+
+
+def test_malformed_row_is_rejected_without_aborting_siblings() -> None:
+    session = FakeSession(
+        [
+            _entry(entity_id="switch.desk"),
+            _entry(entity_id="bad entity id"),
+            _entry(entity_id="switch.desk", context_id="not-a-ulid"),
+        ]
+    )
+
+    result = _run(logbook.collect_logbook_entity_events, session, *WINDOW, ["switch.desk"])
+
+    evidence = result["evidence"]
+    assert len(evidence["entries"]) == 1
+    assert evidence["rejected_rows"] == 2
+
+
+def test_padded_context_echo_does_not_confirm_membership() -> None:
+    session = FakeSession([_entry(context_id=" " + CONTEXT + " ")])
+
+    result = _run(
+        logbook.collect_logbook_context_events, session, *WINDOW, CONTEXT, ["switch.desk"]
+    )
+
+    assert result["evidence"]["entries"] == []
+    assert result["evidence"]["rejected_rows"] == 1
+
+
+def test_row_exactly_on_the_bound_is_retained_and_just_outside_is_dropped() -> None:
+    on_bound = _entry(when=datetime(2026, 12, 1, 1, 0, tzinfo=UTC).timestamp())
+    just_outside = _entry(when=datetime(2026, 12, 1, 1, 0, 0, 900, tzinfo=UTC).timestamp())
+    session = FakeSession([on_bound])
+    kept = _run(logbook.collect_logbook_entity_events, session, *WINDOW, ["switch.desk"])
+    assert len(kept["evidence"]["entries"]) == 1
+
+    session = FakeSession([just_outside])
+    dropped = _run(logbook.collect_logbook_entity_events, session, *WINDOW, ["switch.desk"])
+    assert dropped["evidence"]["entries"] == []

@@ -37,14 +37,26 @@ from tools.utils import (
 
 _LOGGER = logging.getLogger(__name__)
 
+
 # websockets resolves ``logger=None`` to its default client logger, which can
 # dump the authentication frame at DEBUG. Every connection owned by this
 # transport uses an explicitly disabled logger instead.
-_FRAME_SILENT_LOGGER = logging.getLogger("ha_mcp.ws_transport.frames")
-# Frame dumps are DEBUG; keeping the logger at INFO hides the auth frame while
-# preserving unexpected internal errors and letting them reach application
-# handlers through normal propagation.
-_FRAME_SILENT_LOGGER.setLevel(logging.INFO)
+class _FrameDumpSuppressingLogger(logging.Logger):
+    """Drop DEBUG frame records regardless of the application's log level.
+
+    The authentication frame carries the access token. Relying on a logger
+    level would let any later ``setLevel(DEBUG)`` re-enable those dumps, so the
+    suppression lives in ``handle`` and cannot be undone by configuration.
+    """
+
+    def handle(self, record: logging.LogRecord) -> None:
+        if record.levelno <= logging.DEBUG:
+            return
+        super().handle(record)
+
+
+_FRAME_SILENT_LOGGER = _FrameDumpSuppressingLogger("ha_mcp.ws_transport.frames")
+_FRAME_SILENT_LOGGER.setLevel(logging.DEBUG)  # level never gates frames; handle() does
 
 WS_PATH = "/api/websocket"
 DEFAULT_CONNECT_TIMEOUT_S = 10.0

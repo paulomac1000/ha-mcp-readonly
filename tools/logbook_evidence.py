@@ -89,7 +89,7 @@ def _bounded_text(value: Any, limit: int) -> str | None:
     return value
 
 
-def validate_context_id(value: Any) -> str | None:
+def validate_context_id(value: Any, *, strict: bool = False) -> str | None:
     """Return the canonical context identifier or None when it is not one.
 
     Args:
@@ -102,8 +102,8 @@ def validate_context_id(value: Any) -> str | None:
     """
     if not isinstance(value, str) or not value or not value.isascii():
         return None
-    candidate = value.strip()
-    if not candidate:
+    candidate = value if strict else value.strip()
+    if not candidate or candidate != candidate.strip():
         return None
     candidate = candidate.upper()
     if not _CONTEXT_ID.fullmatch(candidate):
@@ -140,15 +140,27 @@ def _membership_label(entries: list[dict[str, Any]]) -> str:
     return "QUALIFIED_BY_REQUEST_SCOPE"
 
 
-def _within_window(when: Any, start_utc: str, end_utc: str) -> bool:
-    """Report whether a normalized entry timestamp lies inside the window."""
-    if not isinstance(when, str):
-        return False
+def _within_window(raw_when: Any, start_utc: str, end_utc: str) -> bool:
+    """Report whether the raw upstream timestamp lies inside the exact window.
+
+    Numeric epochs are floats with sub-microsecond precision, so membership is
+    decided on the raw value before any display normalization.
+    """
     try:
-        moment = datetime.fromisoformat(when)
-        start = datetime.fromisoformat(start_utc.replace("Z", "+00:00"))
-        end = datetime.fromisoformat(end_utc.replace("Z", "+00:00"))
+        start = datetime.fromisoformat(start_utc.replace("Z", "+00:00")).timestamp()
+        end = datetime.fromisoformat(end_utc.replace("Z", "+00:00")).timestamp()
     except ValueError:
+        return False
+    if isinstance(raw_when, bool):
+        return False
+    if isinstance(raw_when, (int, float)):
+        moment = float(raw_when)
+    elif isinstance(raw_when, str):
+        try:
+            moment = datetime.fromisoformat(raw_when.replace("Z", "+00:00")).timestamp()
+        except ValueError:
+            return False
+    else:
         return False
     return start <= moment <= end
 
@@ -198,20 +210,20 @@ def _project_entry(entry: Any) -> dict[str, Any] | None:
     domain = entry.get("domain")
     if not isinstance(domain, str) or not domain or len(domain) > MAX_DOMAIN_CHARS:
         domain = None
+    if not isinstance(entry, dict):
+        raise _LogbookFailure("LOGBOOK_MALFORMED", "logbook entry is not an object")
     entity_id = entry.get("entity_id")
     if entity_id is not None and (
         not isinstance(entity_id, str) or not _ENTITY_ID.fullmatch(entity_id)
     ):
-        # A present but malformed subject is not evidence.
-        raise _LogbookFailure("LOGBOOK_MALFORMED", "logbook entry has a malformed entity_id")
-    if not isinstance(entity_id, str):
-        entity_id = None
+        # A malformed row is not evidence, and it must not abort its siblings.
+        return None
     context_id = entry.get("context_id")
     context_echo = "ABSENT"
     if context_id is not None:
-        canonical_echo = validate_context_id(context_id)
+        canonical_echo = validate_context_id(context_id, strict=True)
         if canonical_echo is None:
-            raise _LogbookFailure("LOGBOOK_MALFORMED", "logbook entry has a malformed context_id")
+            return None
         context_id = canonical_echo
         context_echo = "CONFIRMED"
     return {
@@ -292,8 +304,8 @@ def _validate_ha_url(ha_url: Any) -> bool:
 def _request(
     session: HaWebSocketSession,
     payload: dict[str, Any],
-) -> list[dict[str, Any]]:
-    """Execute one logbook query and validate the response envelope."""
+) -> list[dict[str, Any] | None]:
+    """Execute one logbook query and return projections with rejected slots."""
     raw = session.request(LOGBOOK_COMMAND, payload)
     if not isinstance(raw, list):
         raise _LogbookFailure("LOGBOOK_MALFORMED", "logbook/get_events did not return a list")
@@ -301,8 +313,7 @@ def _request(
         raise _LogbookFailure(
             "LOGBOOK_OVERSIZED", f"logbook response exceeds {MAX_LOGBOOK_EVENTS} entries"
         )
-    projected = [_project_entry(entry) for entry in raw]
-    return [entry for entry in projected if entry is not None]
+    return [_project_entry(entry) for entry in raw]
 
 
 def _run_collection(
@@ -376,7 +387,11 @@ def collect_logbook_entity_events(
         allowed = set(entities)
         entries = []
         excluded_scope = 0
+        rejected_rows = 0
         for entry in raw_entries:
+            if entry is None:
+                rejected_rows += 1
+                continue
             entity_id = entry.get("entity_id")
             if entity_id is None or entity_id not in allowed:
                 excluded_scope += 1
@@ -394,6 +409,7 @@ def collect_logbook_entity_events(
                 "entity_scope": entities,
                 "entries": entries,
                 "excluded_entries": excluded_scope,
+                "rejected_rows": rejected_rows,
                 "coverage": "LOGBOOK_HUMANIFIED_EVENTS_ONLY",
                 "note": (
                     "the Logbook is not a complete Recorder read; continuous "
@@ -456,7 +472,11 @@ def collect_logbook_context_events(
         filtered = []
         excluded_conflict = 0
         excluded_scope = 0
+        rejected_rows = 0
         for entry in entries:
+            if entry is None:
+                rejected_rows += 1
+                continue
             entry_context = entry.get("context_id")
             if entry_context is not None and entry_context != canonical:
                 # Upstream echoed a different context: the row is not evidence
@@ -490,6 +510,7 @@ def collect_logbook_context_events(
                 "entity_scope": sorted(allowed),
                 "entries": filtered,
                 "excluded_entries": len(entries) - len(filtered),
+                "rejected_rows": rejected_rows,
                 "coverage": "LOGBOOK_HUMANIFIED_EVENTS_ONLY",
             },
         }
