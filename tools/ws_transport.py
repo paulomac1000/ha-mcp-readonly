@@ -514,7 +514,7 @@ class HaWebSocketSession:
             raise WebSocketOversizedError(f"frame exceeds {self._limits.max_frame_bytes} bytes")
         try:
             payload = json.loads(raw)
-        except (ValueError, TypeError) as exc:
+        except (ValueError, TypeError, RecursionError) as exc:
             raise WebSocketProtocolError("frame is not valid JSON") from exc
         if not isinstance(payload, dict):
             raise WebSocketProtocolError("frame is not a JSON object")

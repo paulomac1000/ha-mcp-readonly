@@ -564,3 +564,28 @@ def test_out_of_range_offsets_are_rejected(offset: str) -> None:
     result = _run(logbook.collect_logbook_entity_events, session, *WINDOW, ["switch.desk"])
 
     assert result["evidence"]["entries"] == []
+
+
+def test_credentials_embedded_in_json_messages_are_redacted() -> None:
+    message = 'payload {"token": "secret-value-123", "note": "ok"} trailing'
+    session = FakeSession([_entry(message=message)])
+
+    result = _run(logbook.collect_logbook_entity_events, session, *WINDOW, ["switch.desk"])
+
+    projected = result["evidence"]["entries"][0]["message"]
+    assert "secret-value-123" not in projected
+    assert "[REDACTED]" in projected
+
+
+def test_deeply_nested_frame_is_a_typed_failure_and_closes_once() -> None:
+    session = FakeSession([])
+    session.request = lambda command, payload=None: (_ for _ in ()).throw(  # type: ignore[method-assign]
+        __import__(
+            "tools.ws_transport", fromlist=["WebSocketProtocolError"]
+        ).WebSocketProtocolError("frame is not valid JSON")
+    )
+
+    result = _run(logbook.collect_logbook_entity_events, session, *WINDOW, ["switch.desk"])
+
+    assert result == {"success": False, "error_code": "LOGBOOK_MALFORMED"}
+    assert session.close_calls == 1

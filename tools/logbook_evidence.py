@@ -113,11 +113,27 @@ def validate_context_id(value: Any, *, strict: bool = False) -> str | None:
     return candidate
 
 
+_QUOTED_SECRET = re.compile(
+    r'("(?:password|passwd|token|access_token|refresh_token|api_key|apikey|'
+    r'client_secret|secret|authorization)"\s*:\s*")[^"]*(")',
+    re.IGNORECASE,
+)
+
+
+def _redact_structured_secrets(value: str) -> str:
+    """Redact credential-shaped fields inside serialized JSON text.
+
+    The key-aware redactor only sees object keys; a message that embeds JSON as
+    a string would otherwise pass a quoted credential straight through.
+    """
+    return _QUOTED_SECRET.sub(r"\1[REDACTED]\2", value)
+
+
 def _bounded_sanitized(value: Any, limit: int) -> str | None:
     """Sanitize the complete value first, then bound it; never truncate a secret."""
     if not isinstance(value, str) or not value:
         return None
-    cleaned = sanitize_response_data(value)
+    cleaned = sanitize_response_data(_redact_structured_secrets(value))
     if not isinstance(cleaned, str):
         return None
     if len(cleaned) > limit:
