@@ -1230,7 +1230,8 @@ class TestBackendIdentifierBounds:
 
         assert result["success"] is False
         assert result["error_code"] == "TRACE_MALFORMED"
-        assert control not in str(result)
+        assert result["message"] == "trace/list entry has a malformed run_id"
+        assert result["suggestion"] is None
 
     def test_detail_projector_enforces_the_identity_bound_independently(self):
         detail = _detail("run1")

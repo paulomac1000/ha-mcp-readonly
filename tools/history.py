@@ -1201,13 +1201,20 @@ def _do_get_recent_state_changes(
         trace_results = []
         trace_calls = 0
         automation_trace_status = "NOT_QUERIED" if parsed_traces is not None else "NOT_REQUESTED"
-    trace_projection_bytes = len(json.dumps(trace_results, separators=(",", ":")).encode("utf-8"))
 
     def _projection_bytes() -> int:
+        # Measure exactly the sanitized subtree as the response envelope ships
+        # it: same sanitizer, same indentation, same non-ASCII policy. A compact
+        # count under-reports the bytes that actually leave the process.
         sanitized = sanitize_response_data(trace_results)
-        return len(json.dumps(sanitized, separators=(",", ":")).encode("utf-8"))
+        return len(
+            json.dumps({"automation_traces": sanitized}, indent=2, ensure_ascii=False).encode(
+                "utf-8"
+            )
+        )
 
     trace_projection_truncated = False
+    trace_projection_bytes = _projection_bytes()
     if trace_projection_bytes > MAX_TRACE_PROJECTION_BYTES:
         # Belt and braces: identifiers are already bounded upstream, so the
         # projection can only exceed this budget if the shape changes. Shed
