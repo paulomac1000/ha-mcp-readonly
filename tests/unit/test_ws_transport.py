@@ -874,3 +874,30 @@ class TestOversizedClassification:
         with pytest.raises(WebSocketTransportError) as caught:
             session.request("trace/list")
         assert not isinstance(caught.value, WebSocketOversizedError)
+
+
+class TestSendErrorMapping:
+    """Both send paths map send-side failures onto the classified hierarchy."""
+
+    def _message(self, side_effect: Exception) -> str:
+        connection = FakeConnection(list(AUTH_OK_SESSION))
+        with patch("tools.ws_transport.socket.socket", return_value=_fake_socket()):
+            session = HaWebSocketSession(connection, access_token="synthetic-admin-token")
+        # Fail only the frame under test, after the auth handshake succeeded.
+        session._connection.send = lambda raw: (_ for _ in ()).throw(side_effect)  # type: ignore[method-assign]  # noqa: SLF001
+        try:
+            session._send_json({"type": "ping"}, time.monotonic() + 5)  # noqa: SLF001
+        except Exception as exc:  # noqa: BLE001
+            return type(exc).__name__
+        raise AssertionError("send did not fail")
+
+    def test_plain_closure_is_a_transport_failure(self) -> None:
+        assert self._message(ConnectionClosedError(None, None)) == "WebSocketTransportError"
+
+    def test_wrapped_timeout_is_a_deadline_failure(self) -> None:
+        error = ConnectionClosedError(None, None)
+        error.__cause__ = TimeoutError("slow")
+        assert self._message(error) == "WebSocketDeadlineError"
+
+    def test_bare_timeout_is_a_deadline_failure(self) -> None:
+        assert self._message(TimeoutError("slow")) == "WebSocketDeadlineError"

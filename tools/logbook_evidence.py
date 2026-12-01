@@ -18,6 +18,7 @@ import re
 import time
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
+from fractions import Fraction
 from typing import Any
 from urllib.parse import urlparse
 
@@ -161,17 +162,13 @@ def _within_window(raw_when: Any, start_utc: str, end_utc: str) -> bool:
     if start is None or end is None:
         return False
     if isinstance(raw_when, (int, float)) and not isinstance(raw_when, bool):
-        # Compare in exact integer microseconds. Converting a bound through
-        # ``.timestamp()`` reintroduces float rounding at the boundary.
-        if isinstance(raw_when, float) and math.isnan(raw_when):
+        # Exact rational comparison: ``Fraction(raw)`` is exact for a float and
+        # ``Fraction(epoch_us, 1_000_000)`` is exact for the bound, so no
+        # multiplication rounding can move a row across the boundary.
+        if isinstance(raw_when, float) and (math.isnan(raw_when) or math.isinf(raw_when)):
             return False
-        try:
-            raw_us = round(float(raw_when) * 1_000_000)
-        except (OverflowError, ValueError):
-            return False
-        if math.isinf(raw_us):
-            return False
-        return _epoch_us(start) <= raw_us <= _epoch_us(end)
+        value = Fraction(raw_when)
+        return Fraction(_epoch_us(start), 1_000_000) <= value <= Fraction(_epoch_us(end), 1_000_000)
     moment = _parse_instant(raw_when)
     if moment is None:
         return False
@@ -490,14 +487,15 @@ def collect_logbook_context_events(
     context_id: str,
     allowed_entity_ids: list[str],
 ) -> dict[str, Any]:
-    """Collect bounded Logbook events proven to belong to one exact context.
+    """Collect bounded Logbook events for one exact context.
 
     The context identifier must be an explicit, well-formed ULID that the
     caller obtained from authoritative evidence (for example a trace run). A
     malformed identifier is rejected before any I/O so it can never degrade
     into an unscoped Logbook read. Rows that echo a different context id are
-    excluded; rows without an echo are kept only under the qualified request
-    scope, and the batch is confirmed only when every retained row echoes.
+    excluded. Retained rows that echo are confirmed directly; retained rows
+    without an echo are qualified only by the request scope, and the batch is
+    labelled accordingly so the two are never conflated.
     Because Home Assistant does not intersect a context query with entity
     selectors, entries are additionally filtered against the caller's allowed
     entity names.

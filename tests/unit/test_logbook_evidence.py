@@ -85,33 +85,54 @@ def test_entity_scoped_query_sends_exact_window_and_entities() -> None:
     assert session.close_calls == 1
 
 
-def test_context_scoped_query_proves_membership_without_echoing_the_id() -> None:
+def test_context_scoped_query_confirms_membership_via_the_echo() -> None:
     session = FakeSession([_entry()])
 
     result = _run(
-        logbook.collect_logbook_context_events,
-        session,
-        *WINDOW,
-        CONTEXT,
-        ["switch.desk"],
+        logbook.collect_logbook_context_events, session, *WINDOW, CONTEXT, ["switch.desk"]
     )
 
     evidence = result["evidence"]
     assert evidence["mode"] == "CONTEXT_SCOPED"
     # Upstream echoes context_id for automation entries, so membership is
-    # confirmed rather than only inferred from the request scope.
+    # confirmed directly rather than only inferred from the request scope.
     assert evidence["context_membership"] == "CONFIRMED_BY_UPSTREAM_CONTEXT_ID"
+
+
+def test_context_row_without_echo_is_qualified_by_request_scope_only() -> None:
+    no_echo = _entry()
+    no_echo.pop("context_id")
+    session = FakeSession([no_echo])
+
+    result = _run(
+        logbook.collect_logbook_context_events, session, *WINDOW, CONTEXT, ["switch.desk"]
+    )
+
+    evidence = result["evidence"]
+    assert evidence["entries"][0]["context_echo"] == "ABSENT"
+    assert evidence["entries"][0]["context_id"] is None
+    assert evidence["context_membership"] == "QUALIFIED_BY_REQUEST_SCOPE"
     assert evidence["requested_context_id"] == CONTEXT
-    assert evidence["entries"][0]["context_id"] == CONTEXT
-    assert evidence["entries"][0]["item_id"] == "desk_probe"
-    assert evidence["entries"][0]["run_id"] == "run0001"
-    assert "context_user_id" not in evidence["entries"][0]
-    assert "must-not-leak" not in json.dumps(result)
     assert session.calls[0][1] == {
         "start_time": WINDOW[0],
         "end_time": WINDOW[1],
         "context_id": CONTEXT,
     }
+
+
+def test_echoed_structural_identities_are_preserved_without_user_ids() -> None:
+    session = FakeSession([_entry()])
+
+    result = _run(
+        logbook.collect_logbook_context_events, session, *WINDOW, CONTEXT, ["switch.desk"]
+    )
+
+    entry = result["evidence"]["entries"][0]
+    assert entry["context_id"] == CONTEXT
+    assert entry["item_id"] == "desk_probe"
+    assert entry["run_id"] == "run0001"
+    assert "context_user_id" not in entry
+    assert "must-not-leak" not in json.dumps(result)
 
 
 @pytest.mark.parametrize(
@@ -512,8 +533,12 @@ def test_overflowing_numeric_timestamp_does_not_abort_siblings() -> None:
 @pytest.mark.parametrize(
     ("bound", "raw", "kept"),
     [
-        ("2026-12-01T01:00:00.000003Z", 1796086800.000003, True),
+        # The float literal is not exactly the bound, so exact comparison must
+        # exclude it; a value strictly inside stays.
+        ("2026-12-01T01:00:00.000003Z", 1796086800.000003, False),
+        ("2026-12-01T01:00:00.000003Z", 1796086800.000002, True),
         ("9999-12-31T23:59:59.999999Z", 253402300800, False),
+        ("2300-01-01T00:00:00.000020Z", 10413792000.000021, False),
     ],
 )
 def test_numeric_bounds_are_compared_in_exact_microseconds(

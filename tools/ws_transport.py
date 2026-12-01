@@ -475,6 +475,16 @@ class HaWebSocketSession:
             raise WebSocketProtocolError("frame is not a JSON object")
         return payload
 
+    @staticmethod
+    def _map_send_error(exc: BaseException) -> None:
+        """Map a send-side failure onto the transport's classified errors."""
+        if isinstance(exc, TimeoutError):
+            raise WebSocketDeadlineError("the frame send exceeded its wait budget") from exc
+        cause = getattr(exc, "__cause__", None)
+        if isinstance(cause, TimeoutError):
+            raise WebSocketDeadlineError("the frame send exceeded its wait budget") from exc
+        raise WebSocketTransportError("the connection closed while sending") from exc
+
     def _send_json(self, payload: dict[str, Any], deadline: float) -> None:
         """Send one frame without letting a blocking socket outlive the deadline."""
         raw = json.dumps(payload)
@@ -483,8 +493,8 @@ class HaWebSocketSession:
         if sock is None or not hasattr(sock, "settimeout"):
             try:
                 self._connection.send(raw)
-            except ConnectionClosedError as exc:
-                raise WebSocketTransportError("the connection closed while sending") from exc
+            except (ConnectionClosedError, TimeoutError) as exc:
+                self._map_send_error(exc)
             if time.monotonic() > min(deadline, self._deadline):
                 raise WebSocketDeadlineError("the response send arrived after its wait budget")
             return
@@ -494,11 +504,8 @@ class HaWebSocketSession:
             self._connection.send(raw)
         except TimeoutError as exc:
             raise WebSocketDeadlineError("the frame send exceeded its wait budget") from exc
-        except ConnectionClosedError as exc:
-            cause = exc.__cause__
-            if isinstance(cause, TimeoutError):
-                raise WebSocketDeadlineError("the frame send exceeded its wait budget") from exc
-            raise WebSocketTransportError("the connection closed while sending") from exc
+        except (ConnectionClosedError, TimeoutError) as exc:
+            self._map_send_error(exc)
         finally:
             try:
                 sock.settimeout(previous_timeout)
