@@ -227,6 +227,7 @@ def test_invalid_url_configuration_fails_before_connecting(url: str) -> None:
         "http://localhost:abc",
         " HtTp://localhost:8123",
         "http://localhost:81\t23",
+        "https://localhost ",
     ],
 )
 def test_unusable_url_fails_before_connecting(url: str) -> None:

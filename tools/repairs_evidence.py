@@ -148,7 +148,7 @@ def collect_repairs_evidence(ha_url: str, ha_token: str) -> dict[str, Any]:
         return {"success": False, "error_code": "CONFIG_ERROR"}
     # urlparse strips leading whitespace and removes tabs, so validate the raw
     # string before parsing: the transport's URL builder does neither.
-    if any(character in ha_url for character in ("\t", "\r", "\n")) or not (
+    if any(character in ha_url for character in (" ", "\t", "\r", "\n")) or not (
         ha_url.startswith("http://") or ha_url.startswith("https://")
     ):
         return {"success": False, "error_code": "CONFIG_ERROR"}
