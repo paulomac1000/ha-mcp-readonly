@@ -10,7 +10,7 @@ from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
-from websockets.exceptions import ConnectionClosedError
+from websockets.exceptions import ConnectionClosedError, ConnectionClosedOK
 from websockets.frames import Close, CloseCode
 
 from tools.ws_transport import (
@@ -894,11 +894,29 @@ class TestSendErrorMapping:
         raise AssertionError("send did not fail")
 
     @pytest.mark.parametrize("with_socket", [False, True])
-    def test_plain_closure_is_a_transport_failure(self, with_socket: bool) -> None:
-        assert (
-            self._message(ConnectionClosedError(None, None), with_socket=with_socket)
-            == "WebSocketTransportError"
-        )
+    @pytest.mark.parametrize(
+        "closure",
+        [ConnectionClosedError(None, None), ConnectionClosedOK(None, None)],
+    )
+    def test_plain_closure_is_a_transport_failure(
+        self, with_socket: bool, closure: Exception
+    ) -> None:
+        assert self._message(closure, with_socket=with_socket) == "WebSocketTransportError"
+
+    def test_closed_socket_before_timeout_setup_is_a_transport_failure(self) -> None:
+        connection = FakeConnection(list(AUTH_OK_SESSION))
+        with patch("tools.ws_transport.socket.socket", return_value=_fake_socket()):
+            session = HaWebSocketSession(connection, access_token="synthetic-admin-token")
+        # Break the socket only after the auth handshake succeeded.
+        sock = _fake_socket()
+        sock.settimeout.side_effect = OSError(9, "Bad file descriptor")
+        connection.socket = sock  # type: ignore[attr-defined]
+        try:
+            session._send_json({"type": "ping"}, time.monotonic() + 5)  # noqa: SLF001
+        except Exception as exc:  # noqa: BLE001
+            assert type(exc).__name__ == "WebSocketTransportError"
+        else:  # pragma: no cover - the send must fail
+            raise AssertionError("send did not fail")
 
     @pytest.mark.parametrize("with_socket", [False, True])
     def test_wrapped_timeout_is_a_deadline_failure(self, with_socket: bool) -> None:

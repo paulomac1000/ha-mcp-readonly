@@ -481,6 +481,8 @@ class HaWebSocketSession:
         """Map a send-side failure onto the transport's classified errors."""
         if isinstance(exc, TimeoutError):
             raise WebSocketDeadlineError("the frame send exceeded its wait budget") from exc
+        if isinstance(exc, OSError):
+            raise WebSocketTransportError("the connection closed while sending") from exc
         cause = getattr(exc, "__cause__", None)
         if isinstance(cause, TimeoutError):
             raise WebSocketDeadlineError("the frame send exceeded its wait budget") from exc
@@ -500,11 +502,14 @@ class HaWebSocketSession:
                 raise WebSocketDeadlineError("the response send arrived after its wait budget")
             return
         previous_timeout = sock.gettimeout()
-        sock.settimeout(wait)
         try:
+            sock.settimeout(wait)
             self._connection.send(raw)
         except (ConnectionClosed, TimeoutError) as exc:
             self._map_send_error(exc)
+        except OSError as exc:
+            # The peer may have closed the socket before timeout setup.
+            raise WebSocketTransportError("the connection closed while sending") from exc
         finally:
             try:
                 sock.settimeout(previous_timeout)
