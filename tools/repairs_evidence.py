@@ -203,7 +203,9 @@ def collect_repairs_evidence(ha_url: str, ha_token: str) -> dict[str, Any]:
         if exc.remote_code in {"unknown_command", "not_found"}:
             return {"success": False, "error_code": "REPAIRS_UNAVAILABLE"}
         return {"success": False, "error_code": "REPAIRS_MALFORMED"}
-    except (WebSocketOversizedError, WebSocketProtocolError):
+    except WebSocketOversizedError:
+        return {"success": False, "error_code": "REPAIRS_OVERSIZED"}
+    except WebSocketProtocolError:
         return {"success": False, "error_code": "REPAIRS_MALFORMED"}
     except WebSocketTransportError:
         return {"success": False, "error_code": "REPAIRS_UNAVAILABLE"}

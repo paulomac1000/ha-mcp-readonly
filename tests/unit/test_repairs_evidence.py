@@ -141,7 +141,7 @@ def test_oversized_list_is_rejected() -> None:
     ("error", "code"),
     [
         (WebSocketAuthError("denied"), "REPAIRS_UNAUTHORIZED"),
-        (WebSocketOversizedError("too big"), "REPAIRS_MALFORMED"),
+        (WebSocketOversizedError("too big"), "REPAIRS_OVERSIZED"),
         (WebSocketTransportError("offline"), "REPAIRS_UNAVAILABLE"),
     ],
 )
