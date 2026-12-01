@@ -37,6 +37,13 @@ from tools.utils import (
 
 _LOGGER = logging.getLogger(__name__)
 
+# websockets resolves ``logger=None`` to its default client logger, which can
+# dump the authentication frame at DEBUG. Every connection owned by this
+# transport uses an explicitly disabled logger instead.
+_FRAME_SILENT_LOGGER = logging.getLogger("ha_mcp.ws_transport.frames")
+_FRAME_SILENT_LOGGER.disabled = True
+_FRAME_SILENT_LOGGER.propagate = False
+
 WS_PATH = "/api/websocket"
 DEFAULT_CONNECT_TIMEOUT_S = 10.0
 DEFAULT_COMMAND_TIMEOUT_S = 10.0
@@ -383,7 +390,7 @@ class HaWebSocketSession:
                 # The auth frame carries the access token; raw frame dumps at
                 # DEBUG would expose it. Frame logging is disabled for every
                 # connection owned by this transport.
-                logger=None,
+                logger=_FRAME_SILENT_LOGGER,
             )
         except TimeoutError as exc:
             _close_quietly(sock)

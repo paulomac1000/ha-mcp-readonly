@@ -14,7 +14,9 @@ import json
 import logging
 import re
 import time
+from datetime import datetime
 from typing import Any
+from urllib.parse import urlparse
 
 from tools.invocation import current_deadline_monotonic
 from tools.ws_transport import (
@@ -70,7 +72,7 @@ def _open_session(ha_url: str, ha_token: str) -> HaWebSocketSession:
 
 _DOMAIN_ID = re.compile(r"^[a-z0-9_]+$")
 _ISSUE_ID = re.compile(r"^[A-Za-z0-9_.:-]+$")
-_TIMESTAMP = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}")
+_TIMESTAMP = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$")
 
 
 def _bounded_text(value: Any, limit: int, pattern: re.Pattern[str]) -> str | None:
@@ -98,12 +100,15 @@ def _project_issue(issue: Any) -> dict[str, Any] | None:
     if not isinstance(severity, str) or severity not in KNOWN_SEVERITIES:
         severity = "UNKNOWN"
     created = issue.get("created")
-    if (
-        not isinstance(created, str)
-        or len(created) > MAX_CREATED_CHARS
-        or not _TIMESTAMP.match(created)
-    ):
+    if not isinstance(created, str) or len(created) > MAX_CREATED_CHARS:
         created = None
+    elif not _TIMESTAMP.fullmatch(created):
+        created = None
+    else:
+        try:
+            datetime.fromisoformat(created.replace("Z", "+00:00"))
+        except ValueError:
+            created = None
     return {
         "domain": domain,
         "issue_id": issue_id,
@@ -125,7 +130,7 @@ def collect_repairs_evidence(ha_url: str, ha_token: str) -> dict[str, Any]:
         A structured result with ``success``, a value-free ``issues`` list, a
         coverage status and a stable evidence digest, or a typed failure code.
     """
-    if not ha_url or not ha_token:
+    if not ha_url or not ha_token or urlparse(ha_url).scheme not in {"http", "https"}:
         return {"success": False, "error_code": "CONFIG_ERROR"}
     session: HaWebSocketSession | None = None
     try:
@@ -163,6 +168,8 @@ def collect_repairs_evidence(ha_url: str, ha_token: str) -> dict[str, Any]:
     except WebSocketRemoteError as exc:
         if exc.remote_code == "unauthorized":
             return {"success": False, "error_code": "REPAIRS_UNAUTHORIZED"}
+        if exc.remote_code in {"unknown_command", "not_found"}:
+            return {"success": False, "error_code": "REPAIRS_UNAVAILABLE"}
         return {"success": False, "error_code": "REPAIRS_MALFORMED"}
     except (WebSocketOversizedError, WebSocketProtocolError):
         return {"success": False, "error_code": "REPAIRS_MALFORMED"}

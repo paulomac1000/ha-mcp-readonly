@@ -157,6 +157,8 @@ def test_transport_failures_are_typed_and_close_the_session(error: Exception, co
     [
         ({"created": "private alarm note"}, None),
         ({"created": "not-a-timestamp"}, None),
+        ({"created": "2026-11-30T10:00:00 PRIVATE alarm-code-1234"}, None),
+        ({"created": "2026-13-45T99:99:99Z"}, None),
         ({"severity": []}, "UNKNOWN"),
         ({"severity": 7}, "UNKNOWN"),
     ],
@@ -184,6 +186,32 @@ def test_invalid_identities_are_rejected(overrides: object) -> None:
     result = _collect(FakeSession({"issues": [_issue(**overrides)]}))
 
     assert result == {"success": False, "error_code": "REPAIRS_MALFORMED"}
+
+
+def test_malformed_payload_closes_the_session_exactly_once() -> None:
+    session = FakeSession({"issues": "not-a-list"})
+
+    result = _collect(session)
+
+    assert result["error_code"] == "REPAIRS_MALFORMED"
+    assert session.close_calls == 1
+
+
+def test_unknown_command_is_an_availability_failure() -> None:
+    session = FakeSession({}, error=WebSocketRemoteError("unknown_command", "unsupported"))
+
+    result = _collect(session)
+
+    assert result == {"success": False, "error_code": "REPAIRS_UNAVAILABLE"}
+    assert session.close_calls == 1
+
+
+def test_unsupported_url_scheme_fails_before_connecting() -> None:
+    with patch.object(repairs.HaWebSocketSession, "connect") as connect:
+        result = repairs.collect_repairs_evidence("ftp://localhost:8123", "token")
+
+    assert result == {"success": False, "error_code": "CONFIG_ERROR"}
+    connect.assert_not_called()
 
 
 def test_remote_unauthorized_is_an_authorization_failure() -> None:

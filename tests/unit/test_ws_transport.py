@@ -362,7 +362,10 @@ class TestConnectDestination:
         assert ws_connect.call_args.kwargs["sock"] is sock
         assert ws_connect.call_args.kwargs["proxy"] is None
         # The auth frame carries the token: raw frame logging must be off.
-        assert ws_connect.call_args.kwargs["logger"] is None
+        frame_logger = ws_connect.call_args.kwargs["logger"]
+        assert frame_logger is not None
+        assert frame_logger.disabled is True
+        assert frame_logger.propagate is False
 
     def test_private_cleartext_host_keeps_original_authority_on_a_pinned_socket(self) -> None:
         connection = FakeConnection(list(AUTH_OK_SESSION))
