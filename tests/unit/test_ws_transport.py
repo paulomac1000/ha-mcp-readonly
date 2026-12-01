@@ -365,13 +365,32 @@ class TestConnectDestination:
         # The auth frame carries the token: raw frame logging must be off.
         frame_logger = ws_connect.call_args.kwargs["logger"]
         assert frame_logger is not None
-        # Frame suppression must survive an application that sets DEBUG.
+        # Frame suppression must survive an application that sets DEBUG, and
+        # INFO/ERROR must still reach a real application handler.
         frame_logger.setLevel(logging.DEBUG)
-        with patch.object(frame_logger, "callHandlers") as handlers:
+        records: list[logging.LogRecord] = []
+
+        class _Collect(logging.Handler):
+            def emit(self, record: logging.LogRecord) -> None:
+                records.append(record)
+
+        collector = _Collect()
+        root = logging.getLogger()
+        previous = root.level
+        root.setLevel(logging.DEBUG)
+        root.addHandler(collector)
+        try:
             frame_logger.debug('> TEXT \'{"type": "auth", "access_token": "dummy"}\'')
-            handlers.assert_not_called()
             frame_logger.error("internal transport error")
-            handlers.assert_called_once()
+            frame_logger.info("connected")
+        finally:
+            root.removeHandler(collector)
+            root.setLevel(previous)
+
+        messages = [record.getMessage() for record in records]
+        assert not any("access_token" in message for message in messages)
+        assert "internal transport error" in messages
+        assert "connected" in messages
 
     def test_private_cleartext_host_keeps_original_authority_on_a_pinned_socket(self) -> None:
         connection = FakeConnection(list(AUTH_OK_SESSION))

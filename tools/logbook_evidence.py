@@ -126,6 +126,7 @@ def _bounded_sanitized(value: Any, limit: int) -> str | None:
 
 
 _IDENTIFIER = re.compile(r"^[A-Za-z0-9_.:-]+$")
+_DOMAIN = re.compile(r"^[a-z0-9_]+$")
 
 
 def _membership_label(entries: list[dict[str, Any]]) -> str:
@@ -156,6 +157,13 @@ def _within_window(raw_when: Any, start_utc: str, end_utc: str) -> bool:
     if isinstance(raw_when, (int, float)):
         moment = float(raw_when)
     elif isinstance(raw_when, str):
+        fraction = raw_when.split(".", 1)[1] if "." in raw_when else ""
+        fraction = fraction.rstrip("Z+0123456789:-") or fraction
+        digits = "".join(character for character in fraction if character.isdigit())
+        if len(digits) > 6:
+            # Python cannot represent sub-microsecond precision, so a value
+            # finer than the accepted bound precision cannot be proven inside.
+            return False
         try:
             moment = datetime.fromisoformat(raw_when.replace("Z", "+00:00")).timestamp()
         except ValueError:
@@ -206,9 +214,16 @@ def _parse_when(value: Any) -> str | None:
 def _project_entry(entry: Any) -> dict[str, Any] | None:
     """Project one humanified Logbook entry; never echo free-form payloads."""
     if not isinstance(entry, dict):
-        raise _LogbookFailure("LOGBOOK_MALFORMED", "logbook entry is not an object")
+        return None
     domain = entry.get("domain")
-    if not isinstance(domain, str) or not domain or len(domain) > MAX_DOMAIN_CHARS:
+    if domain is not None and (
+        not isinstance(domain, str)
+        or not domain
+        or len(domain) > MAX_DOMAIN_CHARS
+        or not _DOMAIN.fullmatch(domain)
+    ):
+        return None
+    if not isinstance(domain, str):
         domain = None
     if not isinstance(entry, dict):
         raise _LogbookFailure("LOGBOOK_MALFORMED", "logbook entry is not an object")
@@ -235,6 +250,7 @@ def _project_entry(entry: Any) -> dict[str, Any] | None:
         "context_echo": context_echo,
         "source": _bounded_sanitized(entry.get("source"), MAX_SOURCE_CHARS),
         "when": _parse_when(entry.get("when")),
+        "_raw_when": entry.get("when"),
         "name": _bounded_sanitized(entry.get("name"), MAX_NAME_CHARS),
         "message": _bounded_sanitized(entry.get("message"), MAX_MESSAGE_CHARS),
     }
@@ -396,9 +412,10 @@ def collect_logbook_entity_events(
             if entity_id is None or entity_id not in allowed:
                 excluded_scope += 1
                 continue
-            if not _within_window(entry.get("when"), start_utc, end_utc):
+            if not _within_window(entry.get("_raw_when"), start_utc, end_utc):
                 excluded_scope += 1
                 continue
+            entry.pop("_raw_when", None)
             entries.append(entry)
         return {
             "success": True,
@@ -487,9 +504,10 @@ def collect_logbook_context_events(
             if entity_id is None or entity_id not in allowed_set:
                 excluded_scope += 1
                 continue
-            if not _within_window(entry.get("when"), start_utc, end_utc):
+            if not _within_window(entry.get("_raw_when"), start_utc, end_utc):
                 excluded_scope += 1
                 continue
+            entry.pop("_raw_when", None)
             filtered.append(entry)
         return {
             "success": True,

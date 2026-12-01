@@ -55,7 +55,10 @@ class _FrameDumpSuppressingLogger(logging.Logger):
         super().handle(record)
 
 
-_FRAME_SILENT_LOGGER = _FrameDumpSuppressingLogger("ha_mcp.ws_transport.frames")
+# Construct through the manager so the logger keeps its real hierarchy (and
+# therefore propagates INFO/ERROR), then swap in the suppressing class.
+_FRAME_SILENT_LOGGER = logging.getLogger("ha_mcp.ws_transport.frames")
+_FRAME_SILENT_LOGGER.__class__ = _FrameDumpSuppressingLogger
 _FRAME_SILENT_LOGGER.setLevel(logging.DEBUG)  # level never gates frames; handle() does
 
 WS_PATH = "/api/websocket"

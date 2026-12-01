@@ -444,3 +444,34 @@ def test_row_exactly_on_the_bound_is_retained_and_just_outside_is_dropped() -> N
     session = FakeSession([just_outside])
     dropped = _run(logbook.collect_logbook_entity_events, session, *WINDOW, ["switch.desk"])
     assert dropped["evidence"]["entries"] == []
+
+
+def test_null_entry_does_not_abort_siblings() -> None:
+    session = FakeSession([_entry(entity_id="switch.desk"), None, _entry(entity_id="switch.desk")])
+
+    result = _run(logbook.collect_logbook_entity_events, session, *WINDOW, ["switch.desk"])
+
+    evidence = result["evidence"]
+    assert len(evidence["entries"]) == 2
+    assert evidence["rejected_rows"] == 1
+
+
+def test_malformed_domain_is_rejected() -> None:
+    session = FakeSession([_entry(domain="not a domain\nfree text")])
+
+    result = _run(logbook.collect_logbook_entity_events, session, *WINDOW, ["switch.desk"])
+
+    assert result["evidence"]["entries"] == []
+    assert result["evidence"]["rejected_rows"] == 1
+
+
+def test_single_representable_step_outside_the_bound_is_dropped() -> None:
+    import math
+
+    end = datetime(2026, 12, 1, 1, 0, tzinfo=UTC).timestamp()
+    just_outside = _entry(when=math.nextafter(end, math.inf))
+
+    session = FakeSession([just_outside])
+    result = _run(logbook.collect_logbook_entity_events, session, *WINDOW, ["switch.desk"])
+
+    assert result["evidence"]["entries"] == []
