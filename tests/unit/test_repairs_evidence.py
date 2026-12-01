@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import pathlib
 from unittest.mock import patch
 
 import pytest
@@ -254,3 +256,43 @@ def test_missing_configuration_fails_before_opening_a_session() -> None:
 
     assert result == {"success": False, "error_code": "CONFIG_ERROR"}
     connect.assert_not_called()
+
+
+class TestRecordedUpstreamCassette:
+    """Replay of a real recorded upstream response (disposable HA 2026.11.3)."""
+
+    def _cassette(self) -> dict:
+        path = (
+            pathlib.Path(__file__).parent.parent
+            / "fixtures"
+            / "upstream"
+            / "repairs_list_issues_2026.11.3.json"
+        )
+        return json.loads(path.read_text(encoding="utf-8"))
+
+    def test_recorded_response_projects_value_free(self) -> None:
+        cassette = self._cassette()
+        issues = cassette["payload"]["issues"]
+        assert issues, "the recorded cassette must contain at least one issue"
+
+        session = FakeSession({"issues": [dict(issue) for issue in issues]})
+        result = _collect(session)
+
+        assert result["success"] is True
+        evidence = result["evidence"]
+        assert evidence["status"] == "REPAIRS_COLLECTED"
+        assert len(evidence["issues"]) == len(issues)
+        projection = json.dumps(result)
+        # No free-form upstream fields may leak through the projection.
+        assert "translation_placeholders" not in projection
+        assert "issue_data" not in projection
+        assert "learn_more_url" not in projection
+        assert session.close_calls == 1
+
+    def test_recorded_cassette_declares_its_provenance(self) -> None:
+        cassette = self._cassette()
+        provenance = cassette["recording_provenance"]
+        assert provenance["command"] == "repairs/list_issues"
+        assert provenance["ha_version"] == "2026.11.3"
+        assert "disposable lab" in provenance["credential_class"]
+        assert "issue_id" in cassette["payload"]["issues"][0]

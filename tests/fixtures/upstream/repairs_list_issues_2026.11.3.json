@@ -1,0 +1,26 @@
+{
+  "schema": "ha-repairs-evidence-cassette/v1",
+  "recording_provenance": {
+    "recorded_by": "ha-mcp-readonly qualification run (issue #47)",
+    "ha_version": "2026.11.3",
+    "credential_class": "administrator long-lived access token (disposable lab)",
+    "command": "repairs/list_issues",
+    "recorded_at_utc_note": "timestamp stripped from cassette; see checkpoint",
+    "identity_note": "issue ids and creation timestamps were substituted with synthetic values of the same shape; structure, domain, severity, translation key and flags are as recorded"
+  },
+  "payload": {
+    "issues": [
+      {
+        "domain": "homeassistant",
+        "issue_id": "recorded_issue_001",
+        "severity": "warning",
+        "created": "2026-01-01T00:00:00+00:00",
+        "ignored": false,
+        "is_fixable": false,
+        "translation_key": "country_not_configured",
+        "translation_placeholders_present": false,
+        "issue_data_present": false
+      }
+    ]
+  }
+}
