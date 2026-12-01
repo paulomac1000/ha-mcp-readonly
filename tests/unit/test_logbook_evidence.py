@@ -50,9 +50,9 @@ def _entry(**overrides: object) -> dict[str, object]:
     return row
 
 
-def _run(fn, session: FakeSession, *args):
+def _run(fn, session: FakeSession, *args, **kwargs):
     with patch.object(logbook.HaWebSocketSession, "connect", return_value=session):
-        return fn("http://127.0.0.1:18123", "token", *args)
+        return fn("http://127.0.0.1:18123", "token", *args, **kwargs)
 
 
 def test_entity_scoped_query_sends_exact_window_and_entities() -> None:
@@ -78,7 +78,12 @@ def test_context_scoped_query_proves_membership_without_echoing_the_id() -> None
     session = FakeSession([_entry()])
 
     result = _run(
-        logbook.collect_logbook_context_events, session, *WINDOW, CONTEXT, ["switch.desk"]
+        logbook.collect_logbook_context_events,
+        session,
+        *WINDOW,
+        CONTEXT,
+        ["switch.desk"],
+        allow_domain_scope=True,
     )
 
     evidence = result["evidence"]
@@ -95,7 +100,16 @@ def test_context_scoped_query_proves_membership_without_echoing_the_id() -> None
 
 @pytest.mark.parametrize(
     "bad_context",
-    ["", "   ", "not-a-ulid", "01J8ZQ6N8K7Y3M2V4R5T6W7X8", CONTEXT.lower() + "!", "0" * 25],
+    [
+        "",
+        "   ",
+        "not-a-ulid",
+        "01J8ZQ6N8K7Y3M2V4R5T6W7X8",
+        CONTEXT.lower() + "!",
+        "0" * 25,
+        "8" + CONTEXT[1:],  # first Crockford digit must be 0-7
+        "０1J8ZQ6N8K7Y3M2V4R5T6W7X8Y",  # non-ASCII digit
+    ],
 )
 def test_malformed_context_is_rejected_before_io(bad_context: str) -> None:
     session = FakeSession([_entry()])
@@ -123,15 +137,99 @@ def test_lowercase_context_is_normalized_to_the_canonical_ulid() -> None:
     assert result["evidence"]["requested_context_id"] == CONTEXT
 
 
-def test_context_entries_outside_the_allowed_entities_are_excluded() -> None:
-    session = FakeSession([_entry(domain="switch"), _entry(domain="light")])
+def test_same_domain_but_unauthorized_entity_is_excluded() -> None:
+    session = FakeSession(
+        [
+            _entry(entity_id="switch.desk"),
+            _entry(entity_id="switch.garage"),
+            {"domain": "switch", "name": "No subject", "when": None, "message": "x"},
+        ]
+    )
 
     result = _run(
         logbook.collect_logbook_context_events, session, *WINDOW, CONTEXT, ["switch.desk"]
     )
 
     evidence = result["evidence"]
-    assert [entry["domain"] for entry in evidence["entries"]] == ["switch"]
+    # A row with no subject id is dropped unless the caller explicitly opts
+    # into domain-granularity authorization.
+    assert [entry.get("entity_id") for entry in evidence["entries"]] == ["switch.desk"]
+    assert evidence["excluded_entries"] == 2
+    assert evidence["authorization_scope"] == "EXACT_ENTITY_ONLY"
+
+    opted_in = _run(
+        logbook.collect_logbook_context_events,
+        session,
+        *WINDOW,
+        CONTEXT,
+        ["switch.desk"],
+        allow_domain_scope=True,
+    )
+    assert len(opted_in["evidence"]["entries"]) == 2
+    assert opted_in["evidence"]["authorization_scope"] == "ENTITY_AND_APPROVED_DOMAIN"
+
+
+@pytest.mark.parametrize(
+    "bad_window",
+    [
+        ("2026-12-01T01:00:00+00:00", "2026-12-01T00:00:00+00:00"),
+        ("2026-12-01T00:00:00", "2026-12-01T01:00:00+00:00"),
+        ("not-a-time", "2026-12-01T01:00:00+00:00"),
+    ],
+)
+def test_invalid_windows_are_rejected_before_io(bad_window: tuple[str, str]) -> None:
+    session = FakeSession([])
+
+    result = _run(logbook.collect_logbook_entity_events, session, *bad_window, ["switch.desk"])
+
+    assert result == {"success": False, "error_code": "INVALID_WINDOW"}
+    assert session.calls == []
+
+
+@pytest.mark.parametrize(
+    "url", ["ftp://localhost:8123", "http://localhost:abc", "http://[::1", "HTTP://localhost:8123"]
+)
+def test_invalid_url_is_rejected_before_connecting(url: str) -> None:
+    with patch.object(logbook.HaWebSocketSession, "connect") as connect:
+        result = logbook.collect_logbook_entity_events(url, "token", *WINDOW, ["switch.desk"])
+
+    assert result == {"success": False, "error_code": "CONFIG_ERROR"}
+    connect.assert_not_called()
+
+
+def test_context_allowlist_is_validated_like_the_entity_mode() -> None:
+    session = FakeSession([])
+    too_many = [f"light.room_{index}" for index in range(logbook.MAX_LOGBOOK_ENTITIES + 1)]
+
+    assert _run(logbook.collect_logbook_context_events, session, *WINDOW, CONTEXT, too_many) == {
+        "success": False,
+        "error_code": "INVALID_ARGUMENTS",
+    }
+    assert _run(logbook.collect_logbook_context_events, session, *WINDOW, CONTEXT, []) == {
+        "success": False,
+        "error_code": "INVALID_ARGUMENTS",
+    }
+    assert _run(logbook.collect_logbook_context_events, session, *WINDOW, CONTEXT, None) == {
+        "success": False,
+        "error_code": "INVALID_ARGUMENTS",
+    }
+    assert session.calls == []
+
+
+def test_context_entries_outside_the_allowed_entities_are_excluded() -> None:
+    session = FakeSession(
+        [
+            _entry(domain="switch", entity_id="switch.desk"),
+            _entry(domain="light", entity_id="light.hall"),
+        ]
+    )
+
+    result = _run(
+        logbook.collect_logbook_context_events, session, *WINDOW, CONTEXT, ["switch.desk"]
+    )
+
+    evidence = result["evidence"]
+    assert [entry["entity_id"] for entry in evidence["entries"]] == ["switch.desk"]
     assert evidence["excluded_entries"] == 1
 
 
@@ -159,12 +257,14 @@ def test_oversized_response_is_rejected() -> None:
 
 
 def test_messages_are_bounded_and_sanitized() -> None:
-    session = FakeSession([_entry(message="x" * 500, extra={"secret": "do-not-return"})])
+    long_secret = "password=" + "s" * 400
+    session = FakeSession([_entry(message=long_secret, extra={"secret": "do-not-return"})])
 
     result = _run(logbook.collect_logbook_entity_events, session, *WINDOW, ["switch.desk"])
 
     entry = result["evidence"]["entries"][0]
-    assert len(entry["message"]) == logbook.MAX_MESSAGE_CHARS
+    assert len(entry["message"]) <= logbook.MAX_MESSAGE_CHARS
+    assert "s" * 100 not in entry["message"]
     assert "do-not-return" not in json.dumps(result)
     assert "icon" not in entry
 
@@ -228,6 +328,7 @@ class TestRecordedLogbookCassette:
             *WINDOW,
             CONTEXT,
             ["automation.qual47_probe"],
+            allow_domain_scope=True,
         )
 
         evidence = result["evidence"]

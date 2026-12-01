@@ -822,9 +822,9 @@ def _do_analyze_log_errors(
         if owner_counts["ERROR"] or owner_counts["WARNING"]:
             owner_outcome = "OWNER_ERRORS_OBSERVED"
             owner_clean_claim = "NOT_APPLICABLE"
-        elif source_coverage == "SOURCE_SNAPSHOT_ONLY":
-            # Only a fully covered single-generation snapshot can support a
-            # verified clean claim for the requested window.
+        elif source_coverage not in {"PARTIAL", "WINDOW_UNVERIFIED"} and clock.zone is not None:
+            # Only a fully covered snapshot on a trusted clock can support a
+            # verified clean claim; the same predicates drive clean_claim().
             owner_outcome = "OWNER_WINDOW_NO_ERRORS"
             owner_clean_claim = "VERIFIED_FOR_COVERED_WINDOW"
         else:
