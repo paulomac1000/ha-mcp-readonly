@@ -27,7 +27,7 @@ from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlparse
 
-from websockets.exceptions import ConnectionClosedError
+from websockets.exceptions import ConnectionClosed
 
 from tools.utils import (
     HostnameResolutionTimeout,
@@ -40,7 +40,8 @@ _LOGGER = logging.getLogger(__name__)
 
 # websockets resolves ``logger=None`` to its default client logger, which can
 # dump the authentication frame at DEBUG. Every connection owned by this
-# transport uses an explicitly disabled logger instead.
+# transport uses a logger that drops DEBUG and lower records while preserving
+# INFO and ERROR.
 class _FrameDumpSuppressingLogger(logging.Logger):
     """Drop DEBUG frame records regardless of the application's log level.
 
@@ -493,7 +494,7 @@ class HaWebSocketSession:
         if sock is None or not hasattr(sock, "settimeout"):
             try:
                 self._connection.send(raw)
-            except (ConnectionClosedError, TimeoutError) as exc:
+            except (ConnectionClosed, TimeoutError) as exc:
                 self._map_send_error(exc)
             if time.monotonic() > min(deadline, self._deadline):
                 raise WebSocketDeadlineError("the response send arrived after its wait budget")
@@ -502,9 +503,7 @@ class HaWebSocketSession:
         sock.settimeout(wait)
         try:
             self._connection.send(raw)
-        except TimeoutError as exc:
-            raise WebSocketDeadlineError("the frame send exceeded its wait budget") from exc
-        except (ConnectionClosedError, TimeoutError) as exc:
+        except (ConnectionClosed, TimeoutError) as exc:
             self._map_send_error(exc)
         finally:
             try:

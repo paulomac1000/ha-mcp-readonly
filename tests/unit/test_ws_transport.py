@@ -879,8 +879,10 @@ class TestOversizedClassification:
 class TestSendErrorMapping:
     """Both send paths map send-side failures onto the classified hierarchy."""
 
-    def _message(self, side_effect: Exception) -> str:
+    def _message(self, side_effect: Exception, *, with_socket: bool = False) -> str:
         connection = FakeConnection(list(AUTH_OK_SESSION))
+        if with_socket:
+            connection.socket = _fake_socket()  # type: ignore[attr-defined]
         with patch("tools.ws_transport.socket.socket", return_value=_fake_socket()):
             session = HaWebSocketSession(connection, access_token="synthetic-admin-token")
         # Fail only the frame under test, after the auth handshake succeeded.
@@ -891,13 +893,21 @@ class TestSendErrorMapping:
             return type(exc).__name__
         raise AssertionError("send did not fail")
 
-    def test_plain_closure_is_a_transport_failure(self) -> None:
-        assert self._message(ConnectionClosedError(None, None)) == "WebSocketTransportError"
+    @pytest.mark.parametrize("with_socket", [False, True])
+    def test_plain_closure_is_a_transport_failure(self, with_socket: bool) -> None:
+        assert (
+            self._message(ConnectionClosedError(None, None), with_socket=with_socket)
+            == "WebSocketTransportError"
+        )
 
-    def test_wrapped_timeout_is_a_deadline_failure(self) -> None:
+    @pytest.mark.parametrize("with_socket", [False, True])
+    def test_wrapped_timeout_is_a_deadline_failure(self, with_socket: bool) -> None:
         error = ConnectionClosedError(None, None)
         error.__cause__ = TimeoutError("slow")
-        assert self._message(error) == "WebSocketDeadlineError"
+        assert self._message(error, with_socket=with_socket) == "WebSocketDeadlineError"
 
-    def test_bare_timeout_is_a_deadline_failure(self) -> None:
-        assert self._message(TimeoutError("slow")) == "WebSocketDeadlineError"
+    @pytest.mark.parametrize("with_socket", [False, True])
+    def test_bare_timeout_is_a_deadline_failure(self, with_socket: bool) -> None:
+        assert (
+            self._message(TimeoutError("slow"), with_socket=with_socket) == "WebSocketDeadlineError"
+        )
