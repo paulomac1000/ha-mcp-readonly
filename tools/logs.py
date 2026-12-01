@@ -819,14 +819,21 @@ def _do_analyze_log_errors(
             "ERROR": owner_level_counts.get("ERROR", 0),
             "WARNING": owner_level_counts.get("WARNING", 0),
         }
-        owner_outcome = (
-            "OWNER_ERRORS_OBSERVED"
-            if owner_counts["ERROR"] or owner_counts["WARNING"]
-            else "OWNER_WINDOW_NO_ERRORS"
-        )
+        if owner_counts["ERROR"] or owner_counts["WARNING"]:
+            owner_outcome = "OWNER_ERRORS_OBSERVED"
+            owner_clean_claim = "NOT_APPLICABLE"
+        elif source_coverage == "SOURCE_SNAPSHOT_ONLY":
+            # Only a fully covered single-generation snapshot can support a
+            # verified clean claim for the requested window.
+            owner_outcome = "OWNER_WINDOW_NO_ERRORS"
+            owner_clean_claim = "VERIFIED_FOR_COVERED_WINDOW"
+        else:
+            owner_outcome = "OWNER_NO_ERRORS_OBSERVED_UNVERIFIED"
+            owner_clean_claim = "UNVERIFIED"
     else:
         owner_counts = None
         owner_outcome = "NOT_REQUESTED"
+        owner_clean_claim = None
     grouped_signatures, grouped_omitted = session.pattern_entries(max_results)
     summary = {
         "success": True,
@@ -868,6 +875,7 @@ def _do_analyze_log_errors(
         "owner_receipt": {
             "owner_scope": owner_component,
             "owner_outcome": owner_outcome,
+            "owner_clean_claim": owner_clean_claim,
             "owner_raw_level_counts": owner_counts,
             "global_critical_startup_errors_present": global_critical,
             "global_critical_error_count": critical_error_count if marker_count > 0 else 0,

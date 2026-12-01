@@ -1,0 +1,24 @@
+{
+  "schema": "ha-logbook-evidence-cassette/v1",
+  "recording_provenance": {
+    "recorded_by": "ha-mcp-readonly qualification run (issue #53)",
+    "ha_version": "2026.11.3",
+    "credential_class": "administrator long-lived access token (disposable lab)",
+    "command": "logbook/get_events",
+    "request_mode": "CONTEXT_SCOPED",
+    "note": "exact context_id was obtained from the automation trace run; the humanified response does not echo it back, so membership is proven by the qualified request scope",
+    "identity_note": "message text kept as recorded because it is the producer evidence; entity ids are synthetic lab values"
+  },
+  "requested_context_id_shape": "ULID(26)",
+  "entries_count": 1,
+  "payload": {
+    "entries": [
+      {
+        "domain": "automation",
+        "name": "<stripped>",
+        "when": "<recorded-timestamp>",
+        "message": "triggered by event 'qual47_probe'"
+      }
+    ]
+  }
+}
