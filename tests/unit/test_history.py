@@ -595,7 +595,12 @@ class TestExactUtcTimeline:
         assert data["continuation"]["next_cursor"].startswith("v1.")
         assert data["continuation"]["offset"] == 0
         assert data["evidence_digest"].startswith("sha256:")
-        assert data["recorder_qualification"]["backend_calls"] == 2
+        assert data["recorder_qualification"]["backend_calls"] == {
+            "rest_requests": 2,
+            "collector_invocations": 1,
+            "trace_invocations": 0,
+            "logbook_invocations": 1,
+        }
         called_url = mock_request.call_args_list[0][0][2]
         assert "filter_entity_id=switch.one" in called_url
         assert "end_time=2026-01-01T02%3A00%3A00%2B00%3A00" in called_url
@@ -897,7 +902,12 @@ class TestCurrentStateCorrelation:
         observation = data["current_state"]["entities"][0]
         assert observation["observation"] == "CURRENT_STATE_UNAVAILABLE"
         assert observation["error_code"] == "HTTP_ERROR"
-        assert data["recorder_qualification"]["backend_calls"] == 2
+        assert data["recorder_qualification"]["backend_calls"] == {
+            "rest_requests": 2,
+            "collector_invocations": 1,
+            "trace_invocations": 0,
+            "logbook_invocations": 1,
+        }
 
     @pytest.mark.asyncio
     async def test_continuation_page_skips_current_state(self, mock_mcp, ha_url, ha_token):
@@ -923,7 +933,12 @@ class TestCurrentStateCorrelation:
         assert second["current_state"]["reason"] == "CONTINUATION_PAGE"
         assert second["current_state"]["entities"] == []
         assert second["covered_utc_window"]["registry_status"] == "NOT_QUERIED"
-        assert second["recorder_qualification"]["backend_calls"] == 1
+        assert second["recorder_qualification"]["backend_calls"] == {
+            "rest_requests": 1,
+            "collector_invocations": 0,
+            "trace_invocations": 0,
+            "logbook_invocations": 0,
+        }
 
     @pytest.mark.asyncio
     async def test_unchanged_entity_matches_its_baseline(self, mock_mcp, ha_url, ha_token):
@@ -1066,7 +1081,12 @@ class TestCurrentStateCorrelation:
         assert observation["observation"] == "INVALID_ENTITY_ID"
         assert observation["relation_to_window"] is None
         assert not any(endpoint.startswith("/api/states/") for endpoint in endpoints)
-        assert data["recorder_qualification"]["backend_calls"] == 1
+        assert data["recorder_qualification"]["backend_calls"] == {
+            "rest_requests": 1,
+            "collector_invocations": 1,
+            "trace_invocations": 0,
+            "logbook_invocations": 1,
+        }
 
     @pytest.mark.asyncio
     async def test_non_object_live_payload_is_malformed(self, mock_mcp, ha_url, ha_token):
@@ -1195,7 +1215,12 @@ class TestCurrentStateCorrelation:
 
         assert data["covered_utc_window"]["current_state_status"] == "NOT_QUERIED"
         assert data["current_state"]["reason"] == "EXCLUDED_BY_DOMAIN_FILTER"
-        assert data["recorder_qualification"]["backend_calls"] == 1
+        assert data["recorder_qualification"]["backend_calls"] == {
+            "rest_requests": 1,
+            "collector_invocations": 0,
+            "trace_invocations": 0,
+            "logbook_invocations": 0,
+        }
 
     @pytest.mark.asyncio
     async def test_equal_timestamps_across_groups_follow_group_order(
@@ -1698,7 +1723,12 @@ class TestCurrentStateCorrelation:
 
         assert data["covered_utc_window"]["current_state_status"] == "NOT_QUERIED"
         assert data["current_state"]["reason"] == "NO_RESOLVED_ENTITIES"
-        assert data["recorder_qualification"]["backend_calls"] == 1
+        assert data["recorder_qualification"]["backend_calls"] == {
+            "rest_requests": 1,
+            "collector_invocations": 0,
+            "trace_invocations": 0,
+            "logbook_invocations": 0,
+        }
 
 
 class TestCausalTraceJoin:
@@ -1828,7 +1858,12 @@ class TestCausalTraceJoin:
         assert calls[0][4] == datetime(2026, 1, 1, 2, 0, tzinfo=UTC)
         assert calls[0][6]["strict_window"] is True
         # One history query, one live state read, one session per trace item.
-        assert data["recorder_qualification"]["backend_calls"] == 4
+        assert data["recorder_qualification"]["backend_calls"] == {
+            "rest_requests": 2,
+            "collector_invocations": 3,
+            "trace_invocations": 2,
+            "logbook_invocations": 1,
+        }
 
     @pytest.mark.asyncio
     async def test_causal_timeline_orders_without_claiming_causation(
@@ -2262,3 +2297,425 @@ class TestCausalTraceJoin:
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+class TestCausalContextLinks:
+    """Issue #53 slice 3: shared-context links, Logbook join and UNCHANGED."""
+
+    START = "2026-01-01T00:00:00+00:00"
+    END = "2026-01-01T02:00:00+00:00"
+    CONTEXT = "01ARZ3VekM4Fh9gJb2CmPqXd6S"
+
+    def _history(self, in_window_context=CONTEXT, oversized_context=False):
+        context = (
+            {"id": "x" * 200, "user_id": None}
+            if oversized_context
+            else {
+                "id": in_window_context,
+                "user_id": None,
+            }
+        )
+        return [
+            [
+                {
+                    "entity_id": "switch.one",
+                    "state": "off",
+                    "last_changed": "2025-12-31T23:50:00+00:00",
+                },
+                {
+                    "entity_id": "switch.one",
+                    "state": "off",
+                    "last_changed": "2026-01-01T00:30:00+00:00",
+                    "context": {"id": "01DIFFERENTcontext0000000000", "user_id": None},
+                },
+                {
+                    "entity_id": "switch.one",
+                    "state": "on",
+                    "last_changed": "2026-01-01T01:30:00+00:00",
+                    "context": context,
+                },
+            ]
+        ]
+
+    def _current_state(self):
+        return {
+            "entity_id": "switch.one",
+            "state": "on",
+            "last_changed": "2026-01-01T01:30:00+00:00",
+            "last_updated": "2026-01-01T01:30:00+00:00",
+            "last_reported": "2026-01-01T01:30:00+00:00",
+        }
+
+    def _trace_collector(self, item_id="gate_open", context_id=CONTEXT):
+        def collector(domain, item, run_id, start, end, limit, _url, _token, **kwargs):
+            return {
+                "success": True,
+                "response": {
+                    "evidence": [
+                        {
+                            "run_id": "run-1",
+                            "timestamp": {
+                                "start": "2026-01-01T01:29:00+00:00",
+                                "finish": "2026-01-01T01:29:05+00:00",
+                            },
+                            "context": {"id": context_id, "parent_id": None, "user_id": None},
+                            "trigger": {"platform": "state"},
+                            "script_execution": "finished",
+                            "not_triggered": False,
+                        }
+                    ],
+                    "requested_utc_window": {
+                        "start_utc": start.isoformat(),
+                        "end_utc": end.isoformat(),
+                    },
+                    "evidence_digest": "sha256:aaa111",
+                },
+            }
+
+        return collector
+
+    def _logbook_collector(self, context_id=CONTEXT, item_id=None, run_id=None, capture=None):
+        def collector(_url, _token, start_utc, end_utc, entity_ids):
+            if capture is not None:
+                capture.append(list(entity_ids))
+            return {
+                "success": True,
+                "evidence": {
+                    "schema": "ha-logbook-evidence/v1",
+                    "mode": "ENTITY_SCOPED",
+                    "requested_utc_window": {"start_utc": start_utc, "end_utc": end_utc},
+                    "entity_scope": list(entity_ids),
+                    "entries": [
+                        {
+                            "entity_id": "switch.one",
+                            "domain": "switch",
+                            "item_id": item_id,
+                            "run_id": run_id,
+                            "context_id": context_id,
+                            "source": "state changed",
+                            "when": "2026-01-01T01:30:00+00:00",
+                            "message": "switch turned on",
+                            "name": "Switch",
+                            "membership": "QUALIFIED_BY_REQUEST_SCOPE",
+                        }
+                    ],
+                    "excluded_entries": 0,
+                    "rejected_rows": 0,
+                    "coverage": "LOGBOOK_HUMANIFIED_EVENTS_ONLY",
+                },
+            }
+
+        return collector
+
+    async def _run(
+        self,
+        mock_mcp,
+        ha_url,
+        ha_token,
+        trace_collector=None,
+        logbook_collector=None,
+        request_spy=None,
+        history=None,
+        **kwargs,
+    ):
+        register_history_tools(mock_mcp, ha_url, ha_token)
+        side_effect = _history_and_states(
+            history if history is not None else self._history(),
+            current_states={"switch.one": self._current_state()},
+        )
+        if request_spy is not None:
+            wrapped = request_spy
+            original = side_effect
+
+            def counted(_url, _token, endpoint, **kw):
+                wrapped.append(endpoint)
+                return original(_url, _token, endpoint, **kw)
+
+            side_effect = counted
+        patches = [patch("tools.history.make_ha_request", side_effect=side_effect)]
+        if trace_collector is not None:
+            patches.append(
+                patch("tools.traces.collect_execution_evidence", side_effect=trace_collector)
+            )
+        if logbook_collector is not None:
+            patches.append(
+                patch(
+                    "tools.logbook_evidence.collect_logbook_entity_events",
+                    side_effect=logbook_collector,
+                )
+            )
+        for item in patches:
+            item.start()
+        try:
+            return json.loads(
+                await mock_mcp._tools["get_recent_state_changes"](
+                    entity_ids="switch.one",
+                    start_utc=self.START,
+                    end_utc=self.END,
+                    **kwargs,
+                )
+            )
+        finally:
+            for item in patches:
+                item.stop()
+
+    @pytest.mark.asyncio
+    async def test_shared_context_id_confirms_state_change_link(self, mock_mcp, ha_url, ha_token):
+        data = await self._run(
+            mock_mcp,
+            ha_url,
+            ha_token,
+            trace_collector=self._trace_collector(),
+            trace_items="automation.gate_open",
+        )
+
+        timeline = data["causal_timeline"]
+        assert timeline["links_are_causal"] is False
+        assert timeline["positive_links"] == 1
+        confirmed = [
+            entry
+            for entry in timeline["entries"]
+            if entry["causality"] == "CONFIRMED_BY_SHARED_CONTEXT_ID"
+        ]
+        assert len(confirmed) == 1
+        assert confirmed[0]["entity_id"] == "switch.one"
+        assert confirmed[0]["context_id"] == self.CONTEXT
+        assert "automation_traces[0]" in confirmed[0]["evidence_ref"]
+        other = [
+            entry
+            for entry in timeline["entries"]
+            if entry["kind"] == "STATE_CHANGE"
+            and entry["causality"] == "UNPROVEN_TEMPORAL_ADJACENCY"
+        ]
+        assert len(other) == 1
+        assert other[0]["missing_link_reason"] == "NO_SHARED_PRODUCER_KEY"
+
+    @pytest.mark.asyncio
+    async def test_logbook_echo_confirms_upstream_context_link(self, mock_mcp, ha_url, ha_token):
+        data = await self._run(
+            mock_mcp,
+            ha_url,
+            ha_token,
+            trace_collector=self._trace_collector(),
+            logbook_collector=self._logbook_collector(),
+            trace_items="automation.gate_open",
+        )
+
+        assert data["event_classes"]["logbook"] == "LOGBOOK_COLLECTED"
+        timeline = data["causal_timeline"]
+        linked = [
+            entry
+            for entry in timeline["entries"]
+            if entry["kind"] == "LOGBOOK_ENTRY"
+            and entry["causality"] == "CONFIRMED_BY_UPSTREAM_CONTEXT_ID"
+        ]
+        assert len(linked) == 1
+        assert linked[0]["context_id"] == self.CONTEXT
+
+    @pytest.mark.asyncio
+    async def test_conflicting_item_identity_demotes_link(self, mock_mcp, ha_url, ha_token):
+        data = await self._run(
+            mock_mcp,
+            ha_url,
+            ha_token,
+            trace_collector=self._trace_collector(),
+            logbook_collector=self._logbook_collector(item_id="script.other"),
+        )
+
+        timeline = data["causal_timeline"]
+        demoted = [entry for entry in timeline["entries"] if entry["kind"] == "LOGBOOK_ENTRY"]
+        assert len(demoted) == 1
+        assert demoted[0]["causality"] == "UNPROVEN_TEMPORAL_ADJACENCY"
+        assert demoted[0]["missing_link_reason"] == "NO_SHARED_PRODUCER_KEY"
+
+    @pytest.mark.asyncio
+    async def test_if_none_match_short_circuits_downstream_reads(self, mock_mcp, ha_url, ha_token):
+        endpoints = []
+        first = await self._run(
+            mock_mcp,
+            ha_url,
+            ha_token,
+            request_spy=endpoints,
+            logbook_collector=self._logbook_collector(),
+        )
+        states_before = endpoints.count("/api/states/switch.one")
+        assert states_before == 1
+
+        digest = first["evidence_digest"].split(":", 1)[1]
+        endpoints.clear()
+        second = await self._run(
+            mock_mcp,
+            ha_url,
+            ha_token,
+            request_spy=endpoints,
+            if_none_match=digest,
+        )
+
+        assert second["unchanged"] is True
+        assert second["short_circuit_scope"] == "RECORDER_ONLY"
+        assert second["skipped_reads"] == ["CURRENT_STATE", "TRACES", "LOGBOOK"]
+        assert [endpoint.split("?")[0] for endpoint in endpoints] == [
+            "/api/history/period/2026-01-01T00:00:00+00:00"
+        ]
+
+    @pytest.mark.asyncio
+    async def test_if_none_match_mismatch_returns_full_response(self, mock_mcp, ha_url, ha_token):
+        first = await self._run(mock_mcp, ha_url, ha_token)
+        digest = first["evidence_digest"].split(":", 1)[1]
+        other = "f" * 64
+        second = await self._run(mock_mcp, ha_url, ha_token, if_none_match=other)
+
+        assert "unchanged" not in second
+        assert second["evidence_digest"] == first["evidence_digest"]
+        assert digest != other
+
+    @pytest.mark.asyncio
+    async def test_if_none_match_invalid_is_typed_before_io(self, mock_mcp, ha_url, ha_token):
+        endpoints = []
+        data = await self._run(
+            mock_mcp, ha_url, ha_token, request_spy=endpoints, if_none_match="nothex"
+        )
+
+        assert data["success"] is False
+        assert data["error"]["code"] == "INVALID_IF_NONE_MATCH"
+        assert endpoints == []
+
+    @pytest.mark.asyncio
+    async def test_cursor_rejects_if_none_match(self, mock_mcp, ha_url, ha_token):
+        first = await self._run(mock_mcp, ha_url, ha_token, limit=1)
+        data = await self._run(
+            mock_mcp,
+            ha_url,
+            ha_token,
+            if_none_match="a" * 64,
+            cursor=first["continuation"]["next_cursor"],
+        )
+
+        assert data["success"] is False
+        assert data["error"]["code"] == "INVALID_ARGUMENTS"
+
+    @pytest.mark.asyncio
+    async def test_joined_digest_moves_with_trace_content_only_change(
+        self, mock_mcp, ha_url, ha_token
+    ):
+        holder = {"digest": "sha256:aaa111"}
+        history = self._history()
+
+        def collector(domain, item, run_id, start, end, limit, _url, _token, **kwargs):
+            return {
+                "success": True,
+                "response": {
+                    "evidence": [
+                        {
+                            "run_id": "run-1",
+                            "timestamp": {"start": "2026-01-01T01:29:00+00:00", "finish": None},
+                        }
+                    ],
+                    "requested_utc_window": {
+                        "start_utc": start.isoformat(),
+                        "end_utc": end.isoformat(),
+                    },
+                    "evidence_digest": holder["digest"],
+                },
+            }
+
+        first = await self._run(
+            mock_mcp,
+            ha_url,
+            ha_token,
+            trace_collector=collector,
+            logbook_collector=self._logbook_collector(),
+            history=history,
+            trace_items="automation.gate_open",
+        )
+        holder["digest"] = "sha256:bbb222"
+        second = await self._run(
+            mock_mcp,
+            ha_url,
+            ha_token,
+            trace_collector=collector,
+            logbook_collector=self._logbook_collector(),
+            history=history,
+            trace_items="automation.gate_open",
+        )
+
+        assert first["evidence_digest"] == second["evidence_digest"]
+        assert first["joined_evidence"]["digest"] != second["joined_evidence"]["digest"]
+        assert set(second["joined_evidence"]["scope"]) == {
+            "RECORDER",
+            "CURRENT_STATE",
+            "TRACES",
+            "LOGBOOK",
+        }
+
+    @pytest.mark.asyncio
+    async def test_continuation_reports_recorder_only_joined_scope(
+        self, mock_mcp, ha_url, ha_token
+    ):
+        first = await self._run(mock_mcp, ha_url, ha_token, limit=1)
+        second = await self._run(
+            mock_mcp,
+            ha_url,
+            ha_token,
+            limit=1,
+            cursor=first["continuation"]["next_cursor"],
+        )
+
+        assert second["joined_evidence"]["scope"] == ["RECORDER"]
+        assert second["joined_evidence"]["reason"] == "CONTINUATION_RECORDER_ONLY"
+
+    @pytest.mark.asyncio
+    async def test_logbook_entity_selection_truncates_and_counts(self, mock_mcp, ha_url, ha_token):
+        capture = []
+        entities = ",".join(f"switch.entity{i}" for i in range(11))
+        register_history_tools(mock_mcp, ha_url, ha_token)
+        history = [
+            [
+                {
+                    "entity_id": "switch.entity0",
+                    "state": "on",
+                    "last_changed": "2026-01-01T01:30:00+00:00",
+                }
+            ]
+        ]
+        with (
+            patch(
+                "tools.history.make_ha_request",
+                side_effect=_history_and_states(history),
+            ),
+            patch(
+                "tools.logbook_evidence.collect_logbook_entity_events",
+                side_effect=self._logbook_collector(capture=capture),
+            ),
+        ):
+            data = json.loads(
+                await mock_mcp._tools["get_recent_state_changes"](
+                    entity_ids=entities,
+                    start_utc=self.START,
+                    end_utc=self.END,
+                )
+            )
+
+        assert len(capture[0]) == 10
+        logbook = data["logbook_evidence"][0]
+        assert logbook["entities_truncated"] == 1
+        assert logbook["status"] == "LOGBOOK_PARTIAL"
+
+    @pytest.mark.asyncio
+    async def test_oversized_context_id_is_counted_and_row_survives(
+        self, mock_mcp, ha_url, ha_token
+    ):
+        data = await self._run(
+            mock_mcp,
+            ha_url,
+            ha_token,
+            history=self._history(oversized_context=True),
+            trace_collector=self._trace_collector(),
+        )
+
+        assert data["recorder_qualification"]["row_kinds"]["malformed_context"] == 1
+        timeline = data["causal_timeline"]
+        assert timeline["positive_links"] == 0
+        assert all(
+            entry["causality"] != "CONFIRMED_BY_SHARED_CONTEXT_ID" for entry in timeline["entries"]
+        )
