@@ -571,6 +571,8 @@ def test_out_of_range_offsets_are_rejected(offset: str) -> None:
     [
         'payload {"token": "secret-value-123", "note": "ok"} trailing',
         'payload {"token": "secret-\\"value-123\\"", "note": "ok"} trailing',
+        'payload {"data": "{\\"token\\": \\"secret-value-123\\", \\"note\\": \\"ok\\"}"} trailing',
+        'outer {\\"api_key\\": \\"secret-value-123\\", \\"note\\": \\"ok\\"} trailing',
     ],
 )
 def test_credentials_embedded_in_json_messages_are_redacted(message: str) -> None:

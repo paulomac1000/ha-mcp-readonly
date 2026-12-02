@@ -114,8 +114,10 @@ def validate_context_id(value: Any, *, strict: bool = False) -> str | None:
 
 
 _QUOTED_SECRET = re.compile(
-    r'("(?:password|passwd|token|access_token|refresh_token|api_key|apikey|'
-    r'client_secret|secret|authorization)"\s*:\s*")(?:\\.|[^"\\])*(")',
+    r'((?:\\)?"(?:password|passwd|token|access_token|refresh_token|api_key|apikey|'
+    r'client_secret|secret|authorization)(?:\\)?"\s*:\s*(?:\\)?")'
+    r'(?:\\.|[^"\\])*'
+    r'((?:\\)?")',
     re.IGNORECASE,
 )
 
@@ -124,7 +126,10 @@ def _redact_structured_secrets(value: str) -> str:
     """Redact credential-shaped fields inside serialized JSON text.
 
     The key-aware redactor only sees object keys; a message that embeds JSON as
-    a string would otherwise pass a quoted credential straight through.
+    a string would otherwise pass a quoted credential straight through.  Each
+    structural quote may arrive bare or escaped, so credentials inside JSON
+    that was itself serialized into an outer JSON string are covered too; the
+    value terminator accepts an optional preceding escape for the same reason.
     """
     return _QUOTED_SECRET.sub(r"\1[REDACTED]\2", value)
 
