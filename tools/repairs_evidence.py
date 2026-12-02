@@ -54,17 +54,16 @@ class _RepairsFailure(Exception):
 
 def _open_session(ha_url: str, ha_token: str) -> HaWebSocketSession:
     """Open one bounded authenticated session, sharing the caller's deadline."""
-    deadline = current_deadline_monotonic()
-    remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
-    session_deadline = (
-        SESSION_DEADLINE_S if remaining is None else min(SESSION_DEADLINE_S, remaining)
-    )
+    caller = current_deadline_monotonic()
+    local_deadline = time.monotonic() + SESSION_DEADLINE_S
+    deadline = local_deadline if caller is None else min(caller, local_deadline)
+    remaining = max(0.0, deadline - time.monotonic())
     return HaWebSocketSession.connect(
         ha_url,
         ha_token,
         limits=TransportLimits(
             command_timeout_s=COMMAND_TIMEOUT_S,
-            session_deadline_s=session_deadline,
+            session_deadline_s=remaining,
         ),
         deadline_monotonic=deadline,
     )
@@ -156,13 +155,16 @@ def collect_repairs_evidence(ha_url: str, ha_token: str) -> dict[str, Any]:
         parsed_url = urlparse(ha_url)
     except ValueError:
         return {"success": False, "error_code": "CONFIG_ERROR"}
-    if parsed_url.scheme not in {"http", "https"} or not parsed_url.netloc:
+    if parsed_url.scheme not in {"http", "https"} or parsed_url.hostname is None:
         # The shared transport's URL builder is case-sensitive and reads the
         # port eagerly, so reject both here before any socket is opened.
         return {"success": False, "error_code": "CONFIG_ERROR"}
     try:
-        parsed_url.port
+        port = parsed_url.port
     except ValueError:
+        return {"success": False, "error_code": "CONFIG_ERROR"}
+    authority = parsed_url.netloc.rsplit("@", 1)[-1]
+    if port is None and authority.endswith(":"):
         return {"success": False, "error_code": "CONFIG_ERROR"}
     session: HaWebSocketSession | None = None
     try:

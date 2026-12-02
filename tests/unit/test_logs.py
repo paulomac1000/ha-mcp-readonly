@@ -1223,7 +1223,8 @@ class TestOwnerScopedReceipt:
 
         receipt = result["owner_receipt"]
         assert receipt["owner_scope"] == "climate"
-        assert receipt["owner_outcome"] == "OWNER_WINDOW_NO_ERRORS"
+        assert receipt["owner_outcome"] == "OWNER_NO_ERRORS_OBSERVED_UNVERIFIED"
+        assert receipt["owner_clean_claim"] == "UNVERIFIED"
         assert receipt["owner_raw_level_counts"] == {"ERROR": 0, "WARNING": 0}
         assert receipt["global_critical_startup_errors_present"] is True
         assert receipt["global_critical_error_count"] == 1
@@ -1262,7 +1263,10 @@ class TestOwnerScopedReceipt:
         result = json.loads(mock_mcp._tools["analyze_log_errors"](owner_component="climate"))
 
         receipt = result["owner_receipt"]
-        assert receipt["owner_outcome"] == "OWNER_WINDOW_NO_ERRORS"
+        # Without a boot marker the window is unverified: zero owner errors may
+        # be reported as an observation, never as a verified clean claim.
+        assert receipt["owner_outcome"] == "OWNER_NO_ERRORS_OBSERVED_UNVERIFIED"
+        assert receipt["owner_clean_claim"] == "UNVERIFIED"
         assert receipt["global_critical_startup_errors_present"] is None
         assert receipt["reason"] == "START_MARKER_MISSING"
 
@@ -1547,7 +1551,8 @@ class TestOwnerCleanGate:
             "owner_receipt"
         ]
 
-        assert receipt["owner_outcome"] == "OWNER_WINDOW_NO_ERRORS"
+        assert receipt["owner_outcome"] == "OWNER_NO_ERRORS_OBSERVED_UNVERIFIED"
+        assert receipt["owner_clean_claim"] == "UNVERIFIED"
         assert receipt["clean_claim"] == "UNVERIFIED"
         assert "TIME_BASIS_UNKNOWN" in receipt["clean_claim_reasons"]
 
@@ -1570,6 +1575,9 @@ class TestOwnerCleanGate:
 
         assert receipt["clean_claim"] == "VERIFIED"
         assert receipt["clean_claim_reasons"] == []
+        # The owner outcome and the clean claim must agree in the positive case.
+        assert receipt["owner_outcome"] == "OWNER_WINDOW_NO_ERRORS"
+        assert receipt["owner_clean_claim"] == "VERIFIED_FOR_COVERED_WINDOW"
 
     def test_stale_source_with_newer_query_blocks_clean_claim(
         self, mock_mcp, config_path, mock_log_lines

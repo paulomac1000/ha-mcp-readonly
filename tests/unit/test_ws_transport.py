@@ -1,6 +1,7 @@
 """Tests for the bounded authenticated Home Assistant WebSocket transport."""
 
 import json
+import logging
 import socket
 import time
 from collections.abc import Iterator
@@ -9,7 +10,7 @@ from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
-from websockets.exceptions import ConnectionClosedError
+from websockets.exceptions import ConnectionClosedError, ConnectionClosedOK
 from websockets.frames import Close, CloseCode
 
 from tools.ws_transport import (
@@ -364,8 +365,32 @@ class TestConnectDestination:
         # The auth frame carries the token: raw frame logging must be off.
         frame_logger = ws_connect.call_args.kwargs["logger"]
         assert frame_logger is not None
-        assert frame_logger.disabled is True
-        assert frame_logger.propagate is False
+        # Frame suppression must survive an application that sets DEBUG, and
+        # INFO/ERROR must still reach a real application handler.
+        frame_logger.setLevel(logging.DEBUG)
+        records: list[logging.LogRecord] = []
+
+        class _Collect(logging.Handler):
+            def emit(self, record: logging.LogRecord) -> None:
+                records.append(record)
+
+        collector = _Collect()
+        root = logging.getLogger()
+        previous = root.level
+        root.setLevel(logging.DEBUG)
+        root.addHandler(collector)
+        try:
+            frame_logger.debug('> TEXT \'{"type": "auth", "access_token": "dummy"}\'')
+            frame_logger.error("internal transport error")
+            frame_logger.info("connected")
+        finally:
+            root.removeHandler(collector)
+            root.setLevel(previous)
+
+        messages = [record.getMessage() for record in records]
+        assert not any("access_token" in message for message in messages)
+        assert "internal transport error" in messages
+        assert "connected" in messages
 
     def test_private_cleartext_host_keeps_original_authority_on_a_pinned_socket(self) -> None:
         connection = FakeConnection(list(AUTH_OK_SESSION))
@@ -849,3 +874,58 @@ class TestOversizedClassification:
         with pytest.raises(WebSocketTransportError) as caught:
             session.request("trace/list")
         assert not isinstance(caught.value, WebSocketOversizedError)
+
+
+class TestSendErrorMapping:
+    """Both send paths map send-side failures onto the classified hierarchy."""
+
+    def _message(self, side_effect: Exception, *, with_socket: bool = False) -> str:
+        connection = FakeConnection(list(AUTH_OK_SESSION))
+        if with_socket:
+            connection.socket = _fake_socket()  # type: ignore[attr-defined]
+        with patch("tools.ws_transport.socket.socket", return_value=_fake_socket()):
+            session = HaWebSocketSession(connection, access_token="synthetic-admin-token")
+        # Fail only the frame under test, after the auth handshake succeeded.
+        session._connection.send = lambda raw: (_ for _ in ()).throw(side_effect)  # type: ignore[method-assign]  # noqa: SLF001
+        try:
+            session._send_json({"type": "ping"}, time.monotonic() + 5)  # noqa: SLF001
+        except Exception as exc:  # noqa: BLE001
+            return type(exc).__name__
+        raise AssertionError("send did not fail")
+
+    @pytest.mark.parametrize("with_socket", [False, True])
+    @pytest.mark.parametrize(
+        "closure",
+        [ConnectionClosedError(None, None), ConnectionClosedOK(None, None)],
+    )
+    def test_plain_closure_is_a_transport_failure(
+        self, with_socket: bool, closure: Exception
+    ) -> None:
+        assert self._message(closure, with_socket=with_socket) == "WebSocketTransportError"
+
+    def test_closed_socket_before_timeout_setup_is_a_transport_failure(self) -> None:
+        connection = FakeConnection(list(AUTH_OK_SESSION))
+        with patch("tools.ws_transport.socket.socket", return_value=_fake_socket()):
+            session = HaWebSocketSession(connection, access_token="synthetic-admin-token")
+        # Break the socket only after the auth handshake succeeded.
+        sock = _fake_socket()
+        sock.settimeout.side_effect = OSError(9, "Bad file descriptor")
+        connection.socket = sock  # type: ignore[attr-defined]
+        try:
+            session._send_json({"type": "ping"}, time.monotonic() + 5)  # noqa: SLF001
+        except Exception as exc:  # noqa: BLE001
+            assert type(exc).__name__ == "WebSocketTransportError"
+        else:  # pragma: no cover - the send must fail
+            raise AssertionError("send did not fail")
+
+    @pytest.mark.parametrize("with_socket", [False, True])
+    def test_wrapped_timeout_is_a_deadline_failure(self, with_socket: bool) -> None:
+        error = ConnectionClosedError(None, None)
+        error.__cause__ = TimeoutError("slow")
+        assert self._message(error, with_socket=with_socket) == "WebSocketDeadlineError"
+
+    @pytest.mark.parametrize("with_socket", [False, True])
+    def test_bare_timeout_is_a_deadline_failure(self, with_socket: bool) -> None:
+        assert (
+            self._message(TimeoutError("slow"), with_socket=with_socket) == "WebSocketDeadlineError"
+        )

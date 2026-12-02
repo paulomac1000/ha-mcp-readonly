@@ -18,8 +18,7 @@
         "ignored": false,
         "is_fixable": false,
         "translation_key": "country_not_configured",
-        "translation_placeholders_present": false,
-        "issue_data_present": false
+        "translation_placeholders": null
       }
     ]
   }
