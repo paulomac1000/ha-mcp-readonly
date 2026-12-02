@@ -9,12 +9,6 @@ from unittest.mock import patch
 import pytest
 
 from tools import logbook_evidence as logbook
-from tools.ws_transport import (
-    WebSocketAuthError,
-    WebSocketOversizedError,
-    WebSocketRemoteError,
-    WebSocketTransportError,
-)
 
 CONTEXT = "01J8ZQ6N8K7Y3M2V4R5T6W7X8Y"  # 26-char Crockford base32 ULID
 WINDOW = ("2026-12-01T00:00:00+00:00", "2026-12-01T01:00:00+00:00")
@@ -335,26 +329,25 @@ def test_free_form_event_times_are_excluded() -> None:
     assert result["evidence"]["excluded_entries"] == 1
 
 
-def test_messages_are_bounded_and_sanitized() -> None:
-    long_secret = "password=" + "s" * 400
-    session = FakeSession([_entry(message=long_secret, extra={"secret": "do-not-return"})])
+def test_message_field_is_omitted_entirely() -> None:
+    session = FakeSession([_entry(message="x" * 5000)])
 
     result = _run(logbook.collect_logbook_entity_events, session, *WINDOW, ["switch.desk"])
 
     entry = result["evidence"]["entries"][0]
-    assert len(entry["message"]) <= logbook.MAX_MESSAGE_CHARS
-    assert "s" * 100 not in entry["message"]
-    assert "do-not-return" not in json.dumps(result)
-    assert "icon" not in entry
+    assert "message" not in entry
 
 
 @pytest.mark.parametrize(
     ("error", "code"),
     [
-        (WebSocketAuthError("denied"), "LOGBOOK_UNAUTHORIZED"),
-        (WebSocketRemoteError("unauthorized", "no"), "LOGBOOK_UNAUTHORIZED"),
-        (WebSocketOversizedError("big"), "LOGBOOK_OVERSIZED"),
-        (WebSocketTransportError("down"), "LOGBOOK_UNAVAILABLE"),
+        (logbook.WebSocketAuthError("denied"), "LOGBOOK_UNAUTHORIZED"),
+        (logbook.WebSocketDeadlineError("slow"), "LOGBOOK_DEADLINE_EXCEEDED"),
+        (logbook.WebSocketOversizedError("big"), "LOGBOOK_OVERSIZED"),
+        (logbook.WebSocketRemoteError("boom", 32000), "LOGBOOK_UNAVAILABLE"),
+        (logbook.WebSocketProtocolError("bad"), "LOGBOOK_MALFORMED"),
+        (logbook.WebSocketTransportError("drop"), "LOGBOOK_UNAVAILABLE"),
+        (logbook._LogbookFailure("LOGBOOK_MALFORMED", "bad entry"), "LOGBOOK_MALFORMED"),
     ],
 )
 def test_transport_failures_are_typed_and_close_once(error: Exception, code: str) -> None:
@@ -405,7 +398,9 @@ class TestRecordedLogbookCassette:
         assert entry["domain"] == "automation"
         assert entry["item_id"] == "qual47_probe"
         assert entry["run_id"].startswith("run")
-        assert "triggered by event" in entry["message"]
+        assert "message" not in entry
+        assert entry["entity_id"] == "automation.qual47_probe"
+        assert entry["context_echo"] in {"CONFIRMED", "ABSENT"}
         assert cassette["recording_provenance"]["ha_version"] == "2026.11.3"
         assert cassette["recording_provenance"]["timestamp_type"] in {"int", "float"}
         assert cassette["recording_provenance"]["payload_shape"].startswith("upstream result list")
@@ -566,24 +561,33 @@ def test_out_of_range_offsets_are_rejected(offset: str) -> None:
     assert result["evidence"]["entries"] == []
 
 
-@pytest.mark.parametrize(
-    "message",
-    [
-        'payload {"token": "secret-value-123", "note": "ok"} trailing',
-        'payload {"token": "secret-\\"value-123\\"", "note": "ok"} trailing',
-        'payload {"data": "{\\"token\\": \\"secret-value-123\\", \\"note\\": \\"ok\\"}"} trailing',
-        'outer {\\"api_key\\": \\"secret-value-123\\", \\"note\\": \\"ok\\"} trailing',
-    ],
-)
-def test_credentials_embedded_in_json_messages_are_redacted(message: str) -> None:
+def test_free_form_fields_are_omitted_fail_closed() -> None:
+    """Arbitrary free-form text never leaves the collector, at any escaping depth."""
+    import json
 
-    session = FakeSession([_entry(message=message)])
+    deep = json.dumps({"data": json.dumps({"data": json.dumps({"token": "secret-deep-789"})})})
+    session = FakeSession(
+        [
+            _entry(message='plain {"token": "secret-a"}'),
+            _entry(message=deep),
+            _entry(
+                message='{"token": "one"} tail {"api_key": "secret-b"}',
+                name="secret-in-name",
+                source="secret-in-source",
+            ),
+        ]
+    )
 
     result = _run(logbook.collect_logbook_entity_events, session, *WINDOW, ["switch.desk"])
 
-    projected = result["evidence"]["entries"][0]["message"]
-    assert "secret-value-123" not in projected
-    assert "[REDACTED]" in projected
+    entries = result["evidence"]["entries"]
+    serialized = json.dumps(entries)
+    for marker in ("secret-a", "secret-deep-789", "secret-b", "secret-in-name", "secret-in-source"):
+        assert marker not in serialized
+    for entry in entries:
+        assert "message" not in entry
+        assert "name" not in entry
+        assert "source" not in entry
 
 
 def test_deeply_nested_frame_is_a_typed_failure_and_closes_once() -> None:

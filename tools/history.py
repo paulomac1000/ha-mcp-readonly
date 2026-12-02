@@ -712,7 +712,7 @@ def _join_logbook_evidence(
     ha_token: str,
     start_time: datetime,
     end_time: datetime,
-) -> tuple[list[dict[str, Any]], bool, int]:
+) -> tuple[list[dict[str, Any]], bool, int, dict[str, int]]:
     """Join bounded Logbook evidence for the resolved entities and window.
 
     The shared entity-scoped Logbook collector is invoked at most once with the
@@ -734,9 +734,10 @@ def _join_logbook_evidence(
         end_time: Inclusive upper bound of the timeline window.
 
     Returns:
-        The single Logbook join result, whether the join was complete, and
-        the number of collector sessions opened.
+        The Logbook join results, whether every join was complete, the number
+        of collector sessions opened, and per-context attempt statistics.
     """
+    from tools.invocation import remaining_budget_seconds
     from tools.logbook_evidence import (
         collect_logbook_context_events,
         collect_logbook_entity_events,
@@ -754,6 +755,13 @@ def _join_logbook_evidence(
             ],
             True,
             0,
+            {
+                "eligible": 0,
+                "attempted": 0,
+                "succeeded": 0,
+                "failed": 0,
+                "skipped_due_to_budget": 0,
+            },
         )
     selected = sorted(live_entities)[:MAX_LOGBOOK_JOIN_ENTITIES]
     truncated_count = len(live_entities) - len(selected)
@@ -781,6 +789,13 @@ def _join_logbook_evidence(
             ],
             False,
             1,
+            {
+                "eligible": 0,
+                "attempted": 0,
+                "succeeded": 0,
+                "failed": 0,
+                "skipped_due_to_budget": 0,
+            },
         )
     evidence = collected.get("evidence")
     evidence_view = evidence if isinstance(evidence, dict) else {}
@@ -824,7 +839,28 @@ def _join_logbook_evidence(
     ]
     complete = join_complete
     calls = 1
+    attempted = 0
+    succeeded = 0
+    failed = 0
+    skipped_budget = 0
+    eligible = len(trace_context_ids[:MAX_LOGBOOK_CONTEXT_QUERIES])
     for context_id in trace_context_ids[:MAX_LOGBOOK_CONTEXT_QUERIES]:
+        budget = remaining_budget_seconds()
+        if budget is not None and budget <= 0:
+            skipped_budget += 1
+            complete = False
+            results.append(
+                {
+                    "status": "LOGBOOK_SKIPPED_BUDGET",
+                    "provenance": "CONTEXT_SCOPED_QUERY",
+                    "context_id": context_id,
+                    "reason": "INVOCATION_BUDGET_EXHAUSTED",
+                    "entries": [],
+                    "excluded_entries": 0,
+                }
+            )
+            continue
+        attempted += 1
         calls += 1
         context_collected = collect_logbook_context_events(
             ha_url,
@@ -835,6 +871,7 @@ def _join_logbook_evidence(
             list(selected),
         )
         if not context_collected.get("success"):
+            failed += 1
             complete = False
             results.append(
                 {
@@ -847,6 +884,7 @@ def _join_logbook_evidence(
                 }
             )
             continue
+        succeeded += 1
         context_evidence = context_collected.get("evidence")
         context_view = context_evidence if isinstance(context_evidence, dict) else {}
         context_entries = context_view.get("entries")
@@ -872,7 +910,14 @@ def _join_logbook_evidence(
                 ).hexdigest(),
             }
         )
-    return results, complete, calls
+    stats = {
+        "eligible": eligible,
+        "attempted": attempted,
+        "succeeded": succeeded,
+        "failed": failed,
+        "skipped_due_to_budget": skipped_budget,
+    }
+    return results, complete, calls, stats
 
 
 def _build_causal_timeline(
@@ -937,28 +982,41 @@ def _build_causal_timeline(
                     "item_id": result.get("item_id"),
                     "run_id": run.get("run_id"),
                 }
-    context_query_entities: set[str] = set()
+    logbook_results = logbook_results or []
+    context_query_index: dict[tuple[str, str], list[tuple[int, int]]] = {}
     logbook_entries: list[dict[str, Any]] = []
     if logbook_results:
-        for result in logbook_results:
+        for section_index, result in enumerate(logbook_results):
             if result.get("status") not in {"LOGBOOK_COLLECTED", "LOGBOOK_PARTIAL"}:
                 # A failed join is already reported through event_classes and
                 # the logbook_evidence section; it contributes no timeline row.
                 continue
             is_context_query = result.get("provenance") == "CONTEXT_SCOPED_QUERY"
-            if is_context_query and result.get("membership") == "CONFIRMED_BY_UPSTREAM_CONTEXT_ID":
-                for entry in result.get("entries", []):
-                    if isinstance(entry, dict) and isinstance(entry.get("entity_id"), str):
-                        context_query_entities.add(entry["entity_id"])
+            confirmed_membership = (
+                is_context_query and result.get("membership") == "CONFIRMED_BY_UPSTREAM_CONTEXT_ID"
+            )
             for entry_index, entry in enumerate(result.get("entries", [])):
                 if not isinstance(entry, dict):
                     continue
                 entry_context = entry.get("context_id")
-                confirmed = (
+                entry_when = entry.get("when")
+                if (
+                    confirmed_membership
+                    and isinstance(entry.get("entity_id"), str)
+                    and isinstance(entry_when, str)
+                ):
+                    context_query_index.setdefault((entry["entity_id"], entry_when), []).append(
+                        (section_index, entry_index)
+                    )
+                direct_confirmed = (
                     isinstance(entry_context, str)
                     and entry_context in context_index
                     and not _identity_conflict(entry, context_index[entry_context])
                 )
+                if is_context_query:
+                    evidence_ref = f"logbook_evidence[{section_index}].entries[{entry_index}]"
+                else:
+                    evidence_ref = f"logbook_evidence[{section_index}].entries[{entry_index}]"
                 logbook_entries.append(
                     {
                         "kind": "LOGBOOK_ENTRY",
@@ -967,55 +1025,101 @@ def _build_causal_timeline(
                         "item_id": entry.get("item_id"),
                         "run_id": entry.get("run_id"),
                         "context_id": entry_context if isinstance(entry_context, str) else None,
-                        "source": entry.get("source"),
-                        "at_utc": entry.get("when"),
+                        "at_utc": entry_when,
                         "causality": (
                             "CONFIRMED_BY_UPSTREAM_CONTEXT_ID"
-                            if confirmed
-                            else "UNPROVEN_TEMPORAL_ADJACENCY"
+                            if direct_confirmed
+                            else (
+                                "QUALIFIED_CONTEXT_QUERY_SCOPE"
+                                if is_context_query
+                                else "UNPROVEN_TEMPORAL_ADJACENCY"
+                            )
                         ),
-                        "missing_link_reason": None if confirmed else "NO_SHARED_PRODUCER_KEY",
-                        "evidence_ref": f"logbook_evidence.entries[{entry_index}]",
+                        "missing_link_reason": None
+                        if direct_confirmed
+                        else (
+                            "NO_ECHOED_CONTEXT_ID" if is_context_query else "NO_SHARED_PRODUCER_KEY"
+                        ),
+                        "evidence_ref": evidence_ref,
+                        "_link": (
+                            "SHARED"
+                            if direct_confirmed
+                            else ("QUERY" if is_context_query else None)
+                        ),
                     }
                 )
     positive_links = 0
-    # Trace links are the scarce evidence this section exists for, so they keep
-    # their slots before state rows fill the remaining budget. State values are
-    # never copied: the row reference already resolves them inside the bounded
-    # page budget.
-    state_entries: list[dict[str, Any]] = []
+    shared_state: list[dict[str, Any]] = []
+    query_state: list[dict[str, Any]] = []
+    adjacency_state: list[dict[str, Any]] = []
     for index, change in enumerate(changes_list):
         change_context = change.get("context_id")
         matched = context_index.get(change_context) if isinstance(change_context, str) else None
         shared_confirmed = matched is not None and not _identity_conflict(change, matched)
         link_ref: str | None = None
+        link_class: str | None = None
+        missing_reason: str | None = None
         if shared_confirmed and matched is not None:
             link_ref = f"{matched['trace_ref']}+changes[{index}]"
+            link_class = "SHARED"
             positive_links += 1
-        context_query_hit = link_ref is None and change.get("entity_id") in context_query_entities
-        if context_query_hit:
-            link_ref = "logbook_evidence[CONTEXT_SCOPED_QUERY]"
-            positive_links += 1
-        confirmed = shared_confirmed
-        state_entries.append(
-            {
-                "kind": "STATE_CHANGE",
-                "entity_id": change.get("entity_id"),
-                "context_id": change_context if isinstance(change_context, str) else None,
-                "at_utc": change.get("utc_timestamp"),
-                "causality": (
-                    "CONFIRMED_BY_SHARED_CONTEXT_ID"
-                    if confirmed
-                    else (
-                        "CONFIRMED_BY_LOGBOOK_CONTEXT_QUERY"
-                        if context_query_hit
-                        else "UNPROVEN_TEMPORAL_ADJACENCY"
-                    )
-                ),
-                "missing_link_reason": None if confirmed else "NO_SHARED_PRODUCER_KEY",
-                "evidence_ref": link_ref or f"changes[{index}]",
-            }
-        )
+        else:
+            row_entity = change.get("entity_id")
+            row_stamp = change.get("utc_timestamp")
+            candidates = (
+                context_query_index.get((row_entity, row_stamp), [])
+                if isinstance(row_entity, str) and isinstance(row_stamp, str)
+                else []
+            )
+            row_context = change_context if isinstance(change_context, str) else None
+            section_context = (
+                logbook_results[candidates[0][0]].get("context_id") if candidates else None
+            )
+            section_context = (
+                logbook_results[candidates[0][0]].get("context_id")
+                if len(candidates) == 1
+                else None
+            )
+            conflict = (
+                row_context is not None
+                and len(candidates) == 1
+                and section_context is not None
+                and row_context != section_context
+            )
+            if len(candidates) == 1 and not conflict:
+                section_i, entry_i = candidates[0]
+                link_ref = f"logbook_evidence[{section_i}].entries[{entry_i}]+changes[{index}]"
+                link_class = "QUERY"
+                positive_links += 1
+            elif len(candidates) > 1:
+                missing_reason = "AMBIGUOUS_CONTEXT_QUERY_MATCH"
+            elif conflict:
+                missing_reason = "CONTEXT_IDENTITY_CONFLICT"
+        row = {
+            "kind": "STATE_CHANGE",
+            "entity_id": change.get("entity_id"),
+            "context_id": change_context if isinstance(change_context, str) else None,
+            "at_utc": change.get("utc_timestamp"),
+            "causality": (
+                "CONFIRMED_BY_SHARED_CONTEXT_ID"
+                if link_class == "SHARED"
+                else (
+                    "CONFIRMED_BY_LOGBOOK_CONTEXT_QUERY"
+                    if link_class == "QUERY"
+                    else "UNPROVEN_TEMPORAL_ADJACENCY"
+                )
+            ),
+            "missing_link_reason": (
+                None if link_class else (missing_reason or "NO_SHARED_PRODUCER_KEY")
+            ),
+            "evidence_ref": link_ref or f"changes[{index}]",
+        }
+        if link_class == "SHARED":
+            shared_state.append(row)
+        elif link_class == "QUERY":
+            query_state.append(row)
+        else:
+            adjacency_state.append(row)
     markers = [entry for entry in trace_entries if entry["kind"] != "TRACE_RUN"][
         :MAX_CAUSAL_TRACE_ENTRIES
     ]
@@ -1024,21 +1128,33 @@ def _build_causal_timeline(
     ]
     trace_budget = markers + runs
     remaining = max(0, MAX_CAUSAL_TIMELINE_ENTRIES - len(trace_budget))
-    confirmed_entries = [
-        entry
-        for entry in logbook_entries + state_entries
-        if entry["causality"].startswith("CONFIRMED_BY")
-    ]
-    remaining_after_confirmed = max(0, remaining - len(confirmed_entries))
-    adjacency_entries = [
-        entry
-        for entry in logbook_entries + state_entries
-        if not entry["causality"].startswith("CONFIRMED_BY")
-    ][:remaining_after_confirmed]
-    entries = trace_budget + confirmed_entries + adjacency_entries
+    shared_pool: list[dict[str, Any]] = []
+    query_pool: list[dict[str, Any]] = []
+    adjacency_pool: list[dict[str, Any]] = []
+    for entry in logbook_entries:
+        link = entry.pop("_link", None)
+        if link == "SHARED":
+            shared_pool.append(entry)
+        elif link == "QUERY":
+            query_pool.append(entry)
+        else:
+            adjacency_pool.append(entry)
+    confirmed_shared = shared_state + shared_pool
+    confirmed_query = query_state + query_pool
+    adjacency_entries = adjacency_state + adjacency_pool
+    shared_kept = confirmed_shared[:remaining]
+    query_kept = confirmed_query[: max(0, remaining - len(shared_kept))]
+    adjacency_kept = adjacency_entries[: max(0, remaining - len(shared_kept) - len(query_kept))]
+    entries = trace_budget + shared_kept + query_kept + adjacency_kept
     entries.sort(key=lambda entry: (entry["at_utc"] is None, entry["at_utc"] or ""))
     bounded = entries
-    projected = len(trace_entries) + len(logbook_entries) + len(state_entries)
+    projected = (
+        len(trace_entries)
+        + len(logbook_entries)
+        + len(shared_state)
+        + len(query_state)
+        + len(adjacency_state)
+    )
     return {
         "schema": "ha-causal-timeline/v1",
         "status": "NOT_REQUESTED"
@@ -1381,20 +1497,23 @@ def _do_get_recent_state_changes(
                 if identity == previous_identity
                 else ("baseline" if prev_state is None else "transition")
             )
-            changes_list.append(
-                {
-                    "timestamp": state.get("last_changed"),
-                    "utc_timestamp": ts.isoformat(),
-                    "source_timestamp": state.get("last_changed"),
-                    "entity_id": entity_id,
-                    "to_state": to_state,
-                    "from_state": prev_state,
-                    "user_id": state.get("context", {}).get("user_id"),
-                    "context_id": row_context_id,
-                    "row_kind": row_kind,
-                    "original_index": original_index,
-                }
-            )
+            projected_row = {
+                "timestamp": state.get("last_changed"),
+                "utc_timestamp": ts.isoformat(),
+                "source_timestamp": state.get("last_changed"),
+                "entity_id": entity_id,
+                "to_state": to_state,
+                "from_state": prev_state,
+                "user_id": state.get("context", {}).get("user_id"),
+                "row_kind": row_kind,
+                "original_index": original_index,
+            }
+            if row_context_id is not None:
+                # Emit the producer context key only when the backend actually
+                # returned one, so the cursor digest input for context-less
+                # upstream rows stays byte-identical to earlier revisions.
+                projected_row["context_id"] = row_context_id
+            changes_list.append(projected_row)
             original_index += 1
             entity_counts[entity_id] += 1
             row_kinds[row_kind] += 1
@@ -1421,9 +1540,10 @@ def _do_get_recent_state_changes(
         )
 
     covered = sorted(item["utc_timestamp"] for item in changes_list)
+    digest_selection = sorted(selected_entities) if selected_entities else sorted(observed_entities)
     evidence = json.dumps(
         {
-            "entity_ids": sorted(observed_entities),
+            "entity_ids": digest_selection,
             "domains": list(domain_list),
             "requested": [start_time.isoformat(), end_time.isoformat()],
             "earliest_by_entity": {
@@ -1570,18 +1690,11 @@ def _do_get_recent_state_changes(
         "truncation": ("ROW_LIMIT_REACHED" if len(changes_list) >= MAX_HISTORY_EVENTS else "NONE"),
     }
 
-    if parsed_traces is not None and cursor is None:
-        trace_results, traces_complete, trace_calls = _join_automation_traces(
-            parsed_traces, ha_url, ha_token, start_time, end_time
-        )
-        automation_trace_status = "COLLECTED" if traces_complete else "PARTIAL"
-    else:
-        trace_results = []
-        trace_calls = 0
-        automation_trace_status = "NOT_QUERIED" if parsed_traces is not None else "NOT_REQUESTED"
-
     from tools.invocation import remaining_budget_seconds
 
+    # The invocation budget gates the WebSocket joins before any of them is
+    # dispatched: once the kernel deadline is spent, no further backend
+    # commands are opened.
     remaining_budget = remaining_budget_seconds()
     if remaining_budget is not None and remaining_budget <= 0:
         return _error_response(
@@ -1591,6 +1704,16 @@ def _do_get_recent_state_changes(
                 "retryable": False,
             }
         )
+    if parsed_traces is not None and cursor is None:
+        trace_results, traces_complete, trace_calls = _join_automation_traces(
+            parsed_traces, ha_url, ha_token, start_time, end_time
+        )
+        automation_trace_status = "COLLECTED" if traces_complete else "PARTIAL"
+    else:
+        trace_results = []
+        trace_calls = 0
+        automation_trace_status = "NOT_QUERIED" if parsed_traces is not None else "NOT_REQUESTED"
+    remaining_budget = remaining_budget_seconds()
     trace_context_ids: tuple[str, ...] = ()
     if cursor is None:
         seen_contexts: set[str] = set()
@@ -1606,13 +1729,29 @@ def _do_get_recent_state_changes(
                     seen_contexts.add(run_context)
                     context_list.append(run_context)
         trace_context_ids = tuple(context_list)
-        logbook_results, logbook_complete, logbook_calls = _join_logbook_evidence(
+        (
+            logbook_results,
+            logbook_complete,
+            logbook_calls,
+            logbook_context_stats,
+        ) = _join_logbook_evidence(
             live_entities, trace_context_ids, ha_url, ha_token, start_time, end_time
         )
-        logbook_status = logbook_results[0].get("status", "LOGBOOK_UNAVAILABLE")
+        statuses = {str(result.get("status")) for result in logbook_results}
+        if statuses <= {"LOGBOOK_COLLECTED", "NOT_QUERIED"}:
+            logbook_status = (
+                "LOGBOOK_COLLECTED" if "LOGBOOK_COLLECTED" in statuses else "NOT_QUERIED"
+            )
+        elif statuses & {"LOGBOOK_COLLECTED", "LOGBOOK_PARTIAL"}:
+            logbook_status = "LOGBOOK_PARTIAL"
+        elif "LOGBOOK_SKIPPED_BUDGET" in statuses:
+            logbook_status = "LOGBOOK_SKIPPED_BUDGET"
+        else:
+            logbook_status = "LOGBOOK_UNAVAILABLE"
     else:
         logbook_results = []
         logbook_calls = 0
+        logbook_context_stats = {}
         logbook_status = "NOT_QUERIED"
 
     def _projection_bytes() -> int:
@@ -1761,6 +1900,7 @@ def _do_get_recent_state_changes(
                 "ws_backend_commands_reason": (
                     "SESSION_AND_COMMAND_COUNTS_ARE_OWNED_BY_THE_SHARED_COLLECTORS"
                 ),
+                "logbook_context_queries": logbook_context_stats,
                 "invocation_budget_gate": "CHECKED_BEFORE_WS_JOINS",
                 "remaining_budget_seconds": (
                     round(remaining_budget, 3) if remaining_budget is not None else None
