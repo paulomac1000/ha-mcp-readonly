@@ -48,7 +48,7 @@ jobs:
         id: upload-sarif
         if: always() && hashFiles('semgrep.sarif') != ''
         continue-on-error: true
-        uses: github/codeql-action/upload-sarif@411bbbe57033eedfc1a82d68c01345aa96c737d7  # v4
+        uses: github/codeql-action/upload-sarif@6d2038c23dffed033a5414c7c13f93583633c18b  # v4
         with:
           sarif_file: semgrep.sarif
           category: semgrep-full
