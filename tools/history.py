@@ -892,17 +892,18 @@ def _join_logbook_evidence(
         context_excluded = context_view.get("excluded_entries")
         context_excluded_count = context_excluded if isinstance(context_excluded, int) else 0
         membership_label = context_view.get("context_membership")
-        confirmed_flag = membership_label == "CONFIRMED_BY_UPSTREAM_CONTEXT_ID"
-        if not confirmed_flag or not context_rows:
+        if not context_rows or membership_label not in {
+            "CONFIRMED_BY_UPSTREAM_CONTEXT_ID",
+            "PARTIAL_UPSTREAM_CONTEXT_ECHO",
+            "QUALIFIED_BY_REQUEST_SCOPE",
+        }:
             complete = False
         results.append(
             {
-                "status": "LOGBOOK_COLLECTED"
-                if confirmed_flag and context_rows
-                else "LOGBOOK_PARTIAL",
+                "status": "LOGBOOK_COLLECTED" if context_rows else "LOGBOOK_PARTIAL",
                 "provenance": "CONTEXT_SCOPED_QUERY",
                 "context_id": context_id,
-                "membership": "CONFIRMED_BY_UPSTREAM_CONTEXT_ID" if confirmed_flag else "NO_ECHO",
+                "membership": membership_label or "NO_ENTRIES",
                 "entries": context_rows,
                 "excluded_entries": context_excluded_count,
                 "content_digest": hashlib.sha256(
@@ -947,6 +948,7 @@ def _build_causal_timeline(
     """
     trace_entries: list[dict[str, Any]] = []
     context_index: dict[str, dict[str, Any] | str] = {}
+    run_identities_by_context: dict[str, list[dict[str, Any]]] = {}
     for position, result in enumerate(trace_results):
         if result.get("status") not in {"TRACE_COLLECTED", "TRACE_PARTIAL"}:
             trace_entries.append(
@@ -977,21 +979,26 @@ def _build_causal_timeline(
             )
             run_context = run.get("context_id")
             if isinstance(run_context, str) and run_context:
+                run_context_key = run_context.upper()
+            else:
+                run_context_key = None
+            if run_context_key:
                 identity = {
                     "trace_ref": f"automation_traces[{position}]",
                     "item_id": result.get("item_id"),
                     "run_id": run.get("run_id"),
                 }
-                previous = context_index.get(run_context)
+                previous = context_index.get(run_context_key)
+                run_identities_by_context.setdefault(run_context_key, []).append(identity)
                 if previous is None:
-                    context_index[run_context] = identity
+                    context_index[run_context_key] = identity
                 elif isinstance(previous, str) or (
                     previous.get("item_id") != identity.get("item_id")
                     or previous.get("run_id") != identity.get("run_id")
                 ):
                     # One context id claimed by disagreeing run identities is
                     # ambiguous: no correlation path may pick the first one.
-                    context_index[run_context] = "AMBIGUOUS_CONTEXT_RUN"
+                    context_index[run_context_key] = "AMBIGUOUS_CONTEXT_RUN"
     logbook_results = logbook_results or []
     context_query_index: dict[tuple[str, str], list[tuple[int, int]]] = {}
     conflicting_query_keys: set[tuple[str, str]] = set()
@@ -1003,9 +1010,15 @@ def _build_causal_timeline(
                 # the logbook_evidence section; it contributes no timeline row.
                 continue
             is_context_query = result.get("provenance") == "CONTEXT_SCOPED_QUERY"
-            confirmed_membership = (
-                is_context_query and result.get("membership") == "CONFIRMED_BY_UPSTREAM_CONTEXT_ID"
-            )
+            # Context-scoped queries filter by context server-side, so a
+            # retained state observation is qualified by the request scope even
+            # when the humanified row does not echo the context id; batch
+            # labels never widen an individual row beyond that scope.
+            qualified_scope = is_context_query and result.get("membership") in {
+                "CONFIRMED_BY_UPSTREAM_CONTEXT_ID",
+                "PARTIAL_UPSTREAM_CONTEXT_ECHO",
+                "QUALIFIED_BY_REQUEST_SCOPE",
+            }
             for entry_index, entry in enumerate(result.get("entries", [])):
                 if not isinstance(entry, dict):
                     continue
@@ -1015,16 +1028,30 @@ def _build_causal_timeline(
                 # the direct path is excluded from every other correlation
                 # path, including the context-query fallback.
                 indexed_identity = (
-                    context_index.get(entry_context) if isinstance(entry_context, str) else None
+                    context_index.get(entry_context.upper())
+                    if isinstance(entry_context, str)
+                    else None
                 )
                 identity_dict = indexed_identity if isinstance(indexed_identity, dict) else None
-                identity_conflict = identity_dict is not None and _identity_conflict(
-                    entry, identity_dict
-                )
+                if identity_dict is not None:
+                    identity_conflict = _identity_conflict(entry, identity_dict)
+                elif entry_context is None:
+                    # No echoed context: the row may only qualify when it does
+                    # not contradict the joined run identity of the queried
+                    # context itself.
+                    queried_context = result.get("context_id")
+                    run_candidates = (
+                        run_identities_by_context.get(queried_context, [])
+                        if isinstance(queried_context, str)
+                        else []
+                    )
+                    identity_conflict = any(_identity_conflict(entry, v) for v in run_candidates)
+                else:
+                    identity_conflict = False
                 identity_ambiguous = indexed_identity == "AMBIGUOUS_CONTEXT_RUN"
                 entry_entity = entry.get("entity_id")
                 eligible_for_index = (
-                    confirmed_membership
+                    qualified_scope
                     and isinstance(entry_entity, str)
                     and isinstance(entry_when, str)
                     and entry.get("record_kind") == "STATE_OBSERVATION"
@@ -1032,7 +1059,7 @@ def _build_causal_timeline(
                     and not identity_ambiguous
                 )
                 if (
-                    confirmed_membership
+                    qualified_scope
                     and isinstance(entry_entity, str)
                     and isinstance(entry_when, str)
                 ):
@@ -1095,7 +1122,9 @@ def _build_causal_timeline(
     adjacency_state: list[dict[str, Any]] = []
     for index, change in enumerate(changes_list):
         change_context = change.get("context_id")
-        matched = context_index.get(change_context) if isinstance(change_context, str) else None
+        matched = (
+            context_index.get(change_context.upper()) if isinstance(change_context, str) else None
+        )
         matched_identity = matched if isinstance(matched, dict) else None
         shared_confirmed = matched_identity is not None and not _identity_conflict(
             change, matched_identity
@@ -1138,6 +1167,8 @@ def _build_causal_timeline(
                     missing_reason = "EVENT_RECORD_NOT_STATE_OBSERVATION"
                 elif entry_state is None or row_state is None:
                     missing_reason = "OBSERVATION_STATE_UNAVAILABLE"
+                elif entry.get("state_truncated") is True:
+                    missing_reason = "OBSERVATION_STATE_UNQUALIFIED"
                 elif entry_state != row_state:
                     missing_reason = "OBSERVATION_STATE_MISMATCH"
                 else:
@@ -1867,10 +1898,25 @@ def _do_get_recent_state_changes(
                 if isinstance(item.get("evidence_digest"), str)
             ],
             "logbook": [
-                result.get("content_digest")
+                {
+                    "digest": result.get("content_digest"),
+                    "status": result.get("status"),
+                    "provenance": result.get("provenance"),
+                    "membership": result.get("membership"),
+                }
                 for result in logbook_results
-                if isinstance(result.get("content_digest"), str)
             ],
+            "trace_items": [
+                {
+                    "domain": item.get("domain"),
+                    "item_id": item.get("item_id"),
+                    "status": item.get("status"),
+                    "evidence_digest": item.get("evidence_digest"),
+                }
+                for item in trace_results
+            ],
+            "logbook_context_queries": dict(logbook_context_stats),
+            "budget_gate": "CHECKED_BEFORE_WS_JOINS",
             "current_state": {
                 "status": current_state.get("status"),
                 "registry_status": registry_status,

@@ -602,3 +602,25 @@ def test_deeply_nested_frame_is_a_typed_failure_and_closes_once() -> None:
 
     assert result == {"success": False, "error_code": "LOGBOOK_MALFORMED"}
     assert session.close_calls == 1
+
+
+def test_recorded_state_observation_cassette_projects_structurally() -> None:
+    """The recorded context-scoped rows project to the structural shape."""
+    import json as _json
+
+    fixture = _json.load(
+        open(
+            "tests/fixtures/upstream/logbook_context_state_observation_2026.11.3.json",
+            encoding="utf-8",
+        )
+    )
+    rows = fixture["response"]["evidence"]["entries"]
+    assert rows, "cassette must carry real state observations"
+
+    for row in rows:
+        projected = logbook._project_entry(row)
+        assert projected is not None
+        assert projected["record_kind"] == "STATE_OBSERVATION"
+        assert projected["state"] == "on"
+        assert projected["when"].endswith("+00:00")
+        assert "message" not in projected and "name" not in projected

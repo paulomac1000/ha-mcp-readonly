@@ -310,7 +310,11 @@ def _project_entry(entry: Any) -> dict[str, Any] | None:
     # external event rows do not, so a bounded sanitized state plus a record
     # discriminator let a consumer qualify an observation identity without
     # importing arbitrary text.
-    state_value = _bounded_sanitized(entry.get("state"), 64)
+    raw_state = entry.get("state")
+    state_value = _bounded_sanitized(raw_state, 64)
+    state_truncated = (
+        state_value is not None and raw_state is not None and str(raw_state) != state_value
+    )
     record_kind = "STATE_OBSERVATION" if state_value else "EVENT"
     return {
         "domain": domain,
@@ -322,6 +326,7 @@ def _project_entry(entry: Any) -> dict[str, Any] | None:
         "when": _parse_when(entry.get("when")),
         "_raw_when": entry.get("when"),
         "state": state_value,
+        "state_truncated": state_truncated,
         "record_kind": record_kind,
     }
 
