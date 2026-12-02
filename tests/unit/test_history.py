@@ -2552,8 +2552,10 @@ class TestCausalContextLinks:
         )
 
         assert second["unchanged"] is True
-        assert second["short_circuit_scope"] == "RECORDER_ONLY"
-        assert second["skipped_reads"] == ["CURRENT_STATE", "TRACES", "LOGBOOK"]
+        assert second["scope"] == "RECORDER_UNCHANGED"
+        assert second["rechecked_sources"] == ["RECORDER"]
+        assert second["unrechecked_sources"] == ["CURRENT_STATE", "TRACES", "LOGBOOK"]
+        assert second["joined_verdict"] == "JOINED_UNVERIFIED"
         assert [endpoint.split("?")[0] for endpoint in endpoints] == [
             "/api/history/period/2026-01-01T00:00:00+00:00"
         ]
@@ -2719,3 +2721,227 @@ class TestCausalContextLinks:
         assert all(
             entry["causality"] != "CONFIRMED_BY_SHARED_CONTEXT_ID" for entry in timeline["entries"]
         )
+
+
+class TestContextScopedCausalQualification:
+    """Issue #53: context-scoped Logbook queries tie observations to executions."""
+
+    START = "2026-01-01T00:00:00+00:00"
+    END = "2026-01-01T02:00:00+00:00"
+    CONTEXT = "01ARZ3VekM4Fh9gJb2CmPqXd6S"
+
+    def _history(self):
+        # Recorder rows carry NO context: upstream History does not expose it.
+        return [
+            [
+                {
+                    "entity_id": "switch.one",
+                    "state": "on",
+                    "last_changed": "2026-01-01T01:30:00+00:00",
+                }
+            ]
+        ]
+
+    def _current_state(self):
+        return {
+            "entity_id": "switch.one",
+            "state": "on",
+            "last_changed": "2026-01-01T01:30:00+00:00",
+            "last_updated": "2026-01-01T01:30:00+00:00",
+            "last_reported": "2026-01-01T01:30:00+00:00",
+        }
+
+    def _trace_collector(self, context_id=CONTEXT):
+        def collector(domain, item, run_id, start, end, limit, _url, _token, **kwargs):
+            return {
+                "success": True,
+                "response": {
+                    "evidence": [
+                        {
+                            "run_id": "run-1",
+                            "timestamp": {"start": "2026-01-01T01:29:00+00:00", "finish": None},
+                            "context": {"id": context_id, "parent_id": None, "user_id": None},
+                        }
+                    ],
+                    "requested_utc_window": {
+                        "start_utc": start.isoformat(),
+                        "end_utc": end.isoformat(),
+                    },
+                    "evidence_digest": "sha256:aaa111",
+                },
+            }
+
+        return collector
+
+    def _entity_collector(self):
+        def collector(_url, _token, start_utc, end_utc, entity_ids):
+            return {
+                "success": True,
+                "evidence": {
+                    "entries": [],
+                    "excluded_entries": 0,
+                    "rejected_rows": 0,
+                    "coverage": "LOGBOOK_HUMANIFIED_EVENTS_ONLY",
+                },
+            }
+
+        return collector
+
+    def _context_collector(self, membership="CONFIRMED_BY_UPSTREAM_CONTEXT_ID", capture=None):
+        def collector(_url, _token, start_utc, end_utc, context_id, allowed_entities):
+            if capture is not None:
+                capture.append((context_id, list(allowed_entities)))
+            return {
+                "success": True,
+                "evidence": {
+                    "context_membership": membership,
+                    "entries": [
+                        {
+                            "entity_id": "switch.one",
+                            "domain": "switch",
+                            "context_id": self.CONTEXT,
+                            "when": "2026-01-01T01:30:00+00:00",
+                            "membership": membership,
+                        }
+                    ]
+                    if membership == "CONFIRMED_BY_UPSTREAM_CONTEXT_ID"
+                    else [],
+                    "excluded_entries": 0,
+                },
+            }
+
+        return collector
+
+    async def _run(self, mock_mcp, ha_url, ha_token, context_collector, **kwargs):
+        register_history_tools(mock_mcp, ha_url, ha_token)
+        with (
+            patch(
+                "tools.history.make_ha_request",
+                side_effect=_history_and_states(
+                    self._history(), current_states={"switch.one": self._current_state()}
+                ),
+            ),
+            patch(
+                "tools.traces.collect_execution_evidence",
+                side_effect=self._trace_collector(),
+            ),
+            patch(
+                "tools.logbook_evidence.collect_logbook_entity_events",
+                side_effect=self._entity_collector(),
+            ),
+            patch(
+                "tools.logbook_evidence.collect_logbook_context_events",
+                side_effect=context_collector,
+            ),
+        ):
+            return json.loads(
+                await mock_mcp._tools["get_recent_state_changes"](
+                    entity_ids="switch.one",
+                    start_utc=self.START,
+                    end_utc=self.END,
+                    trace_items="automation.gate_open",
+                    **kwargs,
+                )
+            )
+
+    @pytest.mark.asyncio
+    async def test_confirmed_context_query_ties_state_observation_to_execution(
+        self, mock_mcp, ha_url, ha_token
+    ):
+        data = await self._run(mock_mcp, ha_url, ha_token, self._context_collector())
+
+        timeline = data["causal_timeline"]
+        assert timeline["positive_links"] == 1
+        confirmed = [
+            entry
+            for entry in timeline["entries"]
+            if entry["causality"] == "CONFIRMED_BY_LOGBOOK_CONTEXT_QUERY"
+        ]
+        assert len(confirmed) == 1
+        assert confirmed[0]["entity_id"] == "switch.one"
+        assert "CONTEXT_SCOPED_QUERY" in confirmed[0]["evidence_ref"]
+        logbook_sections = [
+            section
+            for section in data["logbook_evidence"]
+            if section.get("provenance") == "CONTEXT_SCOPED_QUERY"
+        ]
+        assert len(logbook_sections) == 1
+        assert logbook_sections[0]["membership"] == "CONFIRMED_BY_UPSTREAM_CONTEXT_ID"
+
+    @pytest.mark.asyncio
+    async def test_unconfirmed_context_query_does_not_link(self, mock_mcp, ha_url, ha_token):
+        data = await self._run(
+            mock_mcp,
+            ha_url,
+            ha_token,
+            self._context_collector(membership="QUALIFIED_BY_REQUEST_SCOPE"),
+        )
+
+        timeline = data["causal_timeline"]
+        assert timeline["positive_links"] == 0
+        assert all(
+            entry["causality"] == "UNPROVEN_TEMPORAL_ADJACENCY"
+            for entry in timeline["entries"]
+            if entry["kind"] == "STATE_CHANGE"
+        )
+
+    @pytest.mark.asyncio
+    async def test_context_queries_are_bounded(self, mock_mcp, ha_url, ha_token):
+        capture = []
+        contexts = [f"01ARZ3VekM4Fh9gJb2CmPqXd{i:02d}" for i in range(6)]
+
+        def many_trace_collector(domain, item, run_id, start, end, limit, _url, _token, **kwargs):
+            return {
+                "success": True,
+                "response": {
+                    "evidence": [
+                        {
+                            "run_id": f"run-{i}",
+                            "timestamp": {"start": "2026-01-01T01:29:00+00:00", "finish": None},
+                            "context": {"id": context, "parent_id": None, "user_id": None},
+                        }
+                        for i, context in enumerate(contexts)
+                    ],
+                    "requested_utc_window": {
+                        "start_utc": start.isoformat(),
+                        "end_utc": end.isoformat(),
+                    },
+                    "evidence_digest": "sha256:aaa111",
+                },
+            }
+
+        register_history_tools(mock_mcp, ha_url, ha_token)
+        with (
+            patch(
+                "tools.history.make_ha_request",
+                side_effect=_history_and_states(
+                    self._history(), current_states={"switch.one": self._current_state()}
+                ),
+            ),
+            patch(
+                "tools.traces.collect_execution_evidence",
+                side_effect=many_trace_collector,
+            ),
+            patch(
+                "tools.logbook_evidence.collect_logbook_entity_events",
+                side_effect=self._entity_collector(),
+            ),
+            patch(
+                "tools.logbook_evidence.collect_logbook_context_events",
+                side_effect=self._context_collector(capture=capture),
+            ),
+        ):
+            data = json.loads(
+                await mock_mcp._tools["get_recent_state_changes"](
+                    entity_ids="switch.one",
+                    start_utc=self.START,
+                    end_utc=self.END,
+                    trace_items="automation.gate_open",
+                )
+            )
+
+        assert len(capture) == 5
+        queried = {context_id for context_id, _allowed in capture}
+        assert queried <= set(contexts)
+        logbook_calls = data["recorder_qualification"]["backend_calls"]["logbook_invocations"]
+        assert logbook_calls == 6

@@ -509,6 +509,7 @@ MAX_CAUSAL_TIMELINE_ENTRIES = 40
 MAX_CAUSAL_TRACE_ENTRIES = 10
 MAX_TRACE_PROJECTION_BYTES = 32768
 MAX_LOGBOOK_JOIN_ENTITIES = 10
+MAX_LOGBOOK_CONTEXT_QUERIES = 5
 MAX_CONTEXT_ID_CHARS = 128
 
 
@@ -706,6 +707,7 @@ def _join_automation_traces(
 
 def _join_logbook_evidence(
     live_entities: tuple[str, ...],
+    trace_context_ids: tuple[str, ...],
     ha_url: str,
     ha_token: str,
     start_time: datetime,
@@ -719,7 +721,10 @@ def _join_logbook_evidence(
     than silently widened or dropped. Only structural fields already projected
     by the collector are used here; the humanified message text stays inside
     the collector's own redaction contract and is not re-projected by this
-    module beyond what the collector returned.
+    module beyond what the collector returned. Because the History API does
+    not expose producer context ids, each joined trace context id is then
+    qualified through one bounded context-scoped Logbook query; the ids come
+    from the joined trace runs, never from the caller.
 
     Args:
         live_entities: Resolved exact entity identifiers for this window.
@@ -732,7 +737,10 @@ def _join_logbook_evidence(
         The single Logbook join result, whether the join was complete, and
         the number of collector sessions opened.
     """
-    from tools.logbook_evidence import collect_logbook_entity_events
+    from tools.logbook_evidence import (
+        collect_logbook_context_events,
+        collect_logbook_entity_events,
+    )
 
     if not live_entities:
         return (
@@ -797,21 +805,74 @@ def _join_logbook_evidence(
             if previous is None
             else hashlib.sha256((previous + digest).encode("utf-8")).hexdigest()
         )
-    complete = rejected_count == 0 and truncated_count == 0
-    result = {
-        "status": "LOGBOOK_COLLECTED" if complete else "LOGBOOK_PARTIAL",
-        "entity_scope": selected,
-        "entries": entry_rows,
-        "excluded_entries": excluded_count,
-        "rejected_rows": rejected_count,
-        "entities_truncated": truncated_count,
-        "per_entity_content_digests": per_entity_digests,
-        "content_digest": hashlib.sha256(
-            json.dumps(entry_rows, sort_keys=True, separators=(",", ":")).encode("utf-8")
-        ).hexdigest(),
-        "coverage": evidence_view.get("coverage"),
-    }
-    return [result], complete, 1
+    join_complete = rejected_count == 0 and truncated_count == 0
+    results: list[dict[str, Any]] = [
+        {
+            "status": "LOGBOOK_COLLECTED" if join_complete else "LOGBOOK_PARTIAL",
+            "provenance": "ENTITY_SCOPED_QUERY",
+            "entity_scope": selected,
+            "entries": entry_rows,
+            "excluded_entries": excluded_count,
+            "rejected_rows": rejected_count,
+            "entities_truncated": truncated_count,
+            "per_entity_content_digests": per_entity_digests,
+            "content_digest": hashlib.sha256(
+                json.dumps(entry_rows, sort_keys=True, separators=(",", ":")).encode("utf-8")
+            ).hexdigest(),
+            "coverage": evidence_view.get("coverage"),
+        }
+    ]
+    complete = join_complete
+    calls = 1
+    for context_id in trace_context_ids[:MAX_LOGBOOK_CONTEXT_QUERIES]:
+        calls += 1
+        context_collected = collect_logbook_context_events(
+            ha_url,
+            ha_token,
+            start_time.isoformat(),
+            end_time.isoformat(),
+            context_id,
+            list(selected),
+        )
+        if not context_collected.get("success"):
+            complete = False
+            results.append(
+                {
+                    "status": "LOGBOOK_UNAVAILABLE",
+                    "provenance": "CONTEXT_SCOPED_QUERY",
+                    "context_id": context_id,
+                    "reason": context_collected.get("error_code"),
+                    "entries": [],
+                    "excluded_entries": 0,
+                }
+            )
+            continue
+        context_evidence = context_collected.get("evidence")
+        context_view = context_evidence if isinstance(context_evidence, dict) else {}
+        context_entries = context_view.get("entries")
+        context_rows = context_entries if isinstance(context_entries, list) else []
+        context_excluded = context_view.get("excluded_entries")
+        context_excluded_count = context_excluded if isinstance(context_excluded, int) else 0
+        membership_label = context_view.get("context_membership")
+        confirmed_flag = membership_label == "CONFIRMED_BY_UPSTREAM_CONTEXT_ID"
+        if not confirmed_flag or not context_rows:
+            complete = False
+        results.append(
+            {
+                "status": "LOGBOOK_COLLECTED"
+                if confirmed_flag and context_rows
+                else "LOGBOOK_PARTIAL",
+                "provenance": "CONTEXT_SCOPED_QUERY",
+                "context_id": context_id,
+                "membership": "CONFIRMED_BY_UPSTREAM_CONTEXT_ID" if confirmed_flag else "NO_ECHO",
+                "entries": context_rows,
+                "excluded_entries": context_excluded_count,
+                "content_digest": hashlib.sha256(
+                    json.dumps(context_rows, sort_keys=True, separators=(",", ":")).encode("utf-8")
+                ).hexdigest(),
+            }
+        )
+    return results, complete, calls
 
 
 def _build_causal_timeline(
@@ -876,6 +937,7 @@ def _build_causal_timeline(
                     "item_id": result.get("item_id"),
                     "run_id": run.get("run_id"),
                 }
+    context_query_entities: set[str] = set()
     logbook_entries: list[dict[str, Any]] = []
     if logbook_results:
         for result in logbook_results:
@@ -883,6 +945,11 @@ def _build_causal_timeline(
                 # A failed join is already reported through event_classes and
                 # the logbook_evidence section; it contributes no timeline row.
                 continue
+            is_context_query = result.get("provenance") == "CONTEXT_SCOPED_QUERY"
+            if is_context_query and result.get("membership") == "CONFIRMED_BY_UPSTREAM_CONTEXT_ID":
+                for entry in result.get("entries", []):
+                    if isinstance(entry, dict) and isinstance(entry.get("entity_id"), str):
+                        context_query_entities.add(entry["entity_id"])
             for entry_index, entry in enumerate(result.get("entries", [])):
                 if not isinstance(entry, dict):
                     continue
@@ -920,11 +987,16 @@ def _build_causal_timeline(
     for index, change in enumerate(changes_list):
         change_context = change.get("context_id")
         matched = context_index.get(change_context) if isinstance(change_context, str) else None
+        shared_confirmed = matched is not None and not _identity_conflict(change, matched)
         link_ref: str | None = None
-        if matched is not None and not _identity_conflict(change, matched):
+        if shared_confirmed and matched is not None:
             link_ref = f"{matched['trace_ref']}+changes[{index}]"
             positive_links += 1
-        confirmed = link_ref is not None
+        context_query_hit = link_ref is None and change.get("entity_id") in context_query_entities
+        if context_query_hit:
+            link_ref = "logbook_evidence[CONTEXT_SCOPED_QUERY]"
+            positive_links += 1
+        confirmed = shared_confirmed
         state_entries.append(
             {
                 "kind": "STATE_CHANGE",
@@ -932,7 +1004,13 @@ def _build_causal_timeline(
                 "context_id": change_context if isinstance(change_context, str) else None,
                 "at_utc": change.get("utc_timestamp"),
                 "causality": (
-                    "CONFIRMED_BY_SHARED_CONTEXT_ID" if confirmed else "UNPROVEN_TEMPORAL_ADJACENCY"
+                    "CONFIRMED_BY_SHARED_CONTEXT_ID"
+                    if confirmed
+                    else (
+                        "CONFIRMED_BY_LOGBOOK_CONTEXT_QUERY"
+                        if context_query_hit
+                        else "UNPROVEN_TEMPORAL_ADJACENCY"
+                    )
                 ),
                 "missing_link_reason": None if confirmed else "NO_SHARED_PRODUCER_KEY",
                 "evidence_ref": link_ref or f"changes[{index}]",
@@ -974,8 +1052,10 @@ def _build_causal_timeline(
         "positive_link_class": "SHARED_PRODUCER_CONTEXT_ID",
         "positive_links": positive_links,
         "note": (
-            "Confirmed links share one producer context id (trace run, Recorder "
-            "row or Logbook entry); that proves a shared execution context, not "
+            "CONFIRMED_BY_SHARED_CONTEXT_ID rows carry a producer context id the "
+            "backend actually returned; CONFIRMED_BY_LOGBOOK_CONTEXT_QUERY rows "
+            "are entities observed inside a qualified context-scoped Logbook "
+            "query for a joined run. Both prove a shared execution context, not "
             "full causation. Remaining rows are ordered by time only and no "
             "adjacency is reported as causation"
         ),
@@ -1361,10 +1441,12 @@ def _do_get_recent_state_changes(
         return _success_response(
             {
                 "unchanged": True,
+                "scope": "RECORDER_UNCHANGED",
                 "evidence_digest": "sha256:" + evidence_digest,
-                "short_circuit_scope": "RECORDER_ONLY",
                 "reason": "REQUESTED_RECORDER_WINDOW_MATCHED_IF_NONE_MATCH",
-                "skipped_reads": ["CURRENT_STATE", "TRACES", "LOGBOOK"],
+                "rechecked_sources": ["RECORDER"],
+                "unrechecked_sources": ["CURRENT_STATE", "TRACES", "LOGBOOK"],
+                "joined_verdict": "JOINED_UNVERIFIED",
             }
         )
     request_entities = selected_entities or tuple(sorted(observed_entities))
@@ -1498,9 +1580,34 @@ def _do_get_recent_state_changes(
         trace_calls = 0
         automation_trace_status = "NOT_QUERIED" if parsed_traces is not None else "NOT_REQUESTED"
 
+    from tools.invocation import remaining_budget_seconds
+
+    remaining_budget = remaining_budget_seconds()
+    if remaining_budget is not None and remaining_budget <= 0:
+        return _error_response(
+            {
+                "code": "DEADLINE_EXCEEDED",
+                "message": "invocation budget exhausted before trace and Logbook joins",
+                "retryable": False,
+            }
+        )
+    trace_context_ids: tuple[str, ...] = ()
     if cursor is None:
+        seen_contexts: set[str] = set()
+        context_list: list[str] = []
+        for item in trace_results:
+            for run in item.get("run_windows", []):
+                run_context = run.get("context_id")
+                if (
+                    isinstance(run_context, str)
+                    and run_context
+                    and run_context not in seen_contexts
+                ):
+                    seen_contexts.add(run_context)
+                    context_list.append(run_context)
+        trace_context_ids = tuple(context_list)
         logbook_results, logbook_complete, logbook_calls = _join_logbook_evidence(
-            live_entities, ha_url, ha_token, start_time, end_time
+            live_entities, trace_context_ids, ha_url, ha_token, start_time, end_time
         )
         logbook_status = logbook_results[0].get("status", "LOGBOOK_UNAVAILABLE")
     else:
@@ -1643,9 +1750,17 @@ def _do_get_recent_state_changes(
                 "ws_backend_commands_reason": (
                     "SESSION_AND_COMMAND_COUNTS_ARE_OWNED_BY_THE_SHARED_COLLECTORS"
                 ),
-                "aggregate_deadline": "NOT_ENFORCED_ACROSS_SOURCES",
+                "invocation_budget_gate": "CHECKED_BEFORE_WS_JOINS",
+                "remaining_budget_seconds": (
+                    round(remaining_budget, 3) if remaining_budget is not None else None
+                ),
+                "aggregate_deadline": (
+                    "INVOCATION_KERNEL_BUDGET_CHECKED"
+                    if remaining_budget is not None
+                    else "NOT_ENFORCED_NO_KERNEL_DEADLINE"
+                ),
                 "aggregate_deadline_reason": (
-                    "EACH_REST_REQUEST_AND_COLLECTOR_SESSION_IS_INDIVIDUALLY_BOUNDED"
+                    "WS_COLLECTOR_SESSIONS_KEEP_THEIR_OWN_BOUNDED_SESSION_DEADLINES"
                 ),
             },
             "bounds": {
