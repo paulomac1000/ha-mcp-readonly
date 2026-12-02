@@ -301,6 +301,11 @@ def _project_entry(entry: Any) -> dict[str, Any] | None:
             return None
         context_id = canonical_echo
         context_echo = "CONFIRMED"
+    # Structural projection only: free-form message/name/source text is the
+    # one field class upstream can fill with arbitrary strings (including
+    # credentials at arbitrary JSON-escaping depth), so it is omitted
+    # fail-closed instead of carried through layered redaction. Causal
+    # qualification needs identities, timestamps and provenance, not prose.
     return {
         "domain": domain,
         "entity_id": entity_id,
@@ -308,11 +313,8 @@ def _project_entry(entry: Any) -> dict[str, Any] | None:
         "run_id": _bounded_identifier(entry.get("run_id"), MAX_RUN_ID_CHARS),
         "context_id": context_id,
         "context_echo": context_echo,
-        "source": _bounded_sanitized(entry.get("source"), MAX_SOURCE_CHARS),
         "when": _parse_when(entry.get("when")),
         "_raw_when": entry.get("when"),
-        "name": _bounded_sanitized(entry.get("name"), MAX_NAME_CHARS),
-        "message": _bounded_sanitized(entry.get("message"), MAX_MESSAGE_CHARS),
     }
 
 

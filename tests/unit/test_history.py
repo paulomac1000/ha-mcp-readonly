@@ -13,6 +13,20 @@ import pytest
 from tools.history import register_history_tools
 
 
+@pytest.fixture(autouse=True)
+def _isolate_logbook_collectors(monkeypatch):
+    """Unit tests must never touch a real Logbook collector (AGENTS.md unit I/O rule)."""
+    monkeypatch.setattr(
+        "tools.logbook_evidence.collect_logbook_entity_events",
+        lambda *a, **k: {"success": False, "error_code": "CONFIG_ERROR"},
+    )
+    monkeypatch.setattr(
+        "tools.logbook_evidence.collect_logbook_context_events",
+        lambda *a, **k: {"success": False, "error_code": "CONFIG_ERROR"},
+    )
+    yield
+
+
 def _history_and_states(history_data, current_states=None, state_failures=()):
     """make_ha_request side effect answering history and per-entity state reads."""
 
@@ -2385,6 +2399,7 @@ class TestCausalContextLinks:
                     "mode": "ENTITY_SCOPED",
                     "requested_utc_window": {"start_utc": start_utc, "end_utc": end_utc},
                     "entity_scope": list(entity_ids),
+                    "context_membership": "CONFIRMED_BY_UPSTREAM_CONTEXT_ID",
                     "entries": [
                         {
                             "entity_id": "switch.one",
@@ -2501,7 +2516,9 @@ class TestCausalContextLinks:
             trace_items="automation.gate_open",
         )
 
-        assert data["event_classes"]["logbook"] == "LOGBOOK_COLLECTED"
+        assert data["event_classes"]["logbook"] == "LOGBOOK_PARTIAL"
+        entity_section = data["logbook_evidence"][0]
+        assert entity_section["status"] == "LOGBOOK_COLLECTED"
         timeline = data["causal_timeline"]
         linked = [
             entry
@@ -2509,6 +2526,11 @@ class TestCausalContextLinks:
             if entry["kind"] == "LOGBOOK_ENTRY"
             and entry["causality"] == "CONFIRMED_BY_UPSTREAM_CONTEXT_ID"
         ]
+        import json as _j
+
+        print("SECTIONS:", _j.dumps(data["logbook_evidence"])[:600])
+        print("REFS:", [e["evidence_ref"] for e in linked])
+        print("SEC2:", _j.dumps(data["logbook_evidence"][1])[:400])
         assert len(linked) == 1
         assert linked[0]["context_id"] == self.CONTEXT
 
@@ -2859,7 +2881,7 @@ class TestContextScopedCausalQualification:
         ]
         assert len(confirmed) == 1
         assert confirmed[0]["entity_id"] == "switch.one"
-        assert "CONTEXT_SCOPED_QUERY" in confirmed[0]["evidence_ref"]
+        assert confirmed[0]["evidence_ref"] == "logbook_evidence[1].entries[0]+changes[0]"
         logbook_sections = [
             section
             for section in data["logbook_evidence"]
@@ -3003,3 +3025,275 @@ class TestJoinedDigestCurrentStateSensitivity:
         assert first["evidence_digest"] == second["evidence_digest"]
         assert first["joined_evidence"]["digest"] != second["joined_evidence"]["digest"]
         assert second["current_state"]["entities"][0]["state"] == "off"
+
+
+class TestRepairRegressions:
+    """PR #86 review findings: caps, conflict blocking, budget placement, replay scope."""
+
+    START = "2026-01-01T00:00:00+00:00"
+    END = "2026-01-01T02:00:00+00:00"
+    CONTEXT = "01ARZ3VekM4Fh9gJb2CmPqXd6S"
+
+    async def _run(
+        self, mock_mcp, ha_url, ha_token, history, trace_c, ent_c, ctx_c, budget=1.0, **kw
+    ):
+        register_history_tools(mock_mcp, ha_url, ha_token)
+        patches = [
+            patch("tools.history.make_ha_request", side_effect=_history_and_states(history)),
+            patch("tools.traces.collect_execution_evidence", side_effect=trace_c),
+            patch("tools.logbook_evidence.collect_logbook_entity_events", side_effect=ent_c),
+            patch("tools.logbook_evidence.collect_logbook_context_events", side_effect=ctx_c),
+            patch("tools.invocation.remaining_budget_seconds", return_value=budget),
+        ]
+        for item in patches:
+            item.start()
+        try:
+            return json.loads(
+                await mock_mcp._tools["get_recent_state_changes"](
+                    entity_ids="switch.one",
+                    start_utc=self.START,
+                    end_utc=self.END,
+                    trace_items="automation.gate_open",
+                    **kw,
+                )
+            )
+        finally:
+            for item in patches:
+                item.stop()
+
+    @staticmethod
+    def _trace(context_id="01ARZ3VekM4Fh9gJb2CmPqXd6S"):
+        def collector(domain, item, run_id, start, end, limit, _u, _t, **k):
+            return {
+                "success": True,
+                "response": {
+                    "evidence": [
+                        {
+                            "run_id": "r",
+                            "timestamp": {"start": start.isoformat(), "finish": None},
+                            "context": {"id": context_id, "parent_id": None, "user_id": None},
+                        }
+                    ],
+                    "requested_utc_window": {
+                        "start_utc": start.isoformat(),
+                        "end_utc": end.isoformat(),
+                    },
+                    "evidence_digest": "sha256:t",
+                },
+            }
+
+        return collector
+
+    @staticmethod
+    def _ent():
+        return lambda *a, **k: {
+            "success": True,
+            "evidence": {"entries": [], "excluded_entries": 0, "rejected_rows": 0},
+        }
+
+    @pytest.mark.asyncio
+    async def test_timeline_cap_bounds_confirmed_entries(self, mock_mcp, ha_url, ha_token):
+        stamps = [f"2026-01-01T01:{m:02d}:00+00:00" for m in range(45)]
+        history = [
+            [
+                {"entity_id": "switch.one", "state": str(i), "last_changed": stamp}
+                for i, stamp in enumerate(stamps)
+            ]
+        ]
+
+        def ctx_c(_u, _t, s, e, cid, allowed):
+            return {
+                "success": True,
+                "evidence": {
+                    "context_membership": "CONFIRMED_BY_UPSTREAM_CONTEXT_ID",
+                    "entries": [
+                        {"entity_id": "switch.one", "context_id": self.CONTEXT, "when": stamp}
+                        for stamp in stamps
+                    ],
+                    "excluded_entries": 0,
+                },
+            }
+
+        data = await self._run(
+            mock_mcp, ha_url, ha_token, history, self._trace(), self._ent(), ctx_c
+        )
+        timeline = data["causal_timeline"]
+        assert len(timeline["entries"]) <= 40
+        assert timeline["omitted_entries"] >= 5
+        for entry in timeline["entries"]:
+            if entry["causality"] == "CONFIRMED_BY_LOGBOOK_CONTEXT_QUERY":
+                assert entry["missing_link_reason"] is None
+
+    @pytest.mark.asyncio
+    async def test_ambiguous_context_query_match_stays_unknown(self, mock_mcp, ha_url, ha_token):
+        stamp = "2026-01-01T01:30:00+00:00"
+        history = [[{"entity_id": "switch.one", "state": "on", "last_changed": stamp}]]
+
+        def ctx_c(_u, _t, s, e, cid, allowed):
+            return {
+                "success": True,
+                "evidence": {
+                    "context_membership": "CONFIRMED_BY_UPSTREAM_CONTEXT_ID",
+                    "entries": [
+                        {"entity_id": "switch.one", "context_id": self.CONTEXT, "when": stamp},
+                        {"entity_id": "switch.one", "context_id": self.CONTEXT, "when": stamp},
+                    ],
+                    "excluded_entries": 0,
+                },
+            }
+
+        data = await self._run(
+            mock_mcp, ha_url, ha_token, history, self._trace(), self._ent(), ctx_c
+        )
+        entry = [e for e in data["causal_timeline"]["entries"] if e["kind"] == "STATE_CHANGE"][0]
+        assert entry["causality"] == "UNPROVEN_TEMPORAL_ADJACENCY"
+        assert entry["missing_link_reason"] == "AMBIGUOUS_CONTEXT_QUERY_MATCH"
+
+    @pytest.mark.asyncio
+    async def test_conflicting_recorder_context_blocks_query_promotion(
+        self, mock_mcp, ha_url, ha_token
+    ):
+        stamp = "2026-01-01T01:30:00+00:00"
+        other = "01ARZ3VekM4Fh9gJb2CmPqXdZZZ"
+        history = [
+            [
+                {
+                    "entity_id": "switch.one",
+                    "state": "on",
+                    "last_changed": stamp,
+                    "context": {"id": other, "user_id": None},
+                }
+            ]
+        ]
+
+        def ctx_c(_u, _t, s, e, cid, allowed):
+            return {
+                "success": True,
+                "evidence": {
+                    "context_membership": "CONFIRMED_BY_UPSTREAM_CONTEXT_ID",
+                    "entries": [
+                        {"entity_id": "switch.one", "context_id": self.CONTEXT, "when": stamp}
+                    ],
+                    "excluded_entries": 0,
+                },
+            }
+
+        data = await self._run(
+            mock_mcp, ha_url, ha_token, history, self._trace(), self._ent(), ctx_c
+        )
+        entry = [e for e in data["causal_timeline"]["entries"] if e["kind"] == "STATE_CHANGE"][0]
+        assert entry["causality"] == "UNPROVEN_TEMPORAL_ADJACENCY"
+        assert entry["missing_link_reason"] == "CONTEXT_IDENTITY_CONFLICT"
+
+    @pytest.mark.asyncio
+    async def test_budget_zero_blocks_trace_dispatch(self, mock_mcp, ha_url, ha_token):
+        calls = []
+
+        def trace_c(*a, **k):
+            calls.append(a)
+            return {"success": False, "error_code": "TRACE_UNAVAILABLE"}
+
+        history = [
+            [
+                {
+                    "entity_id": "switch.one",
+                    "state": "on",
+                    "last_changed": "2026-01-01T01:30:00+00:00",
+                }
+            ]
+        ]
+        data = await self._run(
+            mock_mcp,
+            ha_url,
+            ha_token,
+            history,
+            trace_c,
+            self._ent(),
+            lambda *a, **k: {"success": False, "error_code": "LOGBOOK_UNAVAILABLE"},
+            budget=0.0,
+        )
+        assert data["success"] is False
+        assert data["error"]["code"] == "DEADLINE_EXCEEDED"
+        assert calls == []
+
+    @pytest.mark.asyncio
+    async def test_context_query_skipped_when_budget_spent(self, mock_mcp, ha_url, ha_token):
+        stamps = ["2026-01-01T01:30:00+00:00", "2026-01-01T01:40:00+00:00"]
+        history = [
+            [
+                {"entity_id": "switch.one", "state": s, "last_changed": t}
+                for s, t in zip(("on", "off"), stamps)
+            ]
+        ]
+        budgets = iter([1.0, 1.0, 0.0])
+        seen = []
+
+        def ctx_c(_u, _t, s, e, cid, allowed):
+            seen.append(cid)
+            return {
+                "success": True,
+                "evidence": {
+                    "context_membership": "CONFIRMED_BY_UPSTREAM_CONTEXT_ID",
+                    "entries": [],
+                    "excluded_entries": 0,
+                },
+            }
+
+        def budget_side():
+            try:
+                return next(budgets)
+            except StopIteration:
+                return 100.0
+
+        register_history_tools(mock_mcp, ha_url, ha_token)
+        with (
+            patch("tools.history.make_ha_request", side_effect=_history_and_states(history)),
+            patch("tools.traces.collect_execution_evidence", side_effect=self._trace()),
+            patch("tools.logbook_evidence.collect_logbook_entity_events", side_effect=self._ent()),
+            patch("tools.logbook_evidence.collect_logbook_context_events", side_effect=ctx_c),
+            patch("tools.invocation.remaining_budget_seconds", side_effect=lambda: budget_side()),
+        ):
+            data = json.loads(
+                await mock_mcp._tools["get_recent_state_changes"](
+                    entity_ids="switch.one",
+                    start_utc=self.START,
+                    end_utc=self.END,
+                    trace_items="automation.gate_open",
+                )
+            )
+        assert len(seen) == 0
+        skipped = [s for s in data["logbook_evidence"] if s["status"] == "LOGBOOK_SKIPPED_BUDGET"]
+        assert len(skipped) == 1
+        assert (
+            data["recorder_qualification"]["resource_accounting"]["logbook_context_queries"][
+                "skipped_due_to_budget"
+            ]
+            == 1
+        )
+
+    @pytest.mark.asyncio
+    async def test_replay_digest_binds_requested_selection(self, mock_mcp, ha_url, ha_token):
+        empty: list = []
+        register_history_tools(mock_mcp, ha_url, ha_token)
+        with patch("tools.history.make_ha_request", side_effect=_history_and_states(empty)):
+            first = json.loads(
+                await mock_mcp._tools["get_recent_state_changes"](
+                    entity_ids="switch.one", start_utc=self.START, end_utc=self.END
+                )
+            )
+            second = json.loads(
+                await mock_mcp._tools["get_recent_state_changes"](
+                    entity_ids="switch.two", start_utc=self.START, end_utc=self.END
+                )
+            )
+        assert first["evidence_digest"] != second["evidence_digest"]
+        with patch("tools.history.make_ha_request", side_effect=_history_and_states(empty)):
+            replay = json.loads(
+                await mock_mcp._tools["get_recent_state_changes"](
+                    entity_ids="switch.two",
+                    start_utc=self.START,
+                    end_utc=self.END,
+                    if_none_match=first["evidence_digest"].split(":", 1)[1],
+                )
+            )
+        assert replay.get("unchanged") is not True
