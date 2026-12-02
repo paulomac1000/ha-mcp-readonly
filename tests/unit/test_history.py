@@ -2945,3 +2945,61 @@ class TestContextScopedCausalQualification:
         assert queried <= set(contexts)
         logbook_calls = data["recorder_qualification"]["backend_calls"]["logbook_invocations"]
         assert logbook_calls == 6
+
+
+class TestJoinedDigestCurrentStateSensitivity:
+    """Joined evidence must move when live observations change under a frozen Recorder."""
+
+    START = "2026-01-01T00:00:00+00:00"
+    END = "2026-01-01T02:00:00+00:00"
+
+    def _history(self):
+        return [
+            [
+                {
+                    "entity_id": "switch.one",
+                    "state": "on",
+                    "last_changed": "2026-01-01T01:30:00+00:00",
+                }
+            ]
+        ]
+
+    @pytest.mark.asyncio
+    async def test_current_state_flip_moves_joined_digest_only(self, mock_mcp, ha_url, ha_token):
+        holder = {"state": "on"}
+        register_history_tools(mock_mcp, ha_url, ha_token)
+
+        def request(_url, _token, endpoint, **_kw):
+            if endpoint.startswith("/api/states/"):
+                return {
+                    "success": True,
+                    "data": {
+                        "entity_id": "switch.one",
+                        "state": holder["state"],
+                        "last_changed": "2026-01-01T01:30:00+00:00",
+                        "last_updated": "2026-01-01T01:30:00+00:00",
+                        "last_reported": "2026-01-01T01:30:00+00:00",
+                    },
+                }
+            return {"success": True, "data": self._history()}
+
+        with patch("tools.history.make_ha_request", side_effect=request):
+            first = json.loads(
+                await mock_mcp._tools["get_recent_state_changes"](
+                    entity_ids="switch.one",
+                    start_utc=self.START,
+                    end_utc=self.END,
+                )
+            )
+            holder["state"] = "off"
+            second = json.loads(
+                await mock_mcp._tools["get_recent_state_changes"](
+                    entity_ids="switch.one",
+                    start_utc=self.START,
+                    end_utc=self.END,
+                )
+            )
+
+        assert first["evidence_digest"] == second["evidence_digest"]
+        assert first["joined_evidence"]["digest"] != second["joined_evidence"]["digest"]
+        assert second["current_state"]["entities"][0]["state"] == "off"

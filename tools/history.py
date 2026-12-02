@@ -1680,6 +1680,17 @@ def _do_get_recent_state_changes(
             "current_state": {
                 "status": current_state.get("status"),
                 "registry_status": registry_status,
+                "observations": [
+                    {
+                        "entity_id": observation.get("entity_id"),
+                        "observation": observation.get("observation"),
+                        "state": observation.get("state"),
+                        "relation_to_window": observation.get("relation_to_window"),
+                        "registry": observation.get("registry"),
+                    }
+                    for observation in current_state.get("entities", [])
+                    if isinstance(observation, dict)
+                ],
             },
         }
         joined_digest = hashlib.sha256(
