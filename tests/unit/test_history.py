@@ -2823,6 +2823,8 @@ class TestContextScopedCausalQualification:
                             "domain": "switch",
                             "context_id": self.CONTEXT,
                             "when": "2026-01-01T01:30:00+00:00",
+                            "state": "on",
+                            "record_kind": "STATE_OBSERVATION",
                             "membership": membership,
                         }
                     ]
@@ -3135,8 +3137,20 @@ class TestRepairRegressions:
                 "evidence": {
                     "context_membership": "CONFIRMED_BY_UPSTREAM_CONTEXT_ID",
                     "entries": [
-                        {"entity_id": "switch.one", "context_id": self.CONTEXT, "when": stamp},
-                        {"entity_id": "switch.one", "context_id": self.CONTEXT, "when": stamp},
+                        {
+                            "entity_id": "switch.one",
+                            "context_id": self.CONTEXT,
+                            "when": stamp,
+                            "state": "on",
+                            "record_kind": "STATE_OBSERVATION",
+                        },
+                        {
+                            "entity_id": "switch.one",
+                            "context_id": self.CONTEXT,
+                            "when": stamp,
+                            "state": "on",
+                            "record_kind": "STATE_OBSERVATION",
+                        },
                     ],
                     "excluded_entries": 0,
                 },
@@ -3172,7 +3186,13 @@ class TestRepairRegressions:
                 "evidence": {
                     "context_membership": "CONFIRMED_BY_UPSTREAM_CONTEXT_ID",
                     "entries": [
-                        {"entity_id": "switch.one", "context_id": self.CONTEXT, "when": stamp}
+                        {
+                            "entity_id": "switch.one",
+                            "context_id": self.CONTEXT,
+                            "when": stamp,
+                            "state": "on",
+                            "record_kind": "STATE_OBSERVATION",
+                        }
                     ],
                     "excluded_entries": 0,
                 },
@@ -3297,3 +3317,141 @@ class TestRepairRegressions:
                 )
             )
         assert replay.get("unchanged") is not True
+
+
+class TestIdentityGateHardening:
+    """#89 follow-up: rejected identity must block every correlation path."""
+
+    START = "2026-01-01T00:00:00+00:00"
+    END = "2026-01-01T02:00:00+00:00"
+    CONTEXT = "01ARZ3VekM4Fh9gJb2CmPqXd6S"
+
+    def _history(self):
+        return [
+            [
+                {
+                    "entity_id": "switch.one",
+                    "state": "on",
+                    "last_changed": "2026-01-01T01:30:00+00:00",
+                }
+            ]
+        ]
+
+    async def _run(self, mock_mcp, ha_url, ha_token, ctx_entries):
+        register_history_tools(mock_mcp, ha_url, ha_token)
+
+        def trace_c(*_a, **_k):
+            return {
+                "success": True,
+                "response": {
+                    "evidence": [
+                        {
+                            "run_id": "run-A",
+                            "timestamp": {"start": "2026-01-01T01:29:00+00:00", "finish": None},
+                            "context": {"id": self.CONTEXT, "parent_id": None, "user_id": None},
+                        }
+                    ],
+                    "requested_utc_window": {
+                        "start_utc": "2026-01-01T00:00:00+00:00",
+                        "end_utc": "2026-01-01T02:00:00+00:00",
+                    },
+                    "evidence_digest": "sha256:t",
+                },
+            }
+
+        def ent_c(*_a, **_k):
+            return {
+                "success": True,
+                "evidence": {"entries": [], "excluded_entries": 0, "rejected_rows": 0},
+            }
+
+        def ctx_c(*_a, **_k):
+            return {
+                "success": True,
+                "evidence": {
+                    "context_membership": "CONFIRMED_BY_UPSTREAM_CONTEXT_ID",
+                    "entries": ctx_entries,
+                    "excluded_entries": 0,
+                },
+            }
+
+        with (
+            patch(
+                "tools.history.make_ha_request", side_effect=_history_and_states(self._history())
+            ),
+            patch("tools.traces.collect_execution_evidence", side_effect=trace_c),
+            patch("tools.logbook_evidence.collect_logbook_entity_events", side_effect=ent_c),
+            patch("tools.logbook_evidence.collect_logbook_context_events", side_effect=ctx_c),
+        ):
+            return json.loads(
+                await mock_mcp._tools["get_recent_state_changes"](
+                    entity_ids="switch.one",
+                    start_utc=self.START,
+                    end_utc=self.END,
+                    trace_items="automation.gate_open",
+                )
+            )
+
+    @pytest.mark.asyncio
+    async def test_conflicting_run_identity_blocks_fallback_promotion(
+        self, mock_mcp, ha_url, ha_token
+    ):
+        entries = [
+            {
+                "entity_id": "switch.one",
+                "context_id": self.CONTEXT,
+                "when": "2026-01-01T01:30:00+00:00",
+                "state": "on",
+                "record_kind": "STATE_OBSERVATION",
+                "item_id": "other_item",
+                "run_id": "run-B",
+            }
+        ]
+        data = await self._run(mock_mcp, ha_url, ha_token, entries)
+
+        entry = [e for e in data["causal_timeline"]["entries"] if e["kind"] == "STATE_CHANGE"][0]
+        assert entry["causality"] == "UNPROVEN_TEMPORAL_ADJACENCY"
+        assert entry["missing_link_reason"] == "CONTEXT_IDENTITY_CONFLICT"
+        logbook_rows = [
+            e for e in data["causal_timeline"]["entries"] if e["kind"] == "LOGBOOK_ENTRY"
+        ]
+        assert logbook_rows[0]["missing_link_reason"] == "CONTEXT_IDENTITY_CONFLICT"
+
+    @pytest.mark.asyncio
+    async def test_state_mismatch_blocks_fallback_promotion(self, mock_mcp, ha_url, ha_token):
+        entries = [
+            {
+                "entity_id": "switch.one",
+                "context_id": self.CONTEXT,
+                "when": "2026-01-01T01:30:00+00:00",
+                "state": "off",
+                "record_kind": "STATE_OBSERVATION",
+                "item_id": "gate_open",
+                "run_id": "run-A",
+            }
+        ]
+        data = await self._run(mock_mcp, ha_url, ha_token, entries)
+
+        entry = [e for e in data["causal_timeline"]["entries"] if e["kind"] == "STATE_CHANGE"][0]
+        assert entry["causality"] == "UNPROVEN_TEMPORAL_ADJACENCY"
+        assert entry["missing_link_reason"] == "OBSERVATION_STATE_MISMATCH"
+
+    @pytest.mark.asyncio
+    async def test_matching_state_observation_promotes(self, mock_mcp, ha_url, ha_token):
+        entries = [
+            {
+                "entity_id": "switch.one",
+                "context_id": self.CONTEXT,
+                "when": "2026-01-01T01:30:00+00:00",
+                "state": "on",
+                "record_kind": "STATE_OBSERVATION",
+                "item_id": "gate_open",
+                "run_id": "run-A",
+            }
+        ]
+        data = await self._run(mock_mcp, ha_url, ha_token, entries)
+
+        entry = [e for e in data["causal_timeline"]["entries"] if e["kind"] == "STATE_CHANGE"][0]
+        assert entry["causality"] == "CONFIRMED_BY_LOGBOOK_CONTEXT_QUERY"
+        assert entry["missing_link_reason"] is None
+        assert entry["evidence_ref"] == "logbook_evidence[1].entries[0]+changes[0]"

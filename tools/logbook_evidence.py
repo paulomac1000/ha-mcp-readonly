@@ -306,6 +306,12 @@ def _project_entry(entry: Any) -> dict[str, Any] | None:
     # credentials at arbitrary JSON-escaping depth), so it is omitted
     # fail-closed instead of carried through layered redaction. Causal
     # qualification needs identities, timestamps and provenance, not prose.
+    # Upstream state-observation rows carry a state value while automation and
+    # external event rows do not, so a bounded sanitized state plus a record
+    # discriminator let a consumer qualify an observation identity without
+    # importing arbitrary text.
+    state_value = _bounded_sanitized(entry.get("state"), 64)
+    record_kind = "STATE_OBSERVATION" if state_value else "EVENT"
     return {
         "domain": domain,
         "entity_id": entity_id,
@@ -315,6 +321,8 @@ def _project_entry(entry: Any) -> dict[str, Any] | None:
         "context_echo": context_echo,
         "when": _parse_when(entry.get("when")),
         "_raw_when": entry.get("when"),
+        "state": state_value,
+        "record_kind": record_kind,
     }
 
 
