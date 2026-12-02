@@ -566,8 +566,15 @@ def test_out_of_range_offsets_are_rejected(offset: str) -> None:
     assert result["evidence"]["entries"] == []
 
 
-def test_credentials_embedded_in_json_messages_are_redacted() -> None:
-    message = 'payload {"token": "secret-value-123", "note": "ok"} trailing'
+@pytest.mark.parametrize(
+    "message",
+    [
+        'payload {"token": "secret-value-123", "note": "ok"} trailing',
+        'payload {"token": "secret-\\"value-123\\"", "note": "ok"} trailing',
+    ],
+)
+def test_credentials_embedded_in_json_messages_are_redacted(message: str) -> None:
+
     session = FakeSession([_entry(message=message)])
 
     result = _run(logbook.collect_logbook_entity_events, session, *WINDOW, ["switch.desk"])

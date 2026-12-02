@@ -115,7 +115,7 @@ def validate_context_id(value: Any, *, strict: bool = False) -> str | None:
 
 _QUOTED_SECRET = re.compile(
     r'("(?:password|passwd|token|access_token|refresh_token|api_key|apikey|'
-    r'client_secret|secret|authorization)"\s*:\s*")[^"]*(")',
+    r'client_secret|secret|authorization)"\s*:\s*")(?:\\.|[^"\\])*(")',
     re.IGNORECASE,
 )
 
