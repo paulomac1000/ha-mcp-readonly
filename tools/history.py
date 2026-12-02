@@ -946,7 +946,7 @@ def _build_causal_timeline(
         links.
     """
     trace_entries: list[dict[str, Any]] = []
-    context_index: dict[str, dict[str, Any]] = {}
+    context_index: dict[str, dict[str, Any] | str] = {}
     for position, result in enumerate(trace_results):
         if result.get("status") not in {"TRACE_COLLECTED", "TRACE_PARTIAL"}:
             trace_entries.append(
@@ -976,14 +976,25 @@ def _build_causal_timeline(
                 }
             )
             run_context = run.get("context_id")
-            if isinstance(run_context, str) and run_context and run_context not in context_index:
-                context_index[run_context] = {
+            if isinstance(run_context, str) and run_context:
+                identity = {
                     "trace_ref": f"automation_traces[{position}]",
                     "item_id": result.get("item_id"),
                     "run_id": run.get("run_id"),
                 }
+                previous = context_index.get(run_context)
+                if previous is None:
+                    context_index[run_context] = identity
+                elif isinstance(previous, str) or (
+                    previous.get("item_id") != identity.get("item_id")
+                    or previous.get("run_id") != identity.get("run_id")
+                ):
+                    # One context id claimed by disagreeing run identities is
+                    # ambiguous: no correlation path may pick the first one.
+                    context_index[run_context] = "AMBIGUOUS_CONTEXT_RUN"
     logbook_results = logbook_results or []
     context_query_index: dict[tuple[str, str], list[tuple[int, int]]] = {}
+    conflicting_query_keys: set[tuple[str, str]] = set()
     logbook_entries: list[dict[str, Any]] = []
     if logbook_results:
         for section_index, result in enumerate(logbook_results):
@@ -1000,19 +1011,37 @@ def _build_causal_timeline(
                     continue
                 entry_context = entry.get("context_id")
                 entry_when = entry.get("when")
+                # One shared identity gate: a row rejected as conflicting by
+                # the direct path is excluded from every other correlation
+                # path, including the context-query fallback.
+                indexed_identity = (
+                    context_index.get(entry_context) if isinstance(entry_context, str) else None
+                )
+                identity_dict = indexed_identity if isinstance(indexed_identity, dict) else None
+                identity_conflict = identity_dict is not None and _identity_conflict(
+                    entry, identity_dict
+                )
+                identity_ambiguous = indexed_identity == "AMBIGUOUS_CONTEXT_RUN"
+                entry_entity = entry.get("entity_id")
+                eligible_for_index = (
+                    confirmed_membership
+                    and isinstance(entry_entity, str)
+                    and isinstance(entry_when, str)
+                    and entry.get("record_kind") == "STATE_OBSERVATION"
+                    and not identity_conflict
+                    and not identity_ambiguous
+                )
                 if (
                     confirmed_membership
-                    and isinstance(entry.get("entity_id"), str)
+                    and isinstance(entry_entity, str)
                     and isinstance(entry_when, str)
                 ):
-                    context_query_index.setdefault((entry["entity_id"], entry_when), []).append(
-                        (section_index, entry_index)
-                    )
-                direct_confirmed = (
-                    isinstance(entry_context, str)
-                    and entry_context in context_index
-                    and not _identity_conflict(entry, context_index[entry_context])
-                )
+                    key = (entry_entity, entry_when)
+                    if identity_conflict or identity_ambiguous:
+                        conflicting_query_keys.add(key)
+                    elif eligible_for_index:
+                        context_query_index.setdefault(key, []).append((section_index, entry_index))
+                direct_confirmed = identity_dict is not None and not identity_conflict
                 if is_context_query:
                     evidence_ref = f"logbook_evidence[{section_index}].entries[{entry_index}]"
                 else:
@@ -1035,10 +1064,22 @@ def _build_causal_timeline(
                                 else "UNPROVEN_TEMPORAL_ADJACENCY"
                             )
                         ),
-                        "missing_link_reason": None
-                        if direct_confirmed
-                        else (
-                            "NO_ECHOED_CONTEXT_ID" if is_context_query else "NO_SHARED_PRODUCER_KEY"
+                        "missing_link_reason": (
+                            None
+                            if direct_confirmed
+                            else (
+                                "CONTEXT_IDENTITY_CONFLICT"
+                                if identity_conflict
+                                else (
+                                    "AMBIGUOUS_CONTEXT_RUN"
+                                    if identity_ambiguous
+                                    else (
+                                        "NO_ECHOED_CONTEXT_ID"
+                                        if is_context_query
+                                        else "NO_SHARED_PRODUCER_KEY"
+                                    )
+                                )
+                            )
                         ),
                         "evidence_ref": evidence_ref,
                         "_link": (
@@ -1055,26 +1096,28 @@ def _build_causal_timeline(
     for index, change in enumerate(changes_list):
         change_context = change.get("context_id")
         matched = context_index.get(change_context) if isinstance(change_context, str) else None
-        shared_confirmed = matched is not None and not _identity_conflict(change, matched)
+        matched_identity = matched if isinstance(matched, dict) else None
+        shared_confirmed = matched_identity is not None and not _identity_conflict(
+            change, matched_identity
+        )
         link_ref: str | None = None
         link_class: str | None = None
         missing_reason: str | None = None
-        if shared_confirmed and matched is not None:
-            link_ref = f"{matched['trace_ref']}+changes[{index}]"
+        if shared_confirmed and matched_identity is not None:
+            link_ref = f"{matched_identity['trace_ref']}+changes[{index}]"
             link_class = "SHARED"
             positive_links += 1
         else:
             row_entity = change.get("entity_id")
             row_stamp = change.get("utc_timestamp")
-            candidates = (
-                context_query_index.get((row_entity, row_stamp), [])
+            row_key = (
+                (row_entity, row_stamp)
                 if isinstance(row_entity, str) and isinstance(row_stamp, str)
-                else []
+                else None
             )
+            candidates = context_query_index.get(row_key, []) if row_key is not None else []
+            identity_blocked = row_key is not None and row_key in conflicting_query_keys
             row_context = change_context if isinstance(change_context, str) else None
-            section_context = (
-                logbook_results[candidates[0][0]].get("context_id") if candidates else None
-            )
             section_context = (
                 logbook_results[candidates[0][0]].get("context_id")
                 if len(candidates) == 1
@@ -1086,13 +1129,25 @@ def _build_causal_timeline(
                 and section_context is not None
                 and row_context != section_context
             )
-            if len(candidates) == 1 and not conflict:
+            if len(candidates) == 1 and not conflict and not identity_blocked:
                 section_i, entry_i = candidates[0]
-                link_ref = f"logbook_evidence[{section_i}].entries[{entry_i}]+changes[{index}]"
-                link_class = "QUERY"
-                positive_links += 1
+                entry = logbook_results[section_i].get("entries", [])[entry_i]
+                entry_state = entry.get("state") if isinstance(entry, dict) else None
+                row_state = change.get("to_state")
+                if entry.get("record_kind") != "STATE_OBSERVATION":
+                    missing_reason = "EVENT_RECORD_NOT_STATE_OBSERVATION"
+                elif entry_state is None or row_state is None:
+                    missing_reason = "OBSERVATION_STATE_UNAVAILABLE"
+                elif entry_state != row_state:
+                    missing_reason = "OBSERVATION_STATE_MISMATCH"
+                else:
+                    link_ref = f"logbook_evidence[{section_i}].entries[{entry_i}]+changes[{index}]"
+                    link_class = "QUERY"
+                    positive_links += 1
             elif len(candidates) > 1:
                 missing_reason = "AMBIGUOUS_CONTEXT_QUERY_MATCH"
+            elif identity_blocked and not missing_reason:
+                missing_reason = "CONTEXT_IDENTITY_CONFLICT"
             elif conflict:
                 missing_reason = "CONTEXT_IDENTITY_CONFLICT"
         row = {
