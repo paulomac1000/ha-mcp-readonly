@@ -3571,3 +3571,306 @@ class TestObservationQualificationHardening:
         entry = [e for e in data["causal_timeline"]["entries"] if e["kind"] == "STATE_CHANGE"][0]
         assert entry["causality"] == "UNPROVEN_TEMPORAL_ADJACENCY"
         assert entry["missing_link_reason"] == "OBSERVATION_STATE_UNQUALIFIED"
+
+
+class TestAmbiguousRunAttribution:
+    """Issue #53: an ambiguous run identity is never a qualified run link."""
+
+    START = "2026-01-01T00:00:00+00:00"
+    END = "2026-01-01T02:00:00+00:00"
+    CONTEXT = "01ARZ3VekM4Fh9gJb2CmPqXd6S"
+
+    def _history(self):
+        return [
+            [
+                {
+                    "entity_id": "switch.one",
+                    "state": "on",
+                    "last_changed": "2026-01-01T01:30:00+00:00",
+                }
+            ]
+        ]
+
+    async def _run(self, mock_mcp, ha_url, ha_token, entries):
+        register_history_tools(mock_mcp, ha_url, ha_token)
+
+        def trace_c(domain, item, run_id, start, end, limit, _url, _token, **kwargs):
+            return {
+                "success": True,
+                "response": {
+                    "evidence": [
+                        {
+                            "run_id": f"run-{item}",
+                            "timestamp": {
+                                "start": "2026-01-01T01:29:00+00:00",
+                                "finish": None,
+                            },
+                            "context": {
+                                "id": self.CONTEXT,
+                                "parent_id": None,
+                                "user_id": None,
+                            },
+                        }
+                    ],
+                    "requested_utc_window": {
+                        "start_utc": start.isoformat(),
+                        "end_utc": end.isoformat(),
+                    },
+                    "evidence_digest": "sha256:amb",
+                },
+            }
+
+        def ent_c(*_a, **_k):
+            return {
+                "success": True,
+                "evidence": {"entries": [], "excluded_entries": 0, "rejected_rows": 0},
+            }
+
+        def ctx_c(*_a, **_k):
+            return {
+                "success": True,
+                "evidence": {
+                    "context_membership": "QUALIFIED_BY_REQUEST_SCOPE",
+                    "entries": entries,
+                    "excluded_entries": 0,
+                },
+            }
+
+        with (
+            patch(
+                "tools.history.make_ha_request", side_effect=_history_and_states(self._history())
+            ),
+            patch("tools.traces.collect_execution_evidence", side_effect=trace_c),
+            patch("tools.logbook_evidence.collect_logbook_entity_events", side_effect=ent_c),
+            patch("tools.logbook_evidence.collect_logbook_context_events", side_effect=ctx_c),
+        ):
+            return json.loads(
+                await mock_mcp._tools["get_recent_state_changes"](
+                    entity_ids="switch.one",
+                    start_utc=self.START,
+                    end_utc=self.END,
+                    trace_items="automation.one,automation.two",
+                )
+            )
+
+    @pytest.mark.asyncio
+    async def test_no_echo_row_in_ambiguous_context_keeps_attribution_unknown(
+        self, mock_mcp, ha_url, ha_token
+    ):
+        entries = [
+            {
+                "entity_id": "switch.one",
+                "context_id": None,
+                "when": "2026-01-01T01:30:00+00:00",
+                "state": "on",
+                "record_kind": "STATE_OBSERVATION",
+            }
+        ]
+        data = await self._run(mock_mcp, ha_url, ha_token, entries)
+        timeline = data["causal_timeline"]
+
+        assert timeline["positive_links"] == 0
+        change = [e for e in timeline["entries"] if e["kind"] == "STATE_CHANGE"][0]
+        assert change["causality"] == "UNPROVEN_TEMPORAL_ADJACENCY"
+        assert change["missing_link_reason"] == "AMBIGUOUS_CONTEXT_RUN"
+        logbook = [e for e in timeline["entries"] if e["kind"] == "LOGBOOK_ENTRY"][0]
+        assert logbook["causality"] == "QUALIFIED_CONTEXT_QUERY_SCOPE"
+        assert logbook["missing_link_reason"] == "AMBIGUOUS_CONTEXT_RUN"
+
+    @pytest.mark.asyncio
+    async def test_unique_context_cannot_rescue_a_row_also_seen_in_an_ambiguous_query(
+        self, mock_mcp, ha_url, ha_token
+    ):
+        ambiguous = self.CONTEXT
+        unique = "01ARZ3VekM4Fh9gJb2CmPqXd7T"
+
+        def trace_c(domain, item, run_id, start, end, limit, _url, _token, **kwargs):
+            context = ambiguous if item in {"one", "two"} else unique
+            return {
+                "success": True,
+                "response": {
+                    "evidence": [
+                        {
+                            "run_id": f"run-{item}",
+                            "timestamp": {
+                                "start": "2026-01-01T01:29:00+00:00",
+                                "finish": None,
+                            },
+                            "context": {"id": context, "parent_id": None, "user_id": None},
+                        }
+                    ],
+                    "requested_utc_window": {
+                        "start_utc": start.isoformat(),
+                        "end_utc": end.isoformat(),
+                    },
+                    "evidence_digest": "sha256:cross",
+                },
+            }
+
+        row = {
+            "entity_id": "switch.one",
+            "context_id": None,
+            "when": "2026-01-01T01:30:00+00:00",
+            "state": "on",
+            "record_kind": "STATE_OBSERVATION",
+        }
+
+        def ent_c(*_a, **_k):
+            return {
+                "success": True,
+                "evidence": {"entries": [], "excluded_entries": 0, "rejected_rows": 0},
+            }
+
+        def ctx_c(*_a, **_k):
+            return {
+                "success": True,
+                "evidence": {
+                    "context_membership": "QUALIFIED_BY_REQUEST_SCOPE",
+                    "entries": [dict(row)],
+                    "excluded_entries": 0,
+                },
+            }
+
+        register_history_tools(mock_mcp, ha_url, ha_token)
+        with (
+            patch(
+                "tools.history.make_ha_request",
+                side_effect=_history_and_states(self._history()),
+            ),
+            patch("tools.traces.collect_execution_evidence", side_effect=trace_c),
+            patch("tools.logbook_evidence.collect_logbook_entity_events", side_effect=ent_c),
+            patch("tools.logbook_evidence.collect_logbook_context_events", side_effect=ctx_c),
+        ):
+            data = json.loads(
+                await mock_mcp._tools["get_recent_state_changes"](
+                    entity_ids="switch.one",
+                    start_utc=self.START,
+                    end_utc=self.END,
+                    trace_items="automation.one,automation.two,automation.three",
+                )
+            )
+
+        timeline = data["causal_timeline"]
+        assert timeline["positive_links"] == 0
+        change = [e for e in timeline["entries"] if e["kind"] == "STATE_CHANGE"][0]
+        assert change["causality"] == "UNPROVEN_TEMPORAL_ADJACENCY"
+        assert change["missing_link_reason"] == "AMBIGUOUS_CONTEXT_RUN"
+
+    def test_attribution_ambiguity_helper_classifies_unattributable_queries(self):
+        from tools.history import _query_attribution_ambiguity
+
+        assert (
+            _query_attribution_ambiguity("C", "AMBIGUOUS_CONTEXT_RUN", True)
+            == "AMBIGUOUS_CONTEXT_RUN"
+        )
+        assert _query_attribution_ambiguity("C", {"item_id": "a"}, False) == "UNKNOWN_RUN"
+        assert _query_attribution_ambiguity("C", {"item_id": "a"}, True) is None
+        assert _query_attribution_ambiguity(None, None, False) == "UNKNOWN_RUN"
+
+
+class TestContextQueryAccounting:
+    """Issue #53: omitted context queries are accounted, never implied complete."""
+
+    START = "2026-01-01T00:00:00+00:00"
+    END = "2026-01-01T02:00:00+00:00"
+
+    @pytest.mark.asyncio
+    async def test_context_query_limit_reports_requested_eligible_and_omitted(
+        self, mock_mcp, ha_url, ha_token
+    ):
+        calls = []
+
+        def trace_c(domain, item, run_id, start, end, limit, _url, _token, **kwargs):
+            return {
+                "success": True,
+                "response": {
+                    "evidence": [
+                        {
+                            "run_id": f"run-{i}",
+                            "timestamp": {
+                                "start": f"2026-01-01T01:2{i}:00+00:00",
+                                "finish": None,
+                            },
+                            "context": {
+                                "id": f"01ARZ3VekM4Fh9gJb2CmPqXd{i:02d}",
+                                "parent_id": None,
+                                "user_id": None,
+                            },
+                        }
+                        for i in range(7)
+                    ],
+                    "requested_utc_window": {
+                        "start_utc": start.isoformat(),
+                        "end_utc": end.isoformat(),
+                    },
+                    "evidence_digest": "sha256:seven",
+                },
+            }
+
+        def ent_c(*_a, **_k):
+            return {
+                "success": True,
+                "evidence": {"entries": [], "excluded_entries": 0, "rejected_rows": 0},
+            }
+
+        def ctx_c(_url, _token, start_utc, end_utc, context_id, allowed_entities):
+            calls.append(context_id)
+            return {
+                "success": True,
+                "evidence": {
+                    "context_membership": "QUALIFIED_BY_REQUEST_SCOPE",
+                    "entries": [
+                        {
+                            "entity_id": "switch.one",
+                            "context_id": None,
+                            "when": "2026-01-01T01:30:00+00:00",
+                            "state": "on",
+                            "record_kind": "STATE_OBSERVATION",
+                        }
+                    ],
+                    "excluded_entries": 0,
+                },
+            }
+
+        register_history_tools(mock_mcp, ha_url, ha_token)
+        with (
+            patch(
+                "tools.history.make_ha_request",
+                side_effect=_history_and_states(
+                    [
+                        [
+                            {
+                                "entity_id": "switch.one",
+                                "state": "on",
+                                "last_changed": "2026-01-01T01:30:00+00:00",
+                            }
+                        ]
+                    ]
+                ),
+            ),
+            patch("tools.traces.collect_execution_evidence", side_effect=trace_c),
+            patch("tools.logbook_evidence.collect_logbook_entity_events", side_effect=ent_c),
+            patch("tools.logbook_evidence.collect_logbook_context_events", side_effect=ctx_c),
+        ):
+            data = json.loads(
+                await mock_mcp._tools["get_recent_state_changes"](
+                    entity_ids="switch.one",
+                    start_utc=self.START,
+                    end_utc=self.END,
+                    trace_items="automation.gate_open",
+                )
+            )
+
+        stats = data["recorder_qualification"]["resource_accounting"]["logbook_context_queries"]
+        assert stats["requested"] == 7
+        assert stats["eligible"] == 5
+        assert stats["omitted_by_limit"] == 2
+        assert stats["skipped_due_to_budget"] == 0
+        assert len(calls) == 5
+        context_sections = [
+            section
+            for section in data["logbook_evidence"]
+            if section.get("provenance") == "CONTEXT_SCOPED_QUERY"
+        ]
+        assert context_sections
+        assert all(section["status"] == "LOGBOOK_PARTIAL" for section in context_sections)

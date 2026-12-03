@@ -843,7 +843,9 @@ def _join_logbook_evidence(
     succeeded = 0
     failed = 0
     skipped_budget = 0
-    eligible = len(trace_context_ids[:MAX_LOGBOOK_CONTEXT_QUERIES])
+    requested = len(trace_context_ids)
+    eligible = min(requested, MAX_LOGBOOK_CONTEXT_QUERIES)
+    omitted_by_limit = requested - eligible
     for context_id in trace_context_ids[:MAX_LOGBOOK_CONTEXT_QUERIES]:
         budget = remaining_budget_seconds()
         if budget is not None and budget <= 0:
@@ -911,8 +913,20 @@ def _join_logbook_evidence(
                 ).hexdigest(),
             }
         )
+    if omitted_by_limit:
+        # A limit that drops contexts leaves the join partial; each retained
+        # query keeps its own status so the drop is visible, never implied.
+        complete = False
+        for result in results:
+            if (
+                result.get("provenance") == "CONTEXT_SCOPED_QUERY"
+                and result.get("status") == "LOGBOOK_COLLECTED"
+            ):
+                result["status"] = "LOGBOOK_PARTIAL"
     stats = {
+        "requested": requested,
         "eligible": eligible,
+        "omitted_by_limit": omitted_by_limit,
         "attempted": attempted,
         "succeeded": succeeded,
         "failed": failed,
@@ -1002,6 +1016,7 @@ def _build_causal_timeline(
     logbook_results = logbook_results or []
     context_query_index: dict[tuple[str, str], list[tuple[int, int]]] = {}
     conflicting_query_keys: set[tuple[str, str]] = set()
+    ambiguous_query_keys: dict[tuple[str, str], str] = {}
     logbook_entries: list[dict[str, Any]] = []
     if logbook_results:
         for section_index, result in enumerate(logbook_results):
@@ -1033,22 +1048,33 @@ def _build_causal_timeline(
                     else None
                 )
                 identity_dict = indexed_identity if isinstance(indexed_identity, dict) else None
+                ambiguity_reason: str | None = None
                 if identity_dict is not None:
                     identity_conflict = _identity_conflict(entry, identity_dict)
                 elif entry_context is None:
-                    # No echoed context: the row may only qualify when it does
-                    # not contradict the joined run identity of the queried
-                    # context itself.
+                    # No echoed context: the row may only qualify when the
+                    # queried context resolves to exactly one joined run. A
+                    # context claimed by disagreeing runs, or with no joined
+                    # run at all, keeps request-scope membership but never a
+                    # run-specific causal link.
                     queried_context = result.get("context_id")
+                    queried_key = (
+                        queried_context.upper() if isinstance(queried_context, str) else None
+                    )
                     run_candidates = (
-                        run_identities_by_context.get(queried_context, [])
-                        if isinstance(queried_context, str)
-                        else []
+                        run_identities_by_context.get(queried_key, []) if queried_key else []
                     )
                     identity_conflict = any(_identity_conflict(entry, v) for v in run_candidates)
+                    ambiguity_reason = _query_attribution_ambiguity(
+                        queried_key,
+                        context_index.get(queried_key) if queried_key else None,
+                        bool(run_candidates),
+                    )
                 else:
                     identity_conflict = False
-                identity_ambiguous = indexed_identity == "AMBIGUOUS_CONTEXT_RUN"
+                identity_ambiguous = (
+                    ambiguity_reason is not None or indexed_identity == "AMBIGUOUS_CONTEXT_RUN"
+                )
                 entry_entity = entry.get("entity_id")
                 eligible_for_index = (
                     qualified_scope
@@ -1064,8 +1090,10 @@ def _build_causal_timeline(
                     and isinstance(entry_when, str)
                 ):
                     key = (entry_entity, entry_when)
-                    if identity_conflict or identity_ambiguous:
+                    if identity_conflict:
                         conflicting_query_keys.add(key)
+                    elif identity_ambiguous:
+                        ambiguous_query_keys[key] = ambiguity_reason or "AMBIGUOUS_CONTEXT_RUN"
                     elif eligible_for_index:
                         context_query_index.setdefault(key, []).append((section_index, entry_index))
                 direct_confirmed = identity_dict is not None and not identity_conflict
@@ -1098,7 +1126,7 @@ def _build_causal_timeline(
                                 "CONTEXT_IDENTITY_CONFLICT"
                                 if identity_conflict
                                 else (
-                                    "AMBIGUOUS_CONTEXT_RUN"
+                                    (ambiguity_reason or "AMBIGUOUS_CONTEXT_RUN")
                                     if identity_ambiguous
                                     else (
                                         "NO_ECHOED_CONTEXT_ID"
@@ -1146,6 +1174,9 @@ def _build_causal_timeline(
             )
             candidates = context_query_index.get(row_key, []) if row_key is not None else []
             identity_blocked = row_key is not None and row_key in conflicting_query_keys
+            attribution_ambiguity = (
+                ambiguous_query_keys.get(row_key) if row_key is not None else None
+            )
             row_context = change_context if isinstance(change_context, str) else None
             section_context = (
                 logbook_results[candidates[0][0]].get("context_id")
@@ -1158,7 +1189,9 @@ def _build_causal_timeline(
                 and section_context is not None
                 and row_context != section_context
             )
-            if len(candidates) == 1 and not conflict and not identity_blocked:
+            if attribution_ambiguity is not None:
+                missing_reason = attribution_ambiguity
+            elif len(candidates) == 1 and not conflict and not identity_blocked:
                 section_i, entry_i = candidates[0]
                 entry = logbook_results[section_i].get("entries", [])[entry_i]
                 entry_state = entry.get("state") if isinstance(entry, dict) else None
@@ -1293,6 +1326,36 @@ def _identity_conflict(row: dict[str, Any], run_identity: dict[str, Any]) -> boo
         if row_run != run_run:
             return True
     return False
+
+
+def _query_attribution_ambiguity(
+    queried_key: str | None,
+    indexed_identity: dict[str, Any] | str | None,
+    has_run_candidates: bool,
+) -> str | None:
+    """Return why a request-scoped row has no unique run attribution.
+
+    Request-scope membership stays qualified, but a run-specific causal link
+    requires exactly one joined run for the queried context. A missing query
+    context, a context claimed by disagreeing runs, and a context with no
+    joined run are all unattributable and keep the link unknown.
+
+    Args:
+        queried_key: Case-normalized context id the Logbook query used.
+        indexed_identity: The context index value for that context, if any.
+        has_run_candidates: Whether any joined run carries that context.
+
+    Returns:
+        ``AMBIGUOUS_CONTEXT_RUN`` or ``UNKNOWN_RUN`` when no unique run
+        attribution is possible, otherwise ``None``.
+    """
+    if queried_key is None:
+        return "UNKNOWN_RUN"
+    if indexed_identity == "AMBIGUOUS_CONTEXT_RUN":
+        return "AMBIGUOUS_CONTEXT_RUN"
+    if not has_run_candidates:
+        return "UNKNOWN_RUN"
+    return None
 
 
 def _runtime_generation_evidence() -> dict[str, Any]:
