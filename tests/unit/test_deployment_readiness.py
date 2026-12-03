@@ -368,6 +368,85 @@ class TestOwnerEdgeCases:
         assert data["states"]["owner"]["disabled_by"] == "config_entry"
 
 
+class TestKernelOwnership:
+    def test_readiness_is_routed_to_the_kernel_blocking_pool(
+        self, mock_mcp: Any, config_path: str
+    ) -> None:
+        import inspect
+
+        from tools import operations
+
+        register_deployment_readiness_tools(mock_mcp, config_path, "http://localhost:8123", "token")
+        tool = mock_mcp._tools["get_deployment_readiness"]
+
+        # The operation registry selects the bounded worker pool from this
+        # predicate; a blocking coroutine outside it can release its permit
+        # before the worker finishes on timeout.
+        assert inspect.iscoroutinefunction(tool)
+        assert tool.__module__ in operations._BLOCKING_COROUTINE_MODULES
+        assert "tools.deployment_readiness" in operations._BLOCKING_COROUTINE_MODULES
+
+
+class TestReviewHardening:
+    async def test_exact_entity_id_beats_earlier_unique_alias(
+        self, mock_mcp: Any, config_path: str
+    ) -> None:
+        tool = _register(mock_mcp, config_path, "http://localhost:8123", "token")
+        rows = [
+            {"entity_id": "automation.other", "unique_id": "living_room"},
+            {"entity_id": "automation.living_room", "unique_id": "other"},
+        ]
+        with (
+            patch(
+                "tools.deployment_readiness.make_ha_request",
+                return_value={
+                    "success": True,
+                    "data": [{"entity_id": "automation.living_room", "state": "on"}],
+                },
+            ),
+            patch(
+                "tools.deployment_readiness.load_registry_with_status",
+                return_value=({"present": True, "data": {"entities": rows}}, True),
+            ),
+            patch("tools.deployment_readiness.fetch_entry_state_evidence", return_value=None),
+            patch(
+                "tools.deployment_readiness.collect_execution_evidence",
+                return_value={"success": False, "error_code": "TRACE_NOT_RETAINED"},
+            ),
+        ):
+            data = await _call(tool, automation_id="automation.living_room")
+
+        assert data["owner"]["entity_id"] == "automation.living_room"
+        assert data["owner"]["config_item_id"] == "other"
+
+    async def test_registry_uncached_and_traces_window_strict(
+        self, mock_mcp: Any, config_path: str
+    ) -> None:
+        tool = _register(mock_mcp, config_path, "http://localhost:8123", "token")
+        captured: dict[str, Any] = {}
+
+        def trace_c(domain, item, run_id, start, end, limit, _url, _token, **kwargs):
+            captured.update(kwargs)
+            return {"success": False, "error_code": "TRACE_NOT_RETAINED"}
+
+        with (
+            patch(
+                "tools.deployment_readiness.make_ha_request",
+                return_value={"success": True, "data": []},
+            ),
+            patch(
+                "tools.deployment_readiness.load_registry_with_status",
+                return_value=({"present": True, "data": {"entities": []}}, True),
+            ) as loader,
+            patch("tools.deployment_readiness.fetch_entry_state_evidence", return_value=None),
+            patch("tools.deployment_readiness.collect_execution_evidence", side_effect=trace_c),
+        ):
+            await _call(tool, automation_id="evening")
+
+        assert loader.call_args.kwargs["use_cache"] is False
+        assert captured["strict_window"] is True
+
+
 class TestProjection:
     """The gates the read-only surface can actually prove."""
 

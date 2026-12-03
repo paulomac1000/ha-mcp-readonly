@@ -15,7 +15,6 @@ matches the runtime; the verdict then reports ``UNKNOWN`` instead of guessing.
 
 from __future__ import annotations
 
-import asyncio
 import re
 from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
@@ -103,7 +102,9 @@ def _registry_rows(config_path: str | None) -> tuple[list[dict[str, Any]], bool]
     """Return entity-registry rows and whether the registry itself was readable."""
     if config_path is None:
         return [], False
-    payload, readable = load_registry_with_status("core.entity_registry", config_path)
+    payload, readable = load_registry_with_status(
+        "core.entity_registry", config_path, use_cache=False
+    )
     data = payload.get("data") if isinstance(payload, dict) else None
     rows = data.get("entities") if isinstance(data, dict) else None
     if not isinstance(rows, list):
@@ -114,13 +115,18 @@ def _registry_rows(config_path: str | None) -> tuple[list[dict[str, Any]], bool]
 def _match_owner_row(
     domain: str, item_id: str, entity_id: str, registry_rows: list[dict[str, Any]]
 ) -> dict[str, Any] | None:
-    """Return the registry row for the owner, matching entity or unique id."""
+    """Return the registry row for the owner, matching entity or unique id.
+
+    Exact entity ids win over alias (unique_id) matches regardless of row
+    order, so a coincidental alias in an earlier row cannot steal the owner.
+    """
+    for row in registry_rows:
+        if row.get("entity_id") == entity_id:
+            return row
     for row in registry_rows:
         row_entity = row.get("entity_id")
         row_unique = row.get("unique_id")
         row_domain = row_entity.partition(".")[0] if isinstance(row_entity, str) else None
-        if row_entity == entity_id:
-            return row
         if row_domain != domain:
             continue
         if isinstance(row_unique, str) and row_unique == item_id:
@@ -200,6 +206,7 @@ def _trace_observation(
         ha_url,
         ha_token,
         no_runs_label=f"in the last {hours} hours",
+        strict_window=True,
     )
     meta: dict[str, Any] = {
         "status": "TRACE_UNAVAILABLE",
@@ -264,6 +271,9 @@ def _do_get_deployment_readiness(
         # UI-created automations keep the configuration id in unique_id while
         # the entity object id is separate; traces follow the configuration id.
         config_item_id = matched_row["unique_id"]
+    # Collect trace evidence before the auxiliary lifecycle request: a stalled
+    # config-entry endpoint must not consume the shared deadline first.
+    trace, trace_meta = _trace_observation(domain, config_item_id, hours, ha_url, ha_token)
     entry_evidence = fetch_entry_state_evidence(ha_url, ha_token)
     entry_lifecycle_state: str | None = None
     if entry_evidence is not None and matched_row is not None:
@@ -294,7 +304,6 @@ def _do_get_deployment_readiness(
         owner["state"] = "UNKNOWN"
         owner["reason"] = "OWNER_ROW_WITHOUT_ENTITY_OR_STATE"
     helpers, helper_meta = _helpers_observation(helper_entities, states)
-    trace, trace_meta = _trace_observation(domain, config_item_id, hours, ha_url, ha_token)
 
     source_sync = classify_source_sync(
         SourceSyncObservation(expected_digest=expected_source_digest, deployed_digest=None)
@@ -434,8 +443,10 @@ def register_deployment_readiness_tools(
                 return _invalid(
                     "expected_source_digest must be 'sha256:' followed by 64 lowercase hex characters"
                 )
-            result = await asyncio.to_thread(
-                _do_get_deployment_readiness,
+            # The operation registry runs this coroutine in its bounded
+            # worker pool and holds the permit until the worker finishes, so
+            # the blocking collectors must not be nested in another thread.
+            result = _do_get_deployment_readiness(
                 automation_id,
                 expected_source_digest,
                 hours,

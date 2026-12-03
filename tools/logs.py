@@ -575,6 +575,37 @@ def _do_get_log_insights(
     return result
 
 
+def _owner_component_attribution(component: str, owner_component: str) -> str | None:
+    """Classify how a log component relates to the requested owner scope.
+
+    Only an exact component identity (or a dotted suffix on a component
+    boundary) is owner evidence. A substring match is a search convenience,
+    never proof that the line belongs to the requested owner.
+
+    Args:
+        component: The parsed log component/logger name.
+        owner_component: The caller's owner scope.
+
+    Returns:
+        ``EXACT``, ``SUBSTRING`` or ``None`` when unrelated.
+    """
+    if not component or not owner_component:
+        return None
+    component_key = component.strip().lower()
+    owner_key = owner_component.strip().lower()
+    if not component_key or not owner_key:
+        return None
+    if (
+        component_key == owner_key
+        or component_key.endswith("." + owner_key)
+        or f".{owner_key}." in component_key
+    ):
+        return "EXACT"
+    if owner_key in component_key:
+        return "SUBSTRING"
+    return None
+
+
 def _do_analyze_log_errors(
     log_source: str = "current",
     max_results: int = 50,
@@ -673,6 +704,9 @@ def _do_analyze_log_errors(
     current_generation_start = marker_indices[-1] if marker_indices else None
     critical_error_count = 0
     owner_level_counts: Counter[str] = Counter()
+    owner_exact_components: set[str] = set()
+    owner_substring_components: set[str] = set()
+    owner_substring_counts: Counter[str] = Counter()
 
     errors: list[dict[str, Any]] = []
     warnings: list[dict[str, Any]] = []
@@ -709,10 +743,17 @@ def _do_analyze_log_errors(
         component = event.component
         message = event.message
 
+        attribution = _owner_component_attribution(component, owner_component or "")
+        if attribution == "EXACT":
+            owner_exact_components.add(component)
+        elif attribution == "SUBSTRING":
+            owner_substring_components.add(component)
         if level in {"ERROR", "WARNING"}:
             session.consider(event, line_index)
-            if owner_component and owner_component.lower() in component.lower():
+            if attribution == "EXACT":
                 owner_level_counts[level] += 1
+            elif attribution == "SUBSTRING":
+                owner_substring_counts[level] += 1
 
         if level == "ERROR":
             errors.append(
@@ -819,6 +860,12 @@ def _do_analyze_log_errors(
             "ERROR": owner_level_counts.get("ERROR", 0),
             "WARNING": owner_level_counts.get("WARNING", 0),
         }
+        if owner_exact_components:
+            attribution_class = "EXACT_COMPONENT"
+        elif owner_substring_components:
+            attribution_class = "SUBSTRING_ONLY"
+        else:
+            attribution_class = "NO_EXACT_MATCH"
         if owner_counts["ERROR"] or owner_counts["WARNING"]:
             owner_outcome = "OWNER_ERRORS_OBSERVED"
             owner_clean_claim = "NOT_APPLICABLE"
@@ -828,6 +875,7 @@ def _do_analyze_log_errors(
             owner_clean_claim = "UNVERIFIED"
     else:
         owner_counts = None
+        attribution_class = "NOT_REQUESTED"
         owner_outcome = "NOT_REQUESTED"
         owner_clean_claim = None
     grouped_signatures, grouped_omitted = session.pattern_entries(max_results)
@@ -870,6 +918,13 @@ def _do_analyze_log_errors(
         "cutoff_reason": cutoff_reason,
         "owner_receipt": {
             "owner_scope": owner_component,
+            "attribution": {
+                "class": attribution_class,
+                "exact_matches": sum(owner_level_counts.values()),
+                "substring_only_matches": sum(owner_substring_counts.values()),
+                "exact_components": sorted(owner_exact_components)[:5],
+                "substring_only_components": sorted(owner_substring_components)[:5],
+            },
             "owner_outcome": owner_outcome,
             "owner_clean_claim": owner_clean_claim,
             "owner_raw_level_counts": owner_counts,
@@ -927,11 +982,18 @@ def _do_analyze_log_errors(
         digest_extra={
             "owner_scope": owner_component,
             "owner_counts": owner_counts,
+            "owner_attribution_class": attribution_class if owner_component else "NOT_REQUESTED",
             "bounds": [since_source_time, until_source_time, source_timezone],
         },
         pattern_limit=max_results,
     )
     clean_claim_status, clean_claim_reasons = log_evidence.clean_claim(evidence, owner_outcome)
+    if owner_component and attribution_class != "EXACT_COMPONENT":
+        clean_claim_status = "UNVERIFIED"
+        clean_claim_reasons = [
+            *clean_claim_reasons,
+            f"OWNER_ATTRIBUTION_{attribution_class}",
+        ]
     if owner_counts is not None and not (owner_counts["ERROR"] or owner_counts["WARNING"]):
         # Drive the owner verdict from the single verification gate so a clean
         # claim can never contradict it (partial coverage, untrusted or

@@ -25,6 +25,7 @@ from tools.blueprints import register_blueprint_tools
 # Import tools directly for testing
 from tools.config import register_config_tools
 from tools.config_entries import register_config_entry_tools
+from tools.deployment_readiness import register_deployment_readiness_tools
 from tools.dev_tools import register_dev_tools
 from tools.devices import register_device_tools
 from tools.diagnostics import register_diagnostics_tools
@@ -114,6 +115,7 @@ def real_mcp() -> MockMCP:
     register_area_tools(mcp, HA_CONFIG_PATH, HA_URL, HA_TOKEN)
     register_integration_tools(mcp, HA_CONFIG_PATH, HA_URL, HA_TOKEN)
     register_traces_tools(mcp, HA_URL, HA_TOKEN)
+    register_deployment_readiness_tools(mcp, HA_CONFIG_PATH, HA_URL, HA_TOKEN)
 
     return mcp
 
@@ -556,16 +558,23 @@ class TestDeploymentReadiness:
     """The readiness tool against the real configured instance."""
 
     def test_readiness_projection_for_existing_automation(self, real_mcp, sample_entities):
-        result = real_mcp.call_tool("get_deployment_readiness", automation_id="automation.sun")
-        data = json.loads(result)
-        if data.get("success") is True:
-            assert data["tool"] == "get_deployment_readiness"
-            assert data["physical_ack"]["state"] == "PHYSICAL_ACK_UNKNOWN"
-            assert data["verdict"] in {"READY", "NOT_READY", "UNKNOWN", "RUNTIME_STALE"}
-            assert data["states"]
-            assert data["source_attestation"]["state"] == "UNATTESTED_RUNTIME_BINDING"
-        else:
-            assert data["error"]["code"] in {"INVALID_ARGUMENTS", "INTERNAL_ERROR"}
+        listed = json.loads(real_mcp.call_tool("list_automations"))
+        automations = listed.get("automations") or []
+        owner_id = next(
+            (a.get("id") for a in automations if isinstance(a.get("id"), str) and a.get("id")),
+            None,
+        )
+        if owner_id is None:
+            import pytest
+
+            pytest.skip("No automation with an identifier for the readiness fixture")
+        data = json.loads(real_mcp.call_tool("get_deployment_readiness", automation_id=owner_id))
+        assert data["success"] is True, data
+        assert data["tool"] == "get_deployment_readiness"
+        assert data["physical_ack"]["state"] == "PHYSICAL_ACK_UNKNOWN"
+        assert data["verdict"] in {"READY", "NOT_READY", "UNKNOWN", "RUNTIME_STALE"}
+        assert data["states"]
+        assert data["source_attestation"]["state"] == "UNATTESTED_RUNTIME_BINDING"
 
     def test_readiness_rejects_empty_owner(self, real_mcp):
         result = real_mcp.call_tool("get_deployment_readiness", automation_id="")

@@ -16,7 +16,9 @@ from tools.observability import increment_invocation, start_tool_context
 from tools.redaction import sanitize_response_data
 from tools.utils import build_meta
 
-_BLOCKING_COROUTINE_MODULES = frozenset({"tools.history", "tools.storage"})
+_BLOCKING_COROUTINE_MODULES = frozenset(
+    {"tools.history", "tools.storage", "tools.deployment_readiness"}
+)
 
 
 @dataclass(frozen=True, slots=True)

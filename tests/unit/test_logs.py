@@ -1231,6 +1231,75 @@ class TestOwnerScopedReceipt:
         assert receipt["reason"] is None
         assert result["analysis_outcome"] == "ERRORS_OBSERVED"
 
+    def test_substring_component_is_not_an_exact_owner_match(self, mock_mcp, config_path):
+        log = Path(config_path) / "home-assistant.log"
+        log.write_text(
+            "2099-01-01 12:00:00.000 INFO (MainThread) [homeassistant.core] Starting Home Assistant\n"
+            "2099-01-01 12:01:00.000 ERROR (MainThread) [custom_components.climate_extra] decoy boom\n",
+            encoding="utf-8",
+        )
+        register_log_tools(mock_mcp, config_path)
+        result = json.loads(mock_mcp._tools["analyze_log_errors"](owner_component="climate"))
+
+        receipt = result["owner_receipt"]
+        assert receipt["owner_raw_level_counts"] == {"ERROR": 0, "WARNING": 0}
+        assert receipt["owner_outcome"] == "OWNER_NO_ERRORS_OBSERVED_UNVERIFIED"
+        assert receipt["owner_clean_claim"] == "UNVERIFIED"
+        attribution = receipt["attribution"]
+        assert attribution["class"] == "SUBSTRING_ONLY"
+        assert attribution["substring_only_matches"] == 1
+        assert attribution["exact_matches"] == 0
+        assert "OWNER_ATTRIBUTION_SUBSTRING_ONLY" in receipt["clean_claim_reasons"]
+
+    def test_descendant_logger_is_exact_owner_evidence(self, mock_mcp, config_path):
+        log = Path(config_path) / "home-assistant.log"
+        log.write_text(
+            "2099-01-01 12:00:00.000 INFO (MainThread) [homeassistant.core] Starting Home Assistant\n"
+            "2099-01-01 12:01:00.000 ERROR (MainThread) "
+            "[homeassistant.components.climate.core] descendant boom\n",
+            encoding="utf-8",
+        )
+        register_log_tools(mock_mcp, config_path)
+        receipt = json.loads(mock_mcp._tools["analyze_log_errors"](owner_component="climate"))[
+            "owner_receipt"
+        ]
+        assert receipt["owner_outcome"] == "OWNER_ERRORS_OBSERVED"
+        assert receipt["attribution"]["class"] == "EXACT_COMPONENT"
+        assert "homeassistant.components.climate.core" in receipt["attribution"]["exact_components"]
+
+    def test_owner_without_matching_component_is_unverified(self, mock_mcp, config_path):
+        log = Path(config_path) / "home-assistant.log"
+        log.write_text(
+            "2099-01-01 12:00:00.000 INFO (MainThread) [homeassistant.core] Starting Home Assistant\n"
+            "2099-01-01 12:01:00.000 ERROR (MainThread) [homeassistant.components.light] other boom\n",
+            encoding="utf-8",
+        )
+        register_log_tools(mock_mcp, config_path)
+        result = json.loads(mock_mcp._tools["analyze_log_errors"](owner_component="climate"))
+
+        receipt = result["owner_receipt"]
+        assert receipt["owner_raw_level_counts"] == {"ERROR": 0, "WARNING": 0}
+        assert receipt["owner_outcome"] == "OWNER_NO_ERRORS_OBSERVED_UNVERIFIED"
+        assert receipt["attribution"]["class"] == "NO_EXACT_MATCH"
+        assert "OWNER_ATTRIBUTION_NO_EXACT_MATCH" in receipt["clean_claim_reasons"]
+
+    def test_exact_component_still_counts_owner_errors(self, mock_mcp, config_path):
+        log = Path(config_path) / "home-assistant.log"
+        log.write_text(
+            "2099-01-01 12:00:00.000 INFO (MainThread) [homeassistant.core] Starting Home Assistant\n"
+            "2099-01-01 12:01:00.000 ERROR (MainThread) [homeassistant.components.climate] owner boom\n",
+            encoding="utf-8",
+        )
+        register_log_tools(mock_mcp, config_path)
+        result = json.loads(mock_mcp._tools["analyze_log_errors"](owner_component="climate"))
+
+        receipt = result["owner_receipt"]
+        assert receipt["owner_outcome"] == "OWNER_ERRORS_OBSERVED"
+        assert receipt["owner_raw_level_counts"] == {"ERROR": 1, "WARNING": 0}
+        assert receipt["attribution"]["class"] == "EXACT_COMPONENT"
+        assert receipt["attribution"]["exact_matches"] == 1
+        assert receipt["attribution"]["substring_only_matches"] == 0
+
     def test_owner_errors_counted_within_requested_window(self, mock_mcp, config_path):
         log = Path(config_path) / "home-assistant.log"
         log.write_text(
