@@ -245,6 +245,7 @@ def create_mcp_server() -> FastMCP:
     from tools.composite import register_composite_tools
     from tools.config import register_config_tools
     from tools.config_entries import register_config_entry_tools
+    from tools.deployment_readiness import register_deployment_readiness_tools
     from tools.dev_tools import register_dev_tools
     from tools.devices import register_device_tools
     from tools.diagnostics import register_diagnostics_tools
@@ -289,6 +290,7 @@ def create_mcp_server() -> FastMCP:
     register_categories_tools(operations, HA_CONFIG_PATH)
     register_helpers_health_tools(operations, HA_URL, HA_TOKEN)
     register_traces_tools(operations, HA_URL, HA_TOKEN)
+    register_deployment_readiness_tools(operations, HA_CONFIG_PATH, HA_URL, HA_TOKEN)
     register_capability_tools(operations)
 
     registered = registry.names()

@@ -28,7 +28,6 @@ Contract validated at this boundary:
   contract).
 """
 
-import asyncio
 import json
 from typing import Any
 from unittest.mock import patch
@@ -41,8 +40,8 @@ def _register(mock_mcp: Any, config_path: str, ha_url: str, ha_token: str) -> An
     return mock_mcp._tools["get_deployment_readiness"]
 
 
-def _call(tool: Any, **kwargs: Any) -> dict[str, Any]:
-    return json.loads(asyncio.run(tool(**kwargs)))
+async def _call(tool: Any, **kwargs: Any) -> dict[str, Any]:
+    return json.loads(await tool(**kwargs))
 
 
 class TestRegistration:
@@ -58,13 +57,13 @@ class TestRegistration:
 class TestValidation:
     async def test_missing_automation_id_rejected(self, mock_mcp: Any, config_path: str) -> None:
         tool = _register(mock_mcp, config_path, "http://localhost:8123", "token")
-        result = _call(tool, automation_id="")
+        result = await _call(tool, automation_id="")
         assert result["success"] is False
         assert result["error"]["code"] == "INVALID_ARGUMENTS"
 
     async def test_hours_out_of_bounds_rejected(self, mock_mcp: Any, config_path: str) -> None:
         tool = _register(mock_mcp, config_path, "http://localhost:8123", "token")
-        result = _call(tool, automation_id="evening_lights", hours=0)
+        result = await _call(tool, automation_id="evening_lights", hours=0)
         assert result["success"] is False
         assert result["error"]["code"] == "INVALID_ARGUMENTS"
 
@@ -72,7 +71,7 @@ class TestValidation:
         self, mock_mcp: Any, config_path: str
     ) -> None:
         tool = _register(mock_mcp, config_path, "http://localhost:8123", "token")
-        result = _call(tool, automation_id="evening_lights", baseline_hours=500)
+        result = await _call(tool, automation_id="evening_lights", baseline_hours=500)
         assert result["success"] is False
         assert result["error"]["code"] == "INVALID_ARGUMENTS"
 
@@ -80,7 +79,9 @@ class TestValidation:
         self, mock_mcp: Any, config_path: str
     ) -> None:
         tool = _register(mock_mcp, config_path, "http://localhost:8123", "token")
-        result = _call(tool, automation_id="evening_lights", expected_source_digest="not-a-digest")
+        result = await _call(
+            tool, automation_id="evening_lights", expected_source_digest="not-a-digest"
+        )
         assert result["success"] is False
         assert result["error"]["code"] == "INVALID_ARGUMENTS"
 
@@ -94,6 +95,207 @@ class TestExceptionHandler:
             "tools.deployment_readiness._do_get_deployment_readiness",
             side_effect=RuntimeError("registry exploded"),
         ):
-            result = _call(tool, automation_id="evening_lights")
+            result = await _call(tool, automation_id="evening_lights")
         assert result["success"] is False
         assert "registry exploded" in json.dumps(result["error"])
+
+
+class TestProjection:
+    """The gates the read-only surface can actually prove."""
+
+    def _register(self, mock_mcp: Any, config_path: str) -> Any:
+        tool = _register(mock_mcp, config_path, "http://localhost:8123", "token")
+        return tool
+
+    def _states(self, *rows: dict[str, Any]) -> dict[str, Any]:
+        return {"success": True, "data": list(rows)}
+
+    @staticmethod
+    def _registry(disabled_by: str | None = None) -> tuple[dict[str, Any], bool]:
+        return (
+            {
+                "data": {
+                    "entities": [
+                        {
+                            "entity_id": "automation.evening_lights",
+                            "unique_id": "evening_lights",
+                            "disabled_by": disabled_by,
+                        }
+                    ]
+                }
+            },
+            True,
+        )
+
+    @staticmethod
+    def _trace(run_state: str = "finished") -> dict[str, Any]:
+        return {
+            "success": True,
+            "response": {
+                "evidence": [
+                    {
+                        "run_id": "run-1",
+                        "timestamp": {
+                            "start": "2026-01-01T01:29:00+00:00",
+                            "finish": "2026-01-01T01:30:00+00:00",
+                        },
+                        "script_execution": run_state,
+                    }
+                ],
+                "retention": {"omitted_runs": 0, "skipped_unavailable_runs": 0},
+            },
+        }
+
+    async def test_loaded_owner_reports_green_facts_but_never_ready(
+        self, mock_mcp: Any, config_path: str
+    ) -> None:
+        tool = self._register(mock_mcp, config_path)
+        with (
+            patch(
+                "tools.deployment_readiness.make_ha_request",
+                return_value=self._states(
+                    {"entity_id": "automation.evening_lights", "state": "on"},
+                    {"entity_id": "input_boolean.gate", "state": "on"},
+                ),
+            ),
+            patch(
+                "tools.deployment_readiness.load_registry_with_status",
+                return_value=self._registry(),
+            ),
+            patch(
+                "tools.deployment_readiness.fetch_entry_state_evidence",
+                return_value=None,
+            ),
+            patch(
+                "tools.deployment_readiness.collect_execution_evidence",
+                return_value=self._trace(),
+            ),
+        ):
+            data = await _call(
+                tool, automation_id="evening_lights", helper_entities="input_boolean.gate"
+            )
+
+        states = data["states"]
+        assert states["owner"]["state"] == "OWNER_LOADED"
+        assert states["helpers"]["state"] == "OK"
+        assert states["trigger"]["state"] == "TRIGGER_ACTIVE"
+        assert states["behavior"]["state"] == "BEHAVIOR_OBSERVED"
+        assert states["source_sync"]["state"] == "UNKNOWN"
+        assert data["verdict"] == "UNKNOWN"
+        assert data["physical_ack"]["state"] == "PHYSICAL_ACK_UNKNOWN"
+        assert data["evidence_scope"] == "HOME_ASSISTANT_READ_ONLY"
+
+    async def test_disabled_owner_is_not_ready(self, mock_mcp: Any, config_path: str) -> None:
+        tool = self._register(mock_mcp, config_path)
+        with (
+            patch(
+                "tools.deployment_readiness.make_ha_request",
+                return_value=self._states(
+                    {"entity_id": "automation.evening_lights", "state": "off"}
+                ),
+            ),
+            patch(
+                "tools.deployment_readiness.load_registry_with_status",
+                return_value=self._registry(disabled_by="user"),
+            ),
+            patch(
+                "tools.deployment_readiness.fetch_entry_state_evidence",
+                return_value=None,
+            ),
+            patch(
+                "tools.deployment_readiness.collect_execution_evidence",
+                return_value={"success": False, "error_code": "TRACE_NOT_RETAINED"},
+            ),
+        ):
+            data = await _call(tool, automation_id="automation.evening_lights")
+
+        assert data["states"]["owner"]["state"] == "ENTITY_DISABLED"
+        assert data["verdict"] == "NOT_READY"
+
+    async def test_unauthorized_trace_stays_unknown(self, mock_mcp: Any, config_path: str) -> None:
+        tool = self._register(mock_mcp, config_path)
+        with (
+            patch(
+                "tools.deployment_readiness.make_ha_request",
+                return_value=self._states(
+                    {"entity_id": "automation.evening_lights", "state": "on"}
+                ),
+            ),
+            patch(
+                "tools.deployment_readiness.load_registry_with_status",
+                return_value=self._registry(),
+            ),
+            patch(
+                "tools.deployment_readiness.fetch_entry_state_evidence",
+                return_value=None,
+            ),
+            patch(
+                "tools.deployment_readiness.collect_execution_evidence",
+                return_value={"success": False, "error_code": "TRACE_UNAUTHORIZED"},
+            ),
+        ):
+            data = await _call(tool, automation_id="evening_lights")
+
+        assert data["states"]["trigger"]["state"] == "UNKNOWN"
+        assert data["states"]["trigger"]["trace_authorization"] == "TRACE_UNAUTHORIZED"
+        assert data["states"]["behavior"]["state"] == "UNKNOWN"
+        assert data["trace_evidence"]["status"] == "TRACE_UNAUTHORIZED"
+
+    async def test_unreadable_registry_does_not_claim_missing(
+        self, mock_mcp: Any, config_path: str
+    ) -> None:
+        tool = self._register(mock_mcp, config_path)
+        with (
+            patch(
+                "tools.deployment_readiness.make_ha_request",
+                return_value=self._states({"entity_id": "sensor.unrelated", "state": "on"}),
+            ),
+            patch(
+                "tools.deployment_readiness.load_registry_with_status",
+                return_value=({}, False),
+            ),
+            patch(
+                "tools.deployment_readiness.fetch_entry_state_evidence",
+                return_value=None,
+            ),
+            patch(
+                "tools.deployment_readiness.collect_execution_evidence",
+                return_value={"success": False, "error_code": "TRACE_NOT_RETAINED"},
+            ),
+        ):
+            data = await _call(tool, automation_id="evening_lights")
+
+        assert data["states"]["owner"]["state"] == "UNKNOWN"
+        assert data["states"]["owner"]["reason"] == "OWNER_REGISTRY_UNAVAILABLE"
+        assert data["verdict"] == "UNKNOWN"
+
+    async def test_uninitialized_helper_keeps_helpers_unknown(
+        self, mock_mcp: Any, config_path: str
+    ) -> None:
+        tool = self._register(mock_mcp, config_path)
+        with (
+            patch(
+                "tools.deployment_readiness.make_ha_request",
+                return_value=self._states(
+                    {"entity_id": "automation.evening_lights", "state": "on"},
+                    {"entity_id": "input_boolean.gate", "state": "unavailable"},
+                ),
+            ),
+            patch(
+                "tools.deployment_readiness.load_registry_with_status",
+                return_value=self._registry(),
+            ),
+            patch(
+                "tools.deployment_readiness.fetch_entry_state_evidence",
+                return_value=None,
+            ),
+            patch(
+                "tools.deployment_readiness.collect_execution_evidence",
+                return_value=self._trace(),
+            ),
+        ):
+            data = await _call(
+                tool, automation_id="evening_lights", helper_entities="input_boolean.gate"
+            )
+
+        assert data["states"]["helpers"]["state"] == "UNKNOWN"
