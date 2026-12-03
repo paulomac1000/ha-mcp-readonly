@@ -128,7 +128,7 @@ def _owner(**overrides: Any) -> OwnerObservation:
 def _trace(
     runs: tuple[dict[str, Any], ...], authorization: str = TRACE_AUTHORIZED
 ) -> TraceObservation:
-    return TraceObservation(authorization=authorization, post_boot_runs=runs)
+    return TraceObservation(authorization=authorization, runs_in_window=runs)
 
 
 def _green_source() -> SourceSyncObservation:
@@ -281,7 +281,7 @@ def test_trigger_active_with_post_boot_run() -> None:
     assert result["state"] == TRIGGER_ACTIVE
 
 
-def test_trigger_not_evidenced_when_no_post_boot_runs() -> None:
+def test_trigger_not_evidenced_when_no_runs_in_window() -> None:
     result = classify_trigger_active(_trace(()))
     assert result["state"] == TRIGGER_NOT_EVIDENCED
 
@@ -302,7 +302,7 @@ def test_behavior_observed_with_finished_post_boot_run() -> None:
     assert result["state"] == BEHAVIOR_OBSERVED
 
 
-def test_behavior_not_evidenced_when_no_post_boot_runs() -> None:
+def test_behavior_not_evidenced_when_no_runs_in_window() -> None:
     result = classify_behavior_observed(_trace(()))
     assert result["state"] == NO_POST_BOOT_EXECUTION_EVIDENCE
 

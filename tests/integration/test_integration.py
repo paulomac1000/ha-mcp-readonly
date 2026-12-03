@@ -552,6 +552,28 @@ class TestDiagnosticsTools:
 # ============================================================
 
 
+class TestDeploymentReadiness:
+    """The readiness tool against the real configured instance."""
+
+    def test_readiness_projection_for_existing_automation(self, real_mcp, sample_entities):
+        result = real_mcp.call_tool("get_deployment_readiness", automation_id="automation.sun")
+        data = json.loads(result)
+        if data.get("success") is True:
+            assert data["tool"] == "get_deployment_readiness"
+            assert data["physical_ack"]["state"] == "PHYSICAL_ACK_UNKNOWN"
+            assert data["verdict"] in {"READY", "NOT_READY", "UNKNOWN", "RUNTIME_STALE"}
+            assert data["states"]
+            assert data["source_attestation"]["state"] == "UNATTESTED_RUNTIME_BINDING"
+        else:
+            assert data["error"]["code"] in {"INVALID_ARGUMENTS", "INTERNAL_ERROR"}
+
+    def test_readiness_rejects_empty_owner(self, real_mcp):
+        result = real_mcp.call_tool("get_deployment_readiness", automation_id="")
+        data = json.loads(result)
+        assert data["success"] is False
+        assert data["error"]["code"] == "INVALID_ARGUMENTS"
+
+
 class TestAutomationTools:
     """Test automations.py tools against real automations."""
 

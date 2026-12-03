@@ -86,6 +86,20 @@ class TestValidation:
         assert result["error"]["code"] == "INVALID_ARGUMENTS"
 
 
+class TestParameterTypes:
+    async def test_non_string_digest_rejected(self, mock_mcp: Any, config_path: str) -> None:
+        tool = _register(mock_mcp, config_path, "http://localhost:8123", "token")
+        data = await _call(tool, automation_id="evening_lights", expected_source_digest=123)
+        assert data["success"] is False
+        assert data["error"]["code"] == "INVALID_ARGUMENTS"
+
+    async def test_non_string_helpers_rejected(self, mock_mcp: Any, config_path: str) -> None:
+        tool = _register(mock_mcp, config_path, "http://localhost:8123", "token")
+        data = await _call(tool, automation_id="evening_lights", helper_entities=["a"])
+        assert data["success"] is False
+        assert data["error"]["code"] == "INVALID_ARGUMENTS"
+
+
 class TestExceptionHandler:
     async def test_unexpected_failure_returns_error_envelope(
         self, mock_mcp: Any, config_path: str
@@ -98,6 +112,260 @@ class TestExceptionHandler:
             result = await _call(tool, automation_id="evening_lights")
         assert result["success"] is False
         assert "registry exploded" in json.dumps(result["error"])
+
+
+class TestOwnerIdentity:
+    """Entity id, configuration id and the owning config entry are distinct."""
+
+    async def test_dotted_non_owner_id_rejected(self, mock_mcp: Any, config_path: str) -> None:
+        tool = _register(mock_mcp, config_path, "http://localhost:8123", "token")
+        data = await _call(tool, automation_id="light.kitchen")
+        assert data["success"] is False
+        assert data["error"]["code"] == "INVALID_ARGUMENTS"
+
+    async def test_idle_script_is_loaded(self, mock_mcp: Any, config_path: str) -> None:
+        tool = _register(mock_mcp, config_path, "http://localhost:8123", "token")
+        with (
+            patch(
+                "tools.deployment_readiness.make_ha_request",
+                return_value={
+                    "success": True,
+                    "data": [{"entity_id": "script.evening", "state": "off"}],
+                },
+            ),
+            patch(
+                "tools.deployment_readiness.load_registry_with_status",
+                return_value=(
+                    {
+                        "present": True,
+                        "data": {
+                            "entities": [{"entity_id": "script.evening", "unique_id": "evening"}]
+                        },
+                    },
+                    True,
+                ),
+            ),
+            patch("tools.deployment_readiness.fetch_entry_state_evidence", return_value=None),
+            patch(
+                "tools.deployment_readiness.collect_execution_evidence",
+                return_value={"success": False, "error_code": "TRACE_NOT_RETAINED"},
+            ),
+        ):
+            data = await _call(tool, automation_id="script.evening")
+
+        assert data["states"]["owner"]["state"] == "OWNER_LOADED"
+
+    async def test_unique_id_and_entity_id_are_both_resolved(
+        self, mock_mcp: Any, config_path: str
+    ) -> None:
+        tool = _register(mock_mcp, config_path, "http://localhost:8123", "token")
+        captured: dict[str, Any] = {}
+
+        def trace_c(domain, item, run_id, start, end, limit, _url, _token, **kwargs):
+            captured["domain"] = domain
+            captured["item"] = item
+            return {"success": False, "error_code": "TRACE_NOT_RETAINED"}
+
+        with (
+            patch(
+                "tools.deployment_readiness.make_ha_request",
+                return_value={
+                    "success": True,
+                    "data": [{"entity_id": "automation.ui_owner", "state": "on"}],
+                },
+            ),
+            patch(
+                "tools.deployment_readiness.load_registry_with_status",
+                return_value=(
+                    {
+                        "present": True,
+                        "data": {
+                            "entities": [
+                                {
+                                    "entity_id": "automation.ui_owner",
+                                    "unique_id": "config_id",
+                                }
+                            ]
+                        },
+                    },
+                    True,
+                ),
+            ),
+            patch("tools.deployment_readiness.fetch_entry_state_evidence", return_value=None),
+            patch("tools.deployment_readiness.collect_execution_evidence", side_effect=trace_c),
+        ):
+            data = await _call(tool, automation_id="config_id")
+
+        assert captured == {"domain": "automation", "item": "config_id"}
+        assert data["owner"]["config_item_id"] == "config_id"
+        assert data["owner"]["entity_id"] == "automation.ui_owner"
+        assert data["states"]["owner"]["state"] == "OWNER_LOADED"
+
+    async def test_owner_config_entry_lifecycle_is_followed(
+        self, mock_mcp: Any, config_path: str
+    ) -> None:
+        from tools.config_entry_lifecycle import ConfigEntryStateEvidence
+
+        tool = _register(mock_mcp, config_path, "http://localhost:8123", "token")
+        evidence = ConfigEntryStateEvidence(
+            states={"ce1": "not_loaded"},
+            rows=(),
+            complete=True,
+            disabled_owner_ids=frozenset(),
+            known_owner_ids=frozenset({"ce1"}),
+        )
+        with (
+            patch(
+                "tools.deployment_readiness.make_ha_request",
+                return_value={
+                    "success": True,
+                    "data": [{"entity_id": "automation.evening_lights", "state": "on"}],
+                },
+            ),
+            patch(
+                "tools.deployment_readiness.load_registry_with_status",
+                return_value=(
+                    {
+                        "present": True,
+                        "data": {
+                            "entities": [
+                                {
+                                    "entity_id": "automation.evening_lights",
+                                    "unique_id": "evening_lights",
+                                    "config_entry_id": "ce1",
+                                }
+                            ]
+                        },
+                    },
+                    True,
+                ),
+            ),
+            patch("tools.deployment_readiness.fetch_entry_state_evidence", return_value=evidence),
+            patch(
+                "tools.deployment_readiness.collect_execution_evidence",
+                return_value={"success": False, "error_code": "TRACE_NOT_RETAINED"},
+            ),
+        ):
+            data = await _call(tool, automation_id="evening_lights")
+
+        assert data["states"]["owner"]["state"] == "CONFIG_PRESENT_NOT_LOADED"
+        assert data["source_attestation"]["state"] == "UNATTESTED_RUNTIME_BINDING"
+
+
+class TestOwnerEdgeCases:
+    async def test_live_owner_without_registry_row_is_loaded(
+        self, mock_mcp: Any, config_path: str
+    ) -> None:
+        tool = _register(mock_mcp, config_path, "http://localhost:8123", "token")
+        with (
+            patch(
+                "tools.deployment_readiness.make_ha_request",
+                return_value={
+                    "success": True,
+                    "data": [{"entity_id": "automation.evening_lights", "state": "on"}],
+                },
+            ),
+            patch(
+                "tools.deployment_readiness.load_registry_with_status",
+                return_value=({"present": True, "data": {"entities": []}}, True),
+            ),
+            patch("tools.deployment_readiness.fetch_entry_state_evidence", return_value=None),
+            patch(
+                "tools.deployment_readiness.collect_execution_evidence",
+                return_value={"success": False, "error_code": "TRACE_NOT_RETAINED"},
+            ),
+        ):
+            data = await _call(tool, automation_id="evening_lights")
+
+        assert data["states"]["owner"]["state"] == "OWNER_LOADED"
+
+    async def test_unique_id_does_not_match_another_domain(
+        self, mock_mcp: Any, config_path: str
+    ) -> None:
+        tool = _register(mock_mcp, config_path, "http://localhost:8123", "token")
+        captured: dict[str, Any] = {}
+
+        def trace_c(domain, item, run_id, start, end, limit, _url, _token, **kwargs):
+            captured["domain"] = domain
+            captured["item"] = item
+            return {"success": False, "error_code": "TRACE_NOT_RETAINED"}
+
+        with (
+            patch(
+                "tools.deployment_readiness.make_ha_request",
+                return_value={"success": True, "data": []},
+            ),
+            patch(
+                "tools.deployment_readiness.load_registry_with_status",
+                return_value=(
+                    {
+                        "present": True,
+                        "data": {
+                            "entities": [{"entity_id": "script.evening", "unique_id": "evening"}]
+                        },
+                    },
+                    True,
+                ),
+            ),
+            patch("tools.deployment_readiness.fetch_entry_state_evidence", return_value=None),
+            patch("tools.deployment_readiness.collect_execution_evidence", side_effect=trace_c),
+        ):
+            data = await _call(tool, automation_id="evening")
+
+        assert captured == {"domain": "automation", "item": "evening"}
+        assert data["owner"]["entity_id"] == "automation.evening"
+        assert data["states"]["owner"]["state"] == "UNKNOWN"
+        assert data["states"]["owner"]["reason"] == "OWNER_NOT_OBSERVED"
+
+    async def test_entry_disabled_marks_owner_disabled(
+        self, mock_mcp: Any, config_path: str
+    ) -> None:
+        from tools.config_entry_lifecycle import ConfigEntryStateEvidence
+
+        tool = _register(mock_mcp, config_path, "http://localhost:8123", "token")
+        evidence = ConfigEntryStateEvidence(
+            states={"ce1": "not_loaded"},
+            rows=(),
+            complete=True,
+            disabled_owner_ids=frozenset({"ce1"}),
+            known_owner_ids=frozenset({"ce1"}),
+        )
+        with (
+            patch(
+                "tools.deployment_readiness.make_ha_request",
+                return_value={
+                    "success": True,
+                    "data": [{"entity_id": "automation.evening_lights", "state": "on"}],
+                },
+            ),
+            patch(
+                "tools.deployment_readiness.load_registry_with_status",
+                return_value=(
+                    {
+                        "present": True,
+                        "data": {
+                            "entities": [
+                                {
+                                    "entity_id": "automation.evening_lights",
+                                    "unique_id": "evening_lights",
+                                    "config_entry_id": "ce1",
+                                }
+                            ]
+                        },
+                    },
+                    True,
+                ),
+            ),
+            patch("tools.deployment_readiness.fetch_entry_state_evidence", return_value=evidence),
+            patch(
+                "tools.deployment_readiness.collect_execution_evidence",
+                return_value={"success": False, "error_code": "TRACE_NOT_RETAINED"},
+            ),
+        ):
+            data = await _call(tool, automation_id="evening_lights")
+
+        assert data["states"]["owner"]["state"] == "ENTITY_DISABLED"
+        assert data["states"]["owner"]["disabled_by"] == "config_entry"
 
 
 class TestProjection:

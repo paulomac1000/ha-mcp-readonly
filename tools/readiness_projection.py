@@ -155,12 +155,12 @@ class TraceObservation:
     Attributes:
         authorization: One of ``TRACE_AUTHORIZED``, ``TRACE_UNAUTHORIZED`` or
             ``TRACE_UNAVAILABLE``.
-        post_boot_runs: Trace runs of the owner that started after the current
-            boot, in the ``tools.traces`` response shape.
+        runs_in_window: Trace runs of the owner that started inside the
+            requested window, in the ``tools.traces`` response shape.
     """
 
     authorization: str
-    post_boot_runs: tuple[dict[str, Any], ...]
+    runs_in_window: tuple[dict[str, Any], ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -267,6 +267,13 @@ def classify_owner_load(observation: OwnerObservation) -> dict[str, Any]:
         state = STATE_UNKNOWN
     elif observation.entry_lifecycle_state == CONFIGURED_NOT_LOADED:
         state = CONFIG_PRESENT_NOT_LOADED
+    elif (
+        isinstance(observation.entity_id, str)
+        and observation.entity_id.startswith("script.")
+        and observation.entity_state in {"off", "on"}
+    ):
+        # An idle script is off by design; it is loaded, not misconfigured.
+        state = OWNER_LOADED
     elif observation.entity_state == "on":
         state = OWNER_LOADED
     else:
@@ -313,21 +320,22 @@ def classify_trigger_active(trace: TraceObservation) -> dict[str, Any]:
         trace: The trace evidence and its authorization.
 
     Returns:
-        ``TRIGGER_ACTIVE`` with at least one post-boot run. Without
+        ``TRIGGER_ACTIVE`` with at least one run in the requested window. Without
         authorization the state is ``STATE_UNKNOWN``; an authorized but empty
         trace is ``TRIGGER_NOT_EVIDENCED``, which is not a claim that no
         trigger exists.
     """
+    accepted = [run for run in trace.runs_in_window if run.get("not_triggered") is not True]
     if trace.authorization != TRACE_AUTHORIZED:
         state = STATE_UNKNOWN
-    elif trace.post_boot_runs:
+    elif accepted:
         state = TRIGGER_ACTIVE
     else:
         state = TRIGGER_NOT_EVIDENCED
     return {
         "state": state,
         "trace_authorization": trace.authorization,
-        "post_boot_run_count": len(trace.post_boot_runs),
+        "runs_in_window_count": len(accepted),
     }
 
 
@@ -338,17 +346,16 @@ def classify_behavior_observed(trace: TraceObservation) -> dict[str, Any]:
         trace: The trace evidence and its authorization.
 
     Returns:
-        ``BEHAVIOR_OBSERVED`` when a post-boot run finished. Without
+        ``BEHAVIOR_OBSERVED`` when a run in the requested window finished. Without
         authorization the state is ``STATE_UNKNOWN``; an authorized but empty
         trace is ``NO_POST_BOOT_EXECUTION_EVIDENCE``; runs that exist but none
         finished leave the state ``STATE_UNKNOWN``.
     """
-    finished = sum(
-        1 for run in trace.post_boot_runs if run.get("script_execution") == _FINISHED_EXECUTION
-    )
+    accepted = [run for run in trace.runs_in_window if run.get("not_triggered") is not True]
+    finished = sum(1 for run in accepted if run.get("script_execution") == _FINISHED_EXECUTION)
     if trace.authorization != TRACE_AUTHORIZED:
         state = STATE_UNKNOWN
-    elif not trace.post_boot_runs:
+    elif not accepted:
         state = NO_POST_BOOT_EXECUTION_EVIDENCE
     elif finished:
         state = BEHAVIOR_OBSERVED
@@ -357,7 +364,7 @@ def classify_behavior_observed(trace: TraceObservation) -> dict[str, Any]:
     return {
         "state": state,
         "trace_authorization": trace.authorization,
-        "finished_post_boot_runs": finished,
+        "finished_runs_in_window": finished,
     }
 
 
