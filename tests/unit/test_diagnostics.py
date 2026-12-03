@@ -2091,15 +2091,30 @@ class TestDiagnosePostUpdateIntegrations:
                 ]
             }
         }
-        with patch("tools.diagnostics.load_registry") as mock_reg:
+        from tools.config_entry_lifecycle import ConfigEntryStateEvidence
+
+        evidence = ConfigEntryStateEvidence(
+            states={"e2": "loaded", "e3": "failed"},
+            rows=(),
+            complete=True,
+            disabled_owner_ids=frozenset(),
+            known_owner_ids=frozenset({"e2", "e3"}),
+        )
+        with (
+            patch("tools.diagnostics.load_registry") as mock_reg,
+            patch("tools.diagnostics.fetch_entry_state_evidence", return_value=evidence),
+        ):
             mock_reg.return_value = entries
 
-            register_diagnostics_tools(mock_mcp, ha_url, ha_token, config_path)
+            register_diagnostics_tools(mock_mcp, ha_url, ha_token, None)
             tool = mock_mcp._tools["diagnose_post_update_integrations"]
             result = json.loads(tool())
 
         assert result["success"] is True
         assert result["custom_components_total"] > 0
+        assert result["loaded"] == 1
+        assert result["failed"] == 1
+        assert result["lifecycle_evidence"]["source"] == "HA_CONFIG_ENTRIES_API"
 
     def test_no_custom_components(self, mock_mcp, config_path, ha_url, ha_token):
         entries = {
@@ -2110,10 +2125,13 @@ class TestDiagnosePostUpdateIntegrations:
                 ]
             }
         }
-        with patch("tools.diagnostics.load_registry") as mock_reg:
+        with (
+            patch("tools.diagnostics.load_registry") as mock_reg,
+            patch("tools.diagnostics.fetch_entry_state_evidence", return_value=None),
+        ):
             mock_reg.return_value = entries
 
-            register_diagnostics_tools(mock_mcp, ha_url, ha_token, config_path)
+            register_diagnostics_tools(mock_mcp, ha_url, ha_token, None)
             tool = mock_mcp._tools["diagnose_post_update_integrations"]
             result = json.loads(tool())
 
@@ -2139,8 +2157,20 @@ class TestDiagnosePostUpdateIntegrations:
                 ]
             }
         }
-        with patch("tools.diagnostics.load_registry", return_value=entries):
-            register_diagnostics_tools(mock_mcp, ha_url, ha_token, config_path)
+        from tools.config_entry_lifecycle import ConfigEntryStateEvidence
+
+        evidence = ConfigEntryStateEvidence(
+            states={"e1": "unknown", "e2": "setup_retry"},
+            rows=(),
+            complete=True,
+            disabled_owner_ids=frozenset(),
+            known_owner_ids=frozenset({"e1", "e2"}),
+        )
+        with (
+            patch("tools.diagnostics.load_registry", return_value=entries),
+            patch("tools.diagnostics.fetch_entry_state_evidence", return_value=evidence),
+        ):
+            register_diagnostics_tools(mock_mcp, ha_url, ha_token, None)
             result = json.loads(mock_mcp._tools["diagnose_post_update_integrations"]())
 
         assert result["failed"] == 1
@@ -2148,12 +2178,280 @@ class TestDiagnosePostUpdateIntegrations:
         assert result["per_integration"]["custom_unknown"]["unknown"] == 1
         assert "unknown lifecycle" in " ".join(result["recommendations"])
 
+    def test_post_update_without_api_evidence_reports_unknown(
+        self, mock_mcp, config_path, ha_url, ha_token
+    ):
+        entries = {
+            "data": {
+                "entries": [
+                    {
+                        "entry_id": "e1",
+                        "domain": "custom_unknown",
+                        "title": "Unknown",
+                        "state": "loaded",
+                    }
+                ]
+            }
+        }
+        with (
+            patch("tools.diagnostics.load_registry", return_value=entries),
+            patch("tools.diagnostics.fetch_entry_state_evidence", return_value=None),
+        ):
+            register_diagnostics_tools(mock_mcp, ha_url, ha_token, None)
+            result = json.loads(mock_mcp._tools["diagnose_post_update_integrations"]())
+
+        assert result["loaded"] == 0
+        assert result["failed"] == 0
+        assert result["unknown"] == 1
+        assert result["lifecycle_evidence"]["source"] == "UNAVAILABLE"
+        assert result["lifecycle_evidence"]["complete"] is False
+
+    def test_disabled_entry_is_not_counted_as_failed(self, mock_mcp, config_path, ha_url, ha_token):
+        from tools.config_entry_lifecycle import ConfigEntryStateEvidence
+
+        entries = {
+            "data": {
+                "entries": [
+                    {
+                        "entry_id": "e1",
+                        "domain": "custom_disabled",
+                        "title": "Disabled",
+                        "disabled_by": "user",
+                    }
+                ]
+            }
+        }
+        evidence = ConfigEntryStateEvidence(
+            states={"e1": "loaded"},
+            rows=(),
+            complete=True,
+            disabled_owner_ids=frozenset({"e1"}),
+            known_owner_ids=frozenset({"e1"}),
+        )
+        with (
+            patch("tools.diagnostics.load_registry", return_value=entries),
+            patch("tools.diagnostics.fetch_entry_state_evidence", return_value=evidence),
+        ):
+            register_diagnostics_tools(mock_mcp, ha_url, ha_token, None)
+            result = json.loads(mock_mcp._tools["diagnose_post_update_integrations"]())
+
+        assert result["disabled"] == 1
+        assert result["failed"] == 0
+        assert result["per_integration"]["custom_disabled"]["disabled"] == 1
+
+    def test_readable_registry_without_rows_counts_zero_entities(self):
+        from tools.diagnostics import _classify_integration_lifecycle
+
+        loaded = [
+            {"domain": "mqtt", "entry_id": "1", "state": "loaded"},
+            {"domain": "mqtt", "entry_id": "2", "state": "loaded"},
+        ]
+        assert _classify_integration_lifecycle(loaded, ["mqtt"], 0, 0, {"1": 0, "2": 0}) == (
+            "LOADED_INERT",
+            "CONFIG_ENTRY_LOADED_NO_ENTITIES",
+        )
+
+    def test_classify_disabled_entry_is_configured_not_loaded(self):
+        from tools.diagnostics import _classify_integration_lifecycle
+
+        entries = [{"domain": "mqtt", "entry_id": "1", "state": "loaded", "disabled_by": "user"}]
+        assert _classify_integration_lifecycle(entries, ["mqtt"], 1, 1) == (
+            "CONFIGURED_NOT_LOADED",
+            "CONFIG_ENTRY_DISABLED",
+        )
+
+    def test_post_update_uses_registry_entity_counts(self, mock_mcp, config_path, ha_url, ha_token):
+        from tools.config_entry_lifecycle import ConfigEntryStateEvidence
+
+        entries = {
+            "data": {
+                "entries": [
+                    {"entry_id": "e1", "domain": "custom_a", "title": "A"},
+                    {"entry_id": "e2", "domain": "custom_b", "title": "B"},
+                ]
+            }
+        }
+        registry = {
+            "data": {
+                "entities": [
+                    {"entity_id": "sensor.a", "config_entry_id": "e1"},
+                    {"entity_id": "sensor.b", "config_entry_id": "e2"},
+                ]
+            }
+        }
+        evidence = ConfigEntryStateEvidence(
+            states={"e1": "loaded", "e2": "loaded"},
+            rows=(),
+            complete=True,
+            disabled_owner_ids=frozenset(),
+            known_owner_ids=frozenset({"e1", "e2"}),
+        )
+
+        def _load(name, _path=None, **_kwargs):
+            return entries if name == "core.config_entries" else registry
+
+        with (
+            patch("tools.diagnostics.load_registry", side_effect=_load),
+            patch("tools.diagnostics.fetch_entry_state_evidence", return_value=evidence),
+        ):
+            register_diagnostics_tools(mock_mcp, ha_url, ha_token, None)
+            result = json.loads(mock_mcp._tools["diagnose_post_update_integrations"]())
+
+        assert result["loaded"] == 2
+        assert result["per_integration"]["custom_a"]["entries"][0]["state"] == "ACTIVE"
+
+    def test_post_update_unreadable_registry_keeps_unknown_counts(
+        self, mock_mcp, config_path, ha_url, ha_token
+    ):
+        from tools.config_entry_lifecycle import ConfigEntryStateEvidence
+
+        entries = {"data": {"entries": [{"entry_id": "e1", "domain": "custom_a", "title": "A"}]}}
+        evidence = ConfigEntryStateEvidence(
+            states={"e1": "loaded"},
+            rows=(),
+            complete=True,
+            disabled_owner_ids=frozenset(),
+            known_owner_ids=frozenset({"e1"}),
+        )
+        with (
+            patch("tools.diagnostics.load_registry", return_value=entries),
+            patch("tools.diagnostics.fetch_entry_state_evidence", return_value=evidence),
+        ):
+            register_diagnostics_tools(mock_mcp, ha_url, ha_token, None)
+            result = json.loads(mock_mcp._tools["diagnose_post_update_integrations"]())
+
+        assert result["loaded"] == 1
+        entry = result["per_integration"]["custom_a"]["entries"][0]
+        assert entry["state"] == "UNKNOWN"
+        assert "entity count" in entry["reason"]
+
+    def test_post_update_missing_registry_does_not_claim_zero_entities(
+        self, mock_mcp, config_path, ha_url, ha_token
+    ):
+        from tools.config_entry_lifecycle import ConfigEntryStateEvidence
+
+        entries = {"data": {"entries": [{"entry_id": "e1", "domain": "custom_a", "title": "A"}]}}
+        evidence = ConfigEntryStateEvidence(
+            states={"e1": "loaded"},
+            rows=(),
+            complete=True,
+            disabled_owner_ids=frozenset(),
+            known_owner_ids=frozenset({"e1"}),
+        )
+        with (
+            patch("tools.diagnostics.load_registry", return_value=entries),
+            patch("tools.diagnostics.fetch_entry_state_evidence", return_value=evidence),
+        ):
+            register_diagnostics_tools(mock_mcp, ha_url, ha_token, None)
+            result = json.loads(mock_mcp._tools["diagnose_post_update_integrations"]())
+
+        entry = result["per_integration"]["custom_a"]["entries"][0]
+        assert entry["state"] == "UNKNOWN"
+        assert "entity count" in entry["reason"]
+
+    def test_post_update_in_progress_state_is_not_failed(
+        self, mock_mcp, config_path, ha_url, ha_token
+    ):
+        from tools.config_entry_lifecycle import ConfigEntryStateEvidence
+
+        entries = {"data": {"entries": [{"entry_id": "e1", "domain": "custom_a", "title": "A"}]}}
+        evidence = ConfigEntryStateEvidence(
+            states={"e1": "setup_in_progress"},
+            rows=(),
+            complete=True,
+            disabled_owner_ids=frozenset(),
+            known_owner_ids=frozenset({"e1"}),
+        )
+        with (
+            patch("tools.diagnostics.load_registry", return_value=entries),
+            patch("tools.diagnostics.fetch_entry_state_evidence", return_value=evidence),
+        ):
+            register_diagnostics_tools(mock_mcp, ha_url, ha_token, None)
+            result = json.loads(mock_mcp._tools["diagnose_post_update_integrations"]())
+
+        assert result["failed"] == 0
+        assert result["unknown"] == 1
+
+    def test_classify_unevidenced_registry_keeps_count_unobserved(self):
+        from tools.diagnostics import _classify_integration_lifecycle
+
+        loaded = [{"domain": "mqtt", "entry_id": "1", "state": "loaded"}]
+        assert _classify_integration_lifecycle(loaded, ["mqtt"], 0, 0, {"1": None})[0] == (
+            "UNKNOWN"
+        )
+
+    def test_api_disabled_entry_is_not_counted_as_failed(
+        self, mock_mcp, config_path, ha_url, ha_token
+    ):
+        from tools.config_entry_lifecycle import ConfigEntryStateEvidence
+
+        entries = {"data": {"entries": [{"entry_id": "e1", "domain": "custom_a", "title": "A"}]}}
+        evidence = ConfigEntryStateEvidence(
+            states={"e1": "not_loaded"},
+            rows=(),
+            complete=True,
+            disabled_owner_ids=frozenset({"e1"}),
+            known_owner_ids=frozenset({"e1"}),
+        )
+        with (
+            patch("tools.diagnostics.load_registry", return_value=entries),
+            patch("tools.diagnostics.fetch_entry_state_evidence", return_value=evidence),
+        ):
+            register_diagnostics_tools(mock_mcp, ha_url, ha_token, None)
+            result = json.loads(mock_mcp._tools["diagnose_post_update_integrations"]())
+
+        assert result["disabled"] == 1
+        assert result["failed"] == 0
+
+    def test_api_enablement_overrides_stale_storage_disable(
+        self, mock_mcp, config_path, ha_url, ha_token
+    ):
+        from tools.config_entry_lifecycle import ConfigEntryStateEvidence
+
+        entries = {
+            "data": {
+                "entries": [
+                    {
+                        "entry_id": "e1",
+                        "domain": "custom_a",
+                        "title": "A",
+                        "disabled_by": "user",
+                    }
+                ]
+            }
+        }
+        evidence = ConfigEntryStateEvidence(
+            states={"e1": "loaded"},
+            rows=(),
+            complete=True,
+            disabled_owner_ids=frozenset(),
+            known_owner_ids=frozenset({"e1"}),
+        )
+        with (
+            patch("tools.diagnostics.load_registry", return_value=entries),
+            patch("tools.diagnostics.fetch_entry_state_evidence", return_value=evidence),
+        ):
+            register_diagnostics_tools(mock_mcp, ha_url, ha_token, None)
+            result = json.loads(mock_mcp._tools["diagnose_post_update_integrations"]())
+
+        assert result["loaded"] == 1
+        assert result["disabled"] == 0
+
+    def test_classify_unrecognized_entry_state_stays_unknown(self):
+        from tools.diagnostics import _classify_integration_lifecycle
+
+        entries = [{"domain": "custom", "entry_id": "1", "state": "weird_state"}]
+        assert _classify_integration_lifecycle(entries, ["custom"], 0, 0) == (
+            "UNKNOWN",
+            "CONFIG_ENTRY_STATE_UNRECOGNIZED",
+        )
+
     def test_exception_handler(self, mock_mcp, config_path, ha_url, ha_token):
         with patch(
             "tools.diagnostics._do_diagnose_post_update_integrations",
             side_effect=RuntimeError("post-update fail"),
         ):
-            register_diagnostics_tools(mock_mcp, ha_url, ha_token, config_path)
+            register_diagnostics_tools(mock_mcp, ha_url, ha_token, None)
             tool = mock_mcp._tools["diagnose_post_update_integrations"]
             result = json.loads(tool())
 

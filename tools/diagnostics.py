@@ -15,14 +15,24 @@ import re
 import threading
 import time
 from collections import Counter, defaultdict
+from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Final
 
 import yaml
 
+from tools.config_entry_lifecycle import (
+    classify_entry_lifecycle,
+    fetch_entry_state_evidence,
+)
 from tools.manifests import make_manifest, register_manifest
-from tools.utils import _error_response, _success_response, load_registry, make_ha_request
+from tools.utils import (
+    _error_response,
+    _success_response,
+    load_registry,
+    make_ha_request,
+)
 from tools.yaml_utils import HomeAssistantLoader
 
 _logger = logging.getLogger(__name__)
@@ -44,8 +54,16 @@ def _classify_integration_lifecycle(
     components: list[str],
     observed_entity_count: int,
     registered_entity_count: int,
+    entry_entity_counts: dict[str, int | None] | None = None,
 ) -> tuple[str, str]:
-    """Classify config-entry lifecycle without using entity availability as proof."""
+    """Classify config-entry lifecycle without using entity availability as proof.
+
+    Entry states are normalized by ``tools.config_entry_lifecycle`` so this
+    adapter and the joined readiness projection share one resolver. The legacy
+    ``(state, reason)`` pairs stay stable for existing consumers; an entry the
+    shared resolver cannot classify becomes ``UNKNOWN`` instead of being
+    promoted to a configured or loaded state.
+    """
     if entries is None:
         return "UNKNOWN", "CONFIG_ENTRY_LIFECYCLE_UNAVAILABLE"
     if not entries:
@@ -54,13 +72,57 @@ def _classify_integration_lifecycle(
         if components:
             return "INSTALLED_NOT_CONFIGURED", "COMPONENT_PRESENT_NO_CONFIG_ENTRY"
         return "ABSENT", "NO_COMPONENT_OR_CONFIG_ENTRY"
+    api_states = {
+        entry["entry_id"]: entry["state"]
+        for entry in entries
+        if isinstance(entry.get("entry_id"), str) and isinstance(entry.get("state"), str)
+    }
+    counts = entry_entity_counts
+    if counts is None and len(entries) == 1:
+        # Legacy callers pass only the observed count; keep that contract while
+        # an explicitly unevidenced registry stays unobserved.
+        sole_entry_id = entries[0].get("entry_id")
+        counts = {sole_entry_id: observed_entity_count} if isinstance(sole_entry_id, str) else None
+    lifecycles = {
+        entry["entry_id"]: classify_entry_lifecycle(
+            entry,
+            api_states,
+            counts.get(entry["entry_id"]) if counts is not None else None,
+        )
+        for entry in entries
+        if isinstance(entry.get("entry_id"), str)
+    }
     if any(entry.get("disabled_by") for entry in entries):
         return "CONFIGURED_NOT_LOADED", "CONFIG_ENTRY_DISABLED"
-    if any(entry.get("state") == "loaded" for entry in entries):
-        if observed_entity_count == 0:
-            return "LOADED_INERT", "CONFIG_ENTRY_LOADED_NO_ENTITIES"
+    states = {lifecycle.state for lifecycle in lifecycles.values()}
+    if "ACTIVE" in states:
         return "ACTIVE", "CONFIG_ENTRY_LOADED"
-    return "CONFIGURED_NOT_LOADED", "CONFIG_ENTRY_NOT_LOADED"
+    if "LOADED_INERT" in states:
+        return "LOADED_INERT", "CONFIG_ENTRY_LOADED_NO_ENTITIES"
+    if states == {"CONFIGURED_NOT_LOADED"}:
+        return "CONFIGURED_NOT_LOADED", "CONFIG_ENTRY_NOT_LOADED"
+    return "UNKNOWN", "CONFIG_ENTRY_STATE_UNRECOGNIZED"
+
+
+def _registry_entity_rows(payload: Any) -> tuple[list[dict[str, Any]], bool]:
+    """Return entity-registry rows and whether the source truly evidenced them.
+
+    A missing registry file and a registry that was never configured both yield
+    an empty payload; only a present, readable source with a valid row list
+    proves that an entry has zero entities.
+    """
+
+    def _flag(name: str) -> bool:
+        marker = getattr(payload, name, None)
+        if marker is None and isinstance(payload, Mapping):
+            marker = payload.get(name, True)
+        return bool(marker)
+
+    data = payload.get("data") if isinstance(payload, Mapping) else None
+    rows = data.get("entities") if isinstance(data, dict) else None
+    if not _flag("readable") or not _flag("present") or not isinstance(rows, list):
+        return [], False
+    return [row for row in rows if isinstance(row, dict)], True
 
 
 def _get_cached(key: str) -> Any | None:
@@ -657,10 +719,18 @@ def _do_get_integration_health(
     if not states_res["success"]:
         return {"success": False, "error": "API error"}
 
-    entity_reg_data = load_registry("core.entity_registry", config_path)
-    entity_reg = entity_reg_data.get("data", {}).get("entities", [])
+    entity_reg, registry_evidenced = _registry_entity_rows(
+        load_registry("core.entity_registry", config_path)
+    )
 
     platform_entity_ids = {e["entity_id"] for e in entity_reg if e.get("platform") == domain}
+    entry_entity_counts: dict[str, int] = defaultdict(int)
+    for row in entity_reg:
+        if not isinstance(row, dict):
+            continue
+        owner_entry_id = row.get("config_entry_id")
+        if isinstance(owner_entry_id, str) and owner_entry_id:
+            entry_entity_counts[owner_entry_id] += 1
 
     domain_entities = [
         s
@@ -683,7 +753,19 @@ def _do_get_integration_health(
         if isinstance(config_data, dict):
             components = [name for name in config_data.get("components", []) if name == domain]
     lifecycle, lifecycle_reason = _classify_integration_lifecycle(
-        entries, components, len(domain_entities), len(platform_entity_ids)
+        entries,
+        components,
+        len(domain_entities),
+        len(platform_entity_ids),
+        {
+            str(entry.get("entry_id")): (
+                entry_entity_counts.get(str(entry.get("entry_id")), 0)
+                if registry_evidenced and isinstance(entry.get("entry_id"), str)
+                else None
+            )
+            for entry in (entries or [])
+            if isinstance(entry.get("entry_id"), str)
+        },
     )
     lifecycle_observation = {
         "source": "HA_CONFIG_ENTRIES_API",
@@ -1876,6 +1958,7 @@ def _do_diagnose_post_update_integrations(
         "custom_components_total": 0,
         "loaded": 0,
         "failed": 0,
+        "disabled": 0,
         "unknown": 0,
         "fragile_highlighted": [],
         "per_integration": {},
@@ -1885,6 +1968,19 @@ def _do_diagnose_post_update_integrations(
 
     entries_data = load_registry("core.config_entries", config_path)
     all_entries = entries_data.get("data", {}).get("entries", [])
+    lifecycle_evidence = fetch_entry_state_evidence(ha_url, ha_token)
+    api_states = dict(lifecycle_evidence.states) if lifecycle_evidence is not None else None
+    registry_rows, registry_evidenced = _registry_entity_rows(
+        load_registry("core.entity_registry", config_path)
+    )
+    entry_entity_counts: dict[str, int] = defaultdict(int)
+    if isinstance(registry_rows, list):
+        for row in registry_rows:
+            if not isinstance(row, dict):
+                continue
+            owner_entry_id = row.get("config_entry_id")
+            if isinstance(owner_entry_id, str) and owner_entry_id:
+                entry_entity_counts[owner_entry_id] += 1
 
     builtin_domains = {
         "homeassistant",
@@ -1956,13 +2052,45 @@ def _do_diagnose_post_update_integrations(
 
     custom = [e for e in all_entries if e.get("domain") not in builtin_domains]
     result["custom_components_total"] = len(custom)
+    result["lifecycle_evidence"] = {
+        "source": "HA_CONFIG_ENTRIES_API" if api_states is not None else "UNAVAILABLE",
+        "complete": bool(lifecycle_evidence.complete) if lifecycle_evidence is not None else False,
+        "observed_at_utc": datetime.now(UTC).isoformat(),
+        "installed_list_source": "CORE_CONFIG_ENTRIES_STORAGE",
+    }
 
     fragile_found = []
     for e in custom:
         domain = e.get("domain", "unknown")
-        entry_state = e.get("state", "unknown")
         entry_id = e.get("entry_id", "")
         title = e.get("title", "")
+        api_disabled = (
+            lifecycle_evidence is not None
+            and isinstance(entry_id, str)
+            and entry_id in lifecycle_evidence.disabled_owner_ids
+        )
+        api_enabled = (
+            lifecycle_evidence is not None
+            and isinstance(entry_id, str)
+            and entry_id in lifecycle_evidence.known_owner_ids
+            and not api_disabled
+        )
+        if api_disabled:
+            entry_view = {**e, "disabled_by": e.get("disabled_by") or "api"}
+        elif api_enabled:
+            # The authoritative API knows the entry is enabled; a stale storage
+            # disable marker must not override it.
+            entry_view = {**e, "disabled_by": None}
+        else:
+            entry_view = e
+        lifecycle = classify_entry_lifecycle(
+            entry_view,
+            api_states,
+            entry_entity_counts.get(entry_id, 0)
+            if registry_evidenced and isinstance(entry_id, str) and entry_id
+            else None,
+        )
+        entry_state = lifecycle.state
 
         if domain in _KNOWN_FRAGILE_INTEGRATIONS:
             fragile_found.append(
@@ -1979,21 +2107,35 @@ def _do_diagnose_post_update_integrations(
                 "total": 0,
                 "loaded": 0,
                 "failed": 0,
+                "disabled": 0,
                 "unknown": 0,
                 "entries": [],
             },
         )
         per["total"] += 1
-        if entry_state == "loaded":
+        if lifecycle.disabled_by:
+            per["disabled"] += 1
+            result["disabled"] += 1
+        elif lifecycle.api_state == "loaded":
             per["loaded"] += 1
             result["loaded"] += 1
-        elif entry_state in {"failed", "setup_retry", "not_loaded"}:
+        elif lifecycle.api_state in {"setup_in_progress", "unload_in_progress"}:
+            per["unknown"] += 1
+            result["unknown"] += 1
+        elif entry_state == "CONFIGURED_NOT_LOADED":
             per["failed"] += 1
             result["failed"] += 1
         else:
             per["unknown"] += 1
             result["unknown"] += 1
-        per["entries"].append({"entry_id": entry_id, "title": title, "state": entry_state})
+        per["entries"].append(
+            {
+                "entry_id": entry_id,
+                "title": title,
+                "state": entry_state,
+                "reason": lifecycle.reason,
+            }
+        )
         result["per_integration"][domain] = per
 
     if fragile_found:
