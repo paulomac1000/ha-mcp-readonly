@@ -32,7 +32,18 @@ import json
 from typing import Any
 from unittest.mock import patch
 
+import pytest
+
 from tools.deployment_readiness import register_deployment_readiness_tools
+
+
+@pytest.fixture(autouse=True)
+def _no_network_repairs(monkeypatch):
+    """Unit tests never open a Repairs WebSocket unless they patch it."""
+    monkeypatch.setattr(
+        "tools.deployment_readiness.collect_repairs_evidence",
+        lambda *_a, **_k: {"success": False, "error_code": "REPAIRS_UNAVAILABLE"},
+    )
 
 
 def _register(mock_mcp: Any, config_path: str, ha_url: str, ha_token: str) -> Any:
@@ -445,6 +456,357 @@ class TestReviewHardening:
 
         assert loader.call_args.kwargs["use_cache"] is False
         assert captured["strict_window"] is True
+
+
+class TestEvidenceJoin:
+    def _log(self, errors, coverage="SOURCE_SNAPSHOT_ONLY", attribution="EXACT_COMPONENT"):
+        return {
+            "success": True,
+            "coverage_status": coverage,
+            "time_basis": {"clock_confidence": "CALLER_TRUSTED_OFFSET"},
+            "ha_start_generation": {"status": "VERIFIED", "generation": "sha256:boot"},
+            "owner_receipt": {
+                "attribution": {"class": attribution, "exact_matches": 1},
+                "owner_raw_level_counts": {"ERROR": errors, "WARNING": 0},
+                "global_critical_startup_errors_present": False,
+            },
+            "requested_utc_window": {"status": "VERIFIED"},
+            "raw_level_counts": {"ERROR": errors, "WARNING": 0},
+            "components_with_errors": [],
+        }
+
+    async def test_log_windows_join_into_error_delta(self, mock_mcp: Any, config_path: str) -> None:
+        tool = _register(mock_mcp, config_path, "http://localhost:8123", "token")
+        calls: list[str] = []
+
+        seen = {"n": 0}
+
+        def logs(**kwargs):
+            calls.append(kwargs["log_source"])
+            seen["n"] += 1
+            return self._log(1 if seen["n"] == 1 else 4)
+
+        with (
+            patch(
+                "tools.deployment_readiness.make_ha_request",
+                return_value={"success": True, "data": []},
+            ),
+            patch(
+                "tools.deployment_readiness.load_registry_with_status",
+                return_value=({"present": True, "data": {"entities": []}}, True),
+            ),
+            patch("tools.deployment_readiness.fetch_entry_state_evidence", return_value=None),
+            patch(
+                "tools.deployment_readiness.collect_execution_evidence",
+                return_value={"success": False, "error_code": "TRACE_NOT_RETAINED"},
+            ),
+            patch("tools.deployment_readiness._do_analyze_log_errors", side_effect=logs),
+        ):
+            data = await _call(tool, automation_id="evening", source_timezone="+00:00")
+
+        assert calls == ["current", "current"]
+        assert data["states"]["error_delta"]["state"] == "DECREASED"
+        assert data["log_evidence"]["status"] == "LOG_WINDOWS_COMPARED"
+        assert data["log_evidence"]["post_coverage"] == "SOURCE_SNAPSHOT_ONLY"
+
+    async def test_evidence_digest_binds_material_sources(
+        self, mock_mcp: Any, config_path: str
+    ) -> None:
+        tool = _register(mock_mcp, config_path, "http://localhost:8123", "token")
+        trace_ok = {
+            "success": True,
+            "response": {
+                "evidence": [
+                    {
+                        "run_id": "run-1",
+                        "timestamp": {"start": "2026-01-01T01:29:00+00:00", "finish": None},
+                        "script_execution": "finished",
+                    }
+                ],
+                "retention": {"omitted_runs": 0, "skipped_unavailable_runs": 0},
+            },
+        }
+
+        async def _digest(trace_result):
+            with (
+                patch(
+                    "tools.deployment_readiness.make_ha_request",
+                    return_value={"success": True, "data": []},
+                ),
+                patch(
+                    "tools.deployment_readiness.load_registry_with_status",
+                    return_value=({"present": True, "data": {"entities": []}}, True),
+                ),
+                patch("tools.deployment_readiness.fetch_entry_state_evidence", return_value=None),
+                patch(
+                    "tools.deployment_readiness.collect_execution_evidence",
+                    return_value=trace_result,
+                ),
+            ):
+                return (await _call(tool, automation_id="evening"))["evidence_digest"]
+
+        assert await _digest(trace_ok) != await _digest(
+            {"success": False, "error_code": "TRACE_NOT_RETAINED"}
+        )
+
+    async def test_missing_timezone_is_typed(self, mock_mcp: Any, config_path: str) -> None:
+        tool = _register(mock_mcp, config_path, "http://localhost:8123", "token")
+        with (
+            patch(
+                "tools.deployment_readiness.make_ha_request",
+                return_value={"success": True, "data": []},
+            ),
+            patch(
+                "tools.deployment_readiness.load_registry_with_status",
+                return_value=({"present": True, "data": {"entities": []}}, True),
+            ),
+            patch("tools.deployment_readiness.fetch_entry_state_evidence", return_value=None),
+            patch(
+                "tools.deployment_readiness.collect_execution_evidence",
+                return_value={"success": False, "error_code": "TRACE_NOT_RETAINED"},
+            ),
+        ):
+            data = await _call(tool, automation_id="evening")
+
+        assert data["states"]["error_delta"]["state"] == "UNKNOWN"
+        assert data["log_evidence"]["status"] == "LOG_TIME_BASIS_NOT_PROVIDED"
+
+    async def test_invalid_timezone_is_typed(self, mock_mcp: Any, config_path: str) -> None:
+        tool = _register(mock_mcp, config_path, "http://localhost:8123", "token")
+        with (
+            patch(
+                "tools.deployment_readiness.make_ha_request",
+                return_value={"success": True, "data": []},
+            ),
+            patch(
+                "tools.deployment_readiness.load_registry_with_status",
+                return_value=({"present": True, "data": {"entities": []}}, True),
+            ),
+            patch("tools.deployment_readiness.fetch_entry_state_evidence", return_value=None),
+            patch(
+                "tools.deployment_readiness.collect_execution_evidence",
+                return_value={"success": False, "error_code": "TRACE_NOT_RETAINED"},
+            ),
+        ):
+            data = await _call(tool, automation_id="evening", source_timezone="Not/AZone")
+
+        assert data["log_evidence"]["status"] == "LOG_TIME_BASIS_INVALID"
+
+    async def test_missing_config_path_is_typed(self, mock_mcp: Any) -> None:
+        tool = _register(mock_mcp, None, "http://localhost:8123", "token")
+        with (
+            patch(
+                "tools.deployment_readiness.make_ha_request",
+                return_value={"success": True, "data": []},
+            ),
+            patch("tools.deployment_readiness.fetch_entry_state_evidence", return_value=None),
+            patch(
+                "tools.deployment_readiness.collect_execution_evidence",
+                return_value={"success": False, "error_code": "TRACE_NOT_RETAINED"},
+            ),
+        ):
+            data = await _call(tool, automation_id="evening", source_timezone="+00:00")
+
+        assert data["log_evidence"]["status"] in {
+            "POST_LOG_UNAVAILABLE",
+            "LOG_EVIDENCE_UNAVAILABLE",
+        }
+
+    async def test_non_exact_owner_attribution_is_typed(
+        self, mock_mcp: Any, config_path: str
+    ) -> None:
+        tool = _register(mock_mcp, config_path, "http://localhost:8123", "token")
+
+        def logs(**kwargs):
+            return self._log(0, attribution="SUBSTRING_ONLY")
+
+        with (
+            patch(
+                "tools.deployment_readiness.make_ha_request",
+                return_value={"success": True, "data": []},
+            ),
+            patch(
+                "tools.deployment_readiness.load_registry_with_status",
+                return_value=({"present": True, "data": {"entities": []}}, True),
+            ),
+            patch("tools.deployment_readiness.fetch_entry_state_evidence", return_value=None),
+            patch(
+                "tools.deployment_readiness.collect_execution_evidence",
+                return_value={"success": False, "error_code": "TRACE_NOT_RETAINED"},
+            ),
+            patch("tools.deployment_readiness._do_analyze_log_errors", side_effect=logs),
+        ):
+            data = await _call(tool, automation_id="evening", source_timezone="+00:00")
+
+        assert data["states"]["error_delta"]["reason"] == "LOG_OWNER_ATTRIBUTION_NOT_EXACT"
+
+    async def test_rotated_baseline_is_typed_not_compared(
+        self, mock_mcp: Any, config_path: str
+    ) -> None:
+        tool = _register(mock_mcp, config_path, "http://localhost:8123", "token")
+
+        seen = {"n": 0}
+
+        def logs(**kwargs):
+            if kwargs["log_source"] == "previous":
+                return self._log(4, coverage="PARTIAL")
+            seen["n"] += 1
+            return self._log(1) if seen["n"] == 1 else self._log(4, coverage="PARTIAL")
+
+        with (
+            patch(
+                "tools.deployment_readiness.make_ha_request",
+                return_value={"success": True, "data": []},
+            ),
+            patch(
+                "tools.deployment_readiness.load_registry_with_status",
+                return_value=({"present": True, "data": {"entities": []}}, True),
+            ),
+            patch("tools.deployment_readiness.fetch_entry_state_evidence", return_value=None),
+            patch(
+                "tools.deployment_readiness.collect_execution_evidence",
+                return_value={"success": False, "error_code": "TRACE_NOT_RETAINED"},
+            ),
+            patch("tools.deployment_readiness._do_analyze_log_errors", side_effect=logs),
+        ):
+            data = await _call(tool, automation_id="evening", source_timezone="+00:00")
+
+        assert data["states"]["error_delta"]["state"] == "UNKNOWN"
+        assert data["states"]["error_delta"]["reason"] == "LOG_BASELINE_WINDOW_UNCOVERED"
+
+    async def test_owner_component_is_not_reported_as_unrelated(
+        self, mock_mcp: Any, config_path: str
+    ) -> None:
+        tool = _register(mock_mcp, config_path, "http://localhost:8123", "token")
+
+        def logs(**kwargs):
+            payload = self._log(1)
+            if kwargs["log_source"] == "current":
+                payload["components_with_errors"] = [
+                    {"component": "homeassistant.components.automation", "count": 2},
+                    {"component": "homeassistant.components.tuya_local", "count": 1},
+                ]
+            return payload
+
+        with (
+            patch(
+                "tools.deployment_readiness.make_ha_request",
+                return_value={"success": True, "data": []},
+            ),
+            patch(
+                "tools.deployment_readiness.load_registry_with_status",
+                return_value=({"present": True, "data": {"entities": []}}, True),
+            ),
+            patch("tools.deployment_readiness.fetch_entry_state_evidence", return_value=None),
+            patch(
+                "tools.deployment_readiness.collect_execution_evidence",
+                return_value={"success": False, "error_code": "TRACE_NOT_RETAINED"},
+            ),
+            patch("tools.deployment_readiness._do_analyze_log_errors", side_effect=logs),
+        ):
+            data = await _call(tool, automation_id="evening", source_timezone="+00:00")
+
+        unrelated = [f["entity_id"] for f in data["unrelated_owner_findings"]]
+        assert unrelated == ["homeassistant.components.tuya_local"]
+
+    async def test_missing_baseline_keeps_error_delta_unknown(
+        self, mock_mcp: Any, config_path: str
+    ) -> None:
+        tool = _register(mock_mcp, config_path, "http://localhost:8123", "token")
+
+        seen = {"n": 0}
+
+        def logs(**kwargs):
+            if kwargs["log_source"] == "previous":
+                return {"error": "previous log unavailable"}
+            seen["n"] += 1
+            return self._log(0) if seen["n"] == 1 else self._log(0, coverage="PARTIAL")
+
+        with (
+            patch(
+                "tools.deployment_readiness.make_ha_request",
+                return_value={"success": True, "data": []},
+            ),
+            patch(
+                "tools.deployment_readiness.load_registry_with_status",
+                return_value=({"present": True, "data": {"entities": []}}, True),
+            ),
+            patch("tools.deployment_readiness.fetch_entry_state_evidence", return_value=None),
+            patch(
+                "tools.deployment_readiness.collect_execution_evidence",
+                return_value={"success": False, "error_code": "TRACE_NOT_RETAINED"},
+            ),
+            patch("tools.deployment_readiness._do_analyze_log_errors", side_effect=logs),
+        ):
+            data = await _call(tool, automation_id="evening", source_timezone="+00:00")
+
+        assert data["states"]["error_delta"]["state"] == "UNKNOWN"
+        assert data["states"]["error_delta"]["reason"] in {
+            "LOG_BASELINE_UNAVAILABLE",
+            "LOG_BASELINE_WINDOW_UNCOVERED",
+        }
+
+    async def test_repairs_evidence_is_joined_and_classified(
+        self, mock_mcp: Any, config_path: str
+    ) -> None:
+        tool = _register(mock_mcp, config_path, "http://localhost:8123", "token")
+        evidence = {
+            "status": "REPAIRS_COLLECTED",
+            "coverage": "ACTIVE_NON_HIDDEN_ISSUES_ONLY",
+            "evidence_digest": "sha256:repairs",
+            "issues": [
+                {"domain": "automation", "issue_id": "1"},
+                {"domain": "tuya_local", "issue_id": "2"},
+            ],
+        }
+        with (
+            patch(
+                "tools.deployment_readiness.make_ha_request",
+                return_value={"success": True, "data": []},
+            ),
+            patch(
+                "tools.deployment_readiness.load_registry_with_status",
+                return_value=({"present": True, "data": {"entities": []}}, True),
+            ),
+            patch("tools.deployment_readiness.fetch_entry_state_evidence", return_value=None),
+            patch(
+                "tools.deployment_readiness.collect_execution_evidence",
+                return_value={"success": False, "error_code": "TRACE_NOT_RETAINED"},
+            ),
+            patch(
+                "tools.deployment_readiness.collect_repairs_evidence",
+                return_value={"success": True, "evidence": evidence},
+            ),
+        ):
+            data = await _call(tool, automation_id="evening")
+
+        repairs = data["repairs_evidence"]
+        assert repairs["total_issues"] == 2
+        assert repairs["owner_domain_issues"] == 1
+        assert repairs["unrelated_issues"] == 1
+        assert repairs["empty_active_list_is_not_a_clean_claim"] is True
+
+    async def test_unavailable_repairs_is_typed(self, mock_mcp: Any, config_path: str) -> None:
+        tool = _register(mock_mcp, config_path, "http://localhost:8123", "token")
+        with (
+            patch(
+                "tools.deployment_readiness.make_ha_request",
+                return_value={"success": True, "data": []},
+            ),
+            patch(
+                "tools.deployment_readiness.load_registry_with_status",
+                return_value=({"present": True, "data": {"entities": []}}, True),
+            ),
+            patch("tools.deployment_readiness.fetch_entry_state_evidence", return_value=None),
+            patch(
+                "tools.deployment_readiness.collect_execution_evidence",
+                return_value={"success": False, "error_code": "TRACE_NOT_RETAINED"},
+            ),
+        ):
+            data = await _call(tool, automation_id="evening")
+
+        assert data["repairs_evidence"]["status"] == "REPAIRS_UNAVAILABLE"
+        assert data["repairs_evidence"]["reason"] == "REPAIRS_UNAVAILABLE"
 
 
 class TestProjection:

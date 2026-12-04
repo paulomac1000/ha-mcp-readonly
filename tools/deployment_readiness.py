@@ -15,12 +15,16 @@ matches the runtime; the verdict then reports ``UNKNOWN`` instead of guessing.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from tools.config_entry_lifecycle import classify_entry_lifecycle, fetch_entry_state_evidence
+from tools.log_evidence import parse_trusted_timezone
+from tools.logs import _do_analyze_log_errors, _owner_component_attribution
 from tools.readiness_projection import (
     TRACE_AUTHORIZED,
     TRACE_UNAUTHORIZED,
@@ -31,6 +35,7 @@ from tools.readiness_projection import (
     OwnerObservation,
     SourceSyncObservation,
     TraceObservation,
+    UnrelatedOwnerFinding,
     classify_baseline_error_delta,
     classify_behavior_observed,
     classify_helper_initialization,
@@ -40,6 +45,7 @@ from tools.readiness_projection import (
     classify_trigger_active,
     project_readiness,
 )
+from tools.repairs_evidence import collect_repairs_evidence
 from tools.traces import collect_execution_evidence
 from tools.utils import (
     _error_response,
@@ -244,12 +250,208 @@ def _helpers_observation(
     return observations, {"state": "COLLECTED", "requested": requested}
 
 
+def _repairs_observation(ha_url: str, ha_token: str, owner_domain: str) -> dict[str, Any]:
+    """Collect Repairs evidence and classify it against the owner domain."""
+    collected = collect_repairs_evidence(ha_url, ha_token)
+    if not collected.get("success"):
+        return {
+            "status": "REPAIRS_UNAVAILABLE",
+            "reason": collected.get("error_code"),
+            "coverage": "ACTIVE_NON_HIDDEN_ISSUES_ONLY",
+        }
+    evidence = collected.get("evidence") or {}
+    issues = [issue for issue in evidence.get("issues", []) if isinstance(issue, dict)]
+    classified = [
+        {
+            **issue,
+            "attribution": ("OWNER_DOMAIN" if issue.get("domain") == owner_domain else "UNRELATED"),
+        }
+        for issue in issues[:10]
+    ]
+    owner_count = sum(1 for issue in issues if issue.get("domain") == owner_domain)
+    return {
+        "status": evidence.get("status"),
+        "coverage": evidence.get("coverage"),
+        "evidence_digest": evidence.get("evidence_digest"),
+        "issues": classified,
+        "total_issues": len(issues),
+        "owner_domain_issues": owner_count,
+        "unrelated_issues": len(issues) - owner_count,
+        "empty_active_list_is_not_a_clean_claim": True,
+    }
+
+
+def _log_observation(
+    config_path: str | None,
+    ha_url: str,
+    ha_token: str,
+    hours: int,
+    baseline_hours: int,
+    source_timezone: str | None,
+    owner_domain: str,
+) -> tuple[BaselineWindow, BaselineWindow, dict[str, Any]]:
+    """Read bounded baseline/post log windows through the canonical log tools."""
+    unavailable = BaselineWindow(errors=None, coverage_status=None)
+    meta: dict[str, Any] = {
+        "status": "LOG_EVIDENCE_UNAVAILABLE",
+        "source": "current+previous",
+        "owner_domain": owner_domain,
+    }
+    if source_timezone is None:
+        meta["status"] = "LOG_TIME_BASIS_NOT_PROVIDED"
+        meta["reason"] = "SOURCE_TIMEZONE_REQUIRED"
+        return unavailable, unavailable, meta
+    zone = parse_trusted_timezone(source_timezone)
+    if zone is None:
+        meta["status"] = "LOG_TIME_BASIS_INVALID"
+        meta["reason"] = "SOURCE_TIMEZONE_INVALID"
+        return unavailable, unavailable, meta
+
+    now = datetime.now(UTC)
+    post_end_utc = now
+    post_start_utc = now - timedelta(hours=hours)
+    base_end_utc = post_start_utc
+    base_start_utc = base_end_utc - timedelta(hours=baseline_hours)
+    post_end = post_end_utc.astimezone(zone)
+    post_start = post_start_utc.astimezone(zone)
+    base_end = base_end_utc.astimezone(zone)
+    base_start = base_start_utc.astimezone(zone)
+
+    def _run(source: str, start: datetime, end: datetime) -> dict[str, Any]:
+        return _do_analyze_log_errors(
+            log_source=source,
+            config_path=config_path or "",
+            ha_url=ha_url,
+            ha_token=ha_token,
+            since_source_time=start.strftime("%Y-%m-%d %H:%M:%S"),
+            until_source_time=end.strftime("%Y-%m-%d %H:%M:%S"),
+            source_timezone=source_timezone,
+            owner_component=owner_domain,
+        )
+
+    post = _run("current", post_start, post_end)
+    # Prefer a baseline window inside the same current source: the previous
+    # rotated file is PARTIAL by contract and cannot be compared as a verified
+    # window. Fall back to it only to report the typed gap.
+    baseline = _run("current", base_start, base_end)
+    baseline_source = "current"
+    if not isinstance(post, dict) or not post.get("success"):
+        meta["status"] = "POST_LOG_UNAVAILABLE"
+        meta["reason"] = (post or {}).get("error") if isinstance(post, dict) else None
+        return unavailable, unavailable, meta
+    time_basis = post.get("time_basis")
+    owner_receipt = post.get("owner_receipt")
+    raw_counts = post.get("raw_level_counts")
+    received_meta = {
+        "post_coverage": post.get("coverage_status"),
+        "clock_confidence": (
+            time_basis.get("clock_confidence") if isinstance(time_basis, dict) else None
+        ),
+        "boot_generation": post.get("ha_start_generation"),
+        "owner_attribution": (
+            owner_receipt.get("attribution") if isinstance(owner_receipt, dict) else None
+        ),
+        "post_raw_errors": (raw_counts.get("ERROR") if isinstance(raw_counts, dict) else None),
+        "owner_counts": (
+            owner_receipt.get("owner_raw_level_counts") if isinstance(owner_receipt, dict) else None
+        ),
+        "requested_window_status": (
+            (post.get("requested_utc_window") or {}).get("status")
+            if isinstance(post.get("requested_utc_window"), dict)
+            else None
+        ),
+        "global_critical": (
+            owner_receipt.get("global_critical_startup_errors_present")
+            if isinstance(owner_receipt, dict)
+            else None
+        ),
+        "components_with_errors": post.get("components_with_errors") or [],
+    }
+    meta.update(received_meta)
+    if not isinstance(baseline, dict) or not baseline.get("success"):
+        fallback = _run("previous", base_start, base_end)
+        if isinstance(fallback, dict) and fallback.get("success"):
+            baseline = fallback
+            baseline_source = "previous"
+            meta["baseline_source"] = "previous"
+        else:
+            meta["status"] = "LOG_BASELINE_UNAVAILABLE"
+            meta["reason"] = (fallback or {}).get("error") if isinstance(fallback, dict) else None
+            return unavailable, unavailable, meta
+
+    baseline_coverage = baseline.get("coverage_status")
+    meta["baseline_coverage"] = baseline_coverage
+    meta.setdefault("baseline_source", baseline_source)
+    attribution_meta = received_meta["owner_attribution"]
+    attribution_class = (
+        attribution_meta.get("class") if isinstance(attribution_meta, dict) else None
+    )
+    baseline_receipt = baseline.get("owner_receipt")
+    baseline_attribution = (
+        baseline_receipt.get("attribution") if isinstance(baseline_receipt, dict) else None
+    )
+    baseline_attribution_class = (
+        baseline_attribution.get("class") if isinstance(baseline_attribution, dict) else None
+    )
+    baseline_owner_counts = (
+        baseline_receipt.get("owner_raw_level_counts")
+        if isinstance(baseline_receipt, dict)
+        else None
+    )
+    meta["baseline_attribution"] = baseline_attribution
+    baseline_requested = baseline.get("requested_utc_window")
+    meta["baseline_requested_window_status"] = (
+        baseline_requested.get("status") if isinstance(baseline_requested, dict) else None
+    )
+    trusted = received_meta["clock_confidence"] == "CALLER_TRUSTED_OFFSET"
+    covered = {
+        str(received_meta["post_coverage"]),
+        str(baseline_coverage),
+    } <= {"SOURCE_SNAPSHOT_ONLY"}
+    if attribution_class != "EXACT_COMPONENT" or baseline_attribution_class != "EXACT_COMPONENT":
+        meta["status"] = "LOG_OWNER_ATTRIBUTION_NOT_EXACT"
+        return unavailable, unavailable, meta
+    if (
+        received_meta.get("requested_window_status") != "VERIFIED"
+        or meta.get("baseline_requested_window_status") != "VERIFIED"
+    ):
+        meta["status"] = "LOG_WINDOW_UNVERIFIED"
+        return unavailable, unavailable, meta
+    if str(baseline_coverage) not in {"SOURCE_SNAPSHOT_ONLY"}:
+        meta["status"] = "LOG_BASELINE_WINDOW_UNCOVERED"
+        return unavailable, unavailable, meta
+    if not trusted or not covered:
+        meta["status"] = "LOG_WINDOW_UNVERIFIED"
+        return unavailable, unavailable, meta
+
+    post_owner_counts = received_meta.get("owner_counts")
+    post_errors_raw = (
+        post_owner_counts.get("ERROR") if isinstance(post_owner_counts, dict) else None
+    )
+    post_errors = post_errors_raw if isinstance(post_errors_raw, int) else None
+    baseline_errors_raw = (
+        baseline_owner_counts.get("ERROR") if isinstance(baseline_owner_counts, dict) else None
+    )
+    baseline_errors = baseline_errors_raw if isinstance(baseline_errors_raw, int) else None
+    post_coverage = (
+        received_meta["post_coverage"] if isinstance(received_meta["post_coverage"], str) else None
+    )
+    baseline_coverage_str = baseline_coverage if isinstance(baseline_coverage, str) else None
+    meta["status"] = "LOG_WINDOWS_COMPARED"
+    return (
+        BaselineWindow(errors=baseline_errors, coverage_status=baseline_coverage_str),
+        BaselineWindow(errors=post_errors, coverage_status=post_coverage),
+        meta,
+    )
+
+
 def _do_get_deployment_readiness(
     automation_id: str,
     expected_source_digest: str | None,
     hours: int,
     baseline_hours: int,
     helper_entities: str | None,
+    source_timezone: str | None,
     config_path: str | None,
     ha_url: str,
     ha_token: str,
@@ -305,28 +507,58 @@ def _do_get_deployment_readiness(
         owner["reason"] = "OWNER_ROW_WITHOUT_ENTITY_OR_STATE"
     helpers, helper_meta = _helpers_observation(helper_entities, states)
 
+    repairs = _repairs_observation(ha_url, ha_token, domain)
+    baseline_window, post_window, log_meta = _log_observation(
+        config_path,
+        ha_url,
+        ha_token,
+        hours,
+        baseline_hours,
+        source_timezone,
+        domain,
+    )
     source_sync = classify_source_sync(
         SourceSyncObservation(expected_digest=expected_source_digest, deployed_digest=None)
     )
     source_sync["reason"] = "SOURCE_DEPLOYED_DIGEST_UNATTESTED"
     error_delta = classify_baseline_error_delta(
-        ErrorDeltaObservation(
-            baseline=BaselineWindow(errors=None, coverage_status=None),
-            post_boot=BaselineWindow(errors=None, coverage_status=None),
-        )
+        ErrorDeltaObservation(baseline=baseline_window, post_boot=post_window)
     )
-    error_delta["reason"] = "LOG_BASELINE_NOT_COLLECTED"
+    if error_delta["state"] == "UNKNOWN":
+        error_delta["reason"] = str(log_meta.get("status"))
+    missing_evidence: list[str] = []
+    log_coverage = (
+        "REQUESTED_WINDOW_VERIFIED"
+        if log_meta.get("status") == "LOG_WINDOWS_COMPARED"
+        else log_meta.get("post_coverage")
+    )
+    if log_meta.get("status") != "LOG_WINDOWS_COMPARED":
+        missing_evidence.append(f"log_evidence:{log_meta.get('status')}")
     coverage = classify_observation_coverage(
         CoverageObservation(
-            log_coverage_status=None,
+            log_coverage_status=log_coverage,
             trace_completeness=(
                 "RETAINED_TRACES_ONLY"
                 if trace_meta["status"] == "TRACE_COLLECTED"
                 else "TRACE_UNAVAILABLE"
             ),
-            missing_evidence=("log_evidence:NOT_COLLECTED",),
+            missing_evidence=tuple(missing_evidence),
         )
     )
+    unrelated: list[UnrelatedOwnerFinding] = []
+    for component in log_meta.get("components_with_errors", [])[:5]:
+        if not isinstance(component, dict) or not isinstance(component.get("component"), str):
+            continue
+        component_name = component["component"]
+        if _owner_component_attribution(component_name, domain) == "EXACT":
+            continue
+        unrelated.append(
+            UnrelatedOwnerFinding(
+                entity_id=component_name,
+                entity_state=None,
+                reason="GLOBAL_LOG_ERRORS_OBSERVED",
+            )
+        )
     projection = project_readiness(
         source_sync=source_sync,
         owner_load=owner,
@@ -335,9 +567,33 @@ def _do_get_deployment_readiness(
         behavior_observed=classify_behavior_observed(trace),
         error_delta=error_delta,
         observation=coverage,
+        unrelated_findings=unrelated,
     )
+    material = {
+        "owner": {"domain": domain, "item_id": item_id, "entity_id": resolved_entity_id},
+        "requested_window": {"hours": hours, "baseline_hours": baseline_hours},
+        "source_attestation": source_sync.get("state"),
+        "owner_gate": owner.get("state"),
+        "helpers": projection["states"]["helpers"]["state"],
+        "trigger": projection["states"]["trigger"]["state"],
+        "behavior": projection["states"]["behavior"]["state"],
+        "error_delta": projection["states"]["error_delta"]["state"],
+        "observation": projection["states"]["observation"]["state"],
+        "trace_status": trace_meta.get("status"),
+        "log_status": log_meta.get("status"),
+        "log_coverage": log_meta.get("post_coverage"),
+        "log_owner_attribution": log_meta.get("owner_attribution"),
+        "repairs_status": repairs.get("status"),
+        "repairs_digest": repairs.get("evidence_digest"),
+        "generation": log_meta.get("boot_generation"),
+    }
+    digest = hashlib.sha256(
+        json.dumps(material, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
     projection.update(
         {
+            "evidence_digest": "sha256:" + digest,
+            "joined_evidence": material,
             "tool": "get_deployment_readiness",
             "owner": {
                 "domain": domain,
@@ -353,6 +609,8 @@ def _do_get_deployment_readiness(
             },
             "trace_evidence": trace_meta,
             "helper_evidence": helper_meta,
+            "repairs_evidence": repairs,
+            "log_evidence": log_meta,
             "entry_lifecycle": entry_lifecycle_state,
             "observed_at_utc": datetime.now(UTC).isoformat(),
             "source_attestation": {
@@ -394,6 +652,7 @@ def register_deployment_readiness_tools(
         hours: int = 24,
         baseline_hours: int = 24,
         helper_entities: str | None = None,
+        source_timezone: str | None = None,
     ) -> str:
         """Report joined deployment readiness for one automation or script owner.
 
@@ -416,6 +675,8 @@ def register_deployment_readiness_tools(
                 default 24); recorded for the log-evidence contract.
             helper_entities: Optional comma-separated helper entity ids whose
                 initialization the owner depends on.
+            source_timezone: Optional trusted source timezone (IANA name or
+                +HH:MM offset) required for verified log-window comparison.
 
         Returns:
             JSON string with the verdict, every gate state, the owner and
@@ -452,6 +713,7 @@ def register_deployment_readiness_tools(
                 hours,
                 baseline_hours,
                 helper_entities,
+                source_timezone,
                 config_path,
                 ha_url,
                 ha_token,
