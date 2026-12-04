@@ -3375,7 +3375,7 @@
     "description": "Read-only Home Assistant capability 'get_deployment_readiness'.",
     "determinism": "environment-dependent",
     "extensions": {
-      "cost": "cheap",
+      "cost": "moderate",
       "data_classification": "internal",
       "idempotency_mechanism": "not-claimed-for-read-operation",
       "outcome_semantics": {
@@ -3401,7 +3401,7 @@
         "revalidation": "per-invocation",
         "target": "home_assistant"
       },
-      "timeout_ms": 30000,
+      "timeout_ms": 60000,
       "tool_version": "2.4.0"
     },
     "id": "get_deployment_readiness",

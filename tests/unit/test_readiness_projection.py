@@ -141,14 +141,14 @@ def _green_helpers() -> list[HelperObservation]:
 
 def _green_coverage() -> CoverageObservation:
     return CoverageObservation(
-        log_coverage_status="SOURCE_SNAPSHOT_ONLY",
-        trace_completeness="RETAINED_TRACES_ONLY",
+        log_coverage_status="REQUESTED_WINDOW_VERIFIED",
+        trace_completeness="WINDOW_TRACE_VERIFIED",
         missing_evidence=(),
     )
 
 
 def _green_error_delta() -> ErrorDeltaObservation:
-    window = BaselineWindow(errors=0, coverage_status="SOURCE_SNAPSHOT_ONLY")
+    window = BaselineWindow(errors=0, coverage_status="REQUESTED_WINDOW_VERIFIED")
     return ErrorDeltaObservation(baseline=window, post_boot=window)
 
 
@@ -320,8 +320,8 @@ def test_error_delta_unchanged_when_covered_windows_equal() -> None:
 
 def test_error_delta_increased_when_post_boot_errors_higher() -> None:
     delta = ErrorDeltaObservation(
-        baseline=BaselineWindow(errors=1, coverage_status="SOURCE_SNAPSHOT_ONLY"),
-        post_boot=BaselineWindow(errors=4, coverage_status="SOURCE_SNAPSHOT_ONLY"),
+        baseline=BaselineWindow(errors=1, coverage_status="REQUESTED_WINDOW_VERIFIED"),
+        post_boot=BaselineWindow(errors=4, coverage_status="REQUESTED_WINDOW_VERIFIED"),
     )
     result = classify_baseline_error_delta(delta)
     assert result["state"] == "INCREASED"
@@ -331,7 +331,7 @@ def test_error_delta_increased_when_post_boot_errors_higher() -> None:
 def test_error_delta_unknown_when_baseline_coverage_missing() -> None:
     delta = ErrorDeltaObservation(
         baseline=BaselineWindow(errors=None, coverage_status=None),
-        post_boot=BaselineWindow(errors=4, coverage_status="SOURCE_SNAPSHOT_ONLY"),
+        post_boot=BaselineWindow(errors=4, coverage_status="REQUESTED_WINDOW_VERIFIED"),
     )
     result = classify_baseline_error_delta(delta)
     assert result["state"] == STATE_UNKNOWN
@@ -340,7 +340,7 @@ def test_error_delta_unknown_when_baseline_coverage_missing() -> None:
 
 def test_error_delta_unknown_when_coverage_statuses_differ() -> None:
     delta = ErrorDeltaObservation(
-        baseline=BaselineWindow(errors=1, coverage_status="SOURCE_SNAPSHOT_ONLY"),
+        baseline=BaselineWindow(errors=1, coverage_status="REQUESTED_WINDOW_VERIFIED"),
         post_boot=BaselineWindow(errors=1, coverage_status="PARTIAL"),
     )
     result = classify_baseline_error_delta(delta)
@@ -355,7 +355,7 @@ def test_observation_complete_when_full_coverage() -> None:
 def test_observation_partial_when_log_truncated() -> None:
     coverage = CoverageObservation(
         log_coverage_status="PARTIAL",
-        trace_completeness="RETAINED_TRACES_ONLY",
+        trace_completeness="WINDOW_TRACE_VERIFIED",
         missing_evidence=(),
     )
     result = classify_observation_coverage(coverage)
@@ -364,7 +364,7 @@ def test_observation_partial_when_log_truncated() -> None:
 
 def test_observation_partial_when_trace_authorization_missing() -> None:
     coverage = CoverageObservation(
-        log_coverage_status="SOURCE_SNAPSHOT_ONLY",
+        log_coverage_status="REQUESTED_WINDOW_VERIFIED",
         trace_completeness=None,
         missing_evidence=("trigger:TRACE_UNAUTHORIZED",),
     )
@@ -391,7 +391,7 @@ def test_unknown_verdict_when_links_missing() -> None:
     unattested = SourceSyncObservation(expected_digest=None, deployed_digest=EXPECTED_DIGEST)
     unauthorized = _trace((), authorization=TRACE_UNAUTHORIZED)
     coverage = CoverageObservation(
-        log_coverage_status="SOURCE_SNAPSHOT_ONLY",
+        log_coverage_status="REQUESTED_WINDOW_VERIFIED",
         trace_completeness=None,
         missing_evidence=("trigger:TRACE_UNAUTHORIZED",),
     )
@@ -408,7 +408,7 @@ def test_not_ready_verdict_when_owner_disabled() -> None:
 def test_partial_observation_blocks_ready() -> None:
     truncated = CoverageObservation(
         log_coverage_status="PARTIAL",
-        trace_completeness="RETAINED_TRACES_ONLY",
+        trace_completeness="WINDOW_TRACE_VERIFIED",
         missing_evidence=(),
     )
     result = _project(coverage=truncated)

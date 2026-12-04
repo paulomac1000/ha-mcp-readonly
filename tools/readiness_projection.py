@@ -64,8 +64,8 @@ VERDICT_UNKNOWN = "UNKNOWN"
 
 # Coverage values that count as complete. Any other value keeps the observation
 # partial, so a value this module does not know is never reported as complete.
-_COMPLETE_LOG_COVERAGE = frozenset({"SOURCE_SNAPSHOT_ONLY"})
-_COMPLETE_TRACE_COVERAGE = frozenset({"RETAINED_TRACES_ONLY"})
+_COMPLETE_LOG_COVERAGE = frozenset({"REQUESTED_WINDOW_VERIFIED"})
+_COMPLETE_TRACE_COVERAGE = frozenset({"WINDOW_TRACE_VERIFIED"})
 
 # A helper whose state is one of these is not observably initialized.
 _UNINITIALIZED_HELPER_STATES = frozenset({"unknown", "unavailable"})
