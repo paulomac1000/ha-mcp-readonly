@@ -1,0 +1,67 @@
+{
+ "schema": "ha-logbook-raw-cassette/v1",
+ "ha_version": "2026.11.3",
+ "credential_class": "long_lived_access_token",
+ "upstream_command": "logbook/get_events",
+ "provenance": {
+  "source": "disposable ha-qual47 instance",
+  "captured_at_utc": "2026-12-04T02:13:25.564389+00:00",
+  "note": "raw upstream response shape; message/name/source and user ids sanitized, numeric epochs and field names preserved"
+ },
+ "exchanges": [
+  {
+   "mode": "CONTEXT_SCOPED",
+   "request": {
+    "start_time": "2026-12-03T22:03:45.686069+00:00",
+    "end_time": "2026-12-04T00:04:45.686069+00:00",
+    "context_id": "01ARZ3NDEKTSV4RRFFQ69G5FAV"
+   },
+   "response": [
+    {
+     "name": "sanitized",
+     "message": "sanitized",
+     "source": "sanitized",
+     "entity_id": "automation.probe_owner",
+     "context_id": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+     "item_id": "probe_owner",
+     "run_id": "47d31a0f314da3590d834f73edaa64e8",
+     "domain": "automation",
+     "when": 1796342358.8725007
+    }
+   ]
+  },
+  {
+   "mode": "ENTITY_SCOPED",
+   "request": {
+    "start_time": "2026-12-03T22:20:35.197860+00:00",
+    "end_time": "2026-12-04T00:20:35.197860+00:00",
+    "entity_ids": [
+     "input_boolean.probe_helper"
+    ]
+   },
+   "response": [
+    {
+     "state": "off",
+     "entity_id": "input_boolean.probe_helper",
+     "when": 1796342177.0782356,
+     "context_user_id": "00000000000000000000000000000000",
+     "context_domain": "input_boolean",
+     "context_service": "turn_off",
+     "context_event_type": "call_service"
+    },
+    {
+     "state": "on",
+     "entity_id": "input_boolean.probe_helper",
+     "when": 1796342255.0987763,
+     "context_event_type": "automation_triggered",
+     "context_domain": "automation",
+     "context_name": "sanitized",
+     "context_message": "sanitized",
+     "context_source": "sanitized",
+     "context_entity_id": "automation.probe_owner",
+     "context_user_id": "00000000000000000000000000000000"
+    }
+   ]
+  }
+ ]
+}

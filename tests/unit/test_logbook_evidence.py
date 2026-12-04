@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from datetime import UTC, datetime
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
@@ -604,23 +605,85 @@ def test_deeply_nested_frame_is_a_typed_failure_and_closes_once() -> None:
     assert session.close_calls == 1
 
 
-def test_recorded_state_observation_cassette_projects_structurally() -> None:
-    """The recorded context-scoped rows project to the structural shape."""
+FIXTURE_RAW = Path("tests/fixtures/upstream/logbook_context_raw_2026.11.3.json")
+
+
+class _RawCassetteSession:
+    """Replay the recorded upstream exchanges through the real collector path."""
+
+    def __init__(self, exchanges):
+        self._exchanges = exchanges
+        self.requests = []
+        self.closed = False
+
+    def request(self, _command, payload):
+        self.requests.append(dict(payload))
+        if "context_id" in payload:
+            return [dict(row) for row in self._exchanges["CONTEXT_SCOPED"]]
+        if "entity_ids" in payload:
+            return [dict(row) for row in self._exchanges["ENTITY_SCOPED"]]
+        return []
+
+    def close(self):
+        self.closed = True
+
+
+def _raw_cassette():
     import json as _json
 
-    fixture = _json.load(
-        open(
-            "tests/fixtures/upstream/logbook_context_state_observation_2026.11.3.json",
-            encoding="utf-8",
-        )
-    )
-    rows = fixture["response"]["evidence"]["entries"]
-    assert rows, "cassette must carry real state observations"
+    doc = _json.loads(FIXTURE_RAW.read_text(encoding="utf-8"))
+    exchanges = {exchange["mode"]: exchange["response"] for exchange in doc["exchanges"]}
+    return doc, exchanges
 
-    for row in rows:
-        projected = logbook._project_entry(row)
-        assert projected is not None
-        assert projected["record_kind"] == "STATE_OBSERVATION"
-        assert projected["state"] == "on"
-        assert projected["when"].endswith("+00:00")
-        assert "message" not in projected and "name" not in projected
+
+def test_raw_context_cassette_replays_the_upstream_event_shape(monkeypatch) -> None:
+    """The recorded context query keeps upstream fields and no message text."""
+    doc, exchanges = _raw_cassette()
+    request = doc["exchanges"][0]["request"]
+    session = _RawCassetteSession(exchanges)
+    monkeypatch.setattr(logbook, "_open_session", lambda *_a, **_k: session)
+
+    result = logbook.collect_logbook_context_events(
+        "http://localhost:8123",
+        "token",
+        request["start_time"],
+        request["end_time"],
+        request["context_id"],
+        ["automation.probe_owner"],
+    )
+
+    assert result["success"] is True
+    evidence = result["evidence"]
+    assert evidence["context_membership"] == "CONFIRMED_BY_UPSTREAM_CONTEXT_ID"
+    entry = evidence["entries"][0]
+    assert entry["record_kind"] == "EVENT"
+    assert entry["context_echo"] == "CONFIRMED"
+    assert "message" not in entry and "name" not in entry
+    assert "when" in entry and entry["when"].endswith("+00:00")
+
+
+def test_raw_entity_cassette_replays_numeric_epoch_state_rows(monkeypatch) -> None:
+    """State rows keep numeric-epoch upstream timestamps and no echo."""
+    doc, exchanges = _raw_cassette()
+    request = doc["exchanges"][1]["request"]
+    session = _RawCassetteSession(exchanges)
+    monkeypatch.setattr(logbook, "_open_session", lambda *_a, **_k: session)
+
+    result = logbook.collect_logbook_entity_events(
+        "http://localhost:8123",
+        "token",
+        request["start_time"],
+        request["end_time"],
+        ["input_boolean.probe_helper"],
+    )
+
+    assert result["success"] is True
+    entries = result["evidence"]["entries"]
+    assert len(entries) == 2
+    assert {entry["state"] for entry in entries} == {"on", "off"}
+    for entry in entries:
+        assert entry["record_kind"] == "STATE_OBSERVATION"
+        assert entry["context_id"] is None
+        assert entry["context_echo"] == "ABSENT"
+        assert entry["when"].endswith("+00:00")
+        assert "message" not in entry and "name" not in entry
