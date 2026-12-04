@@ -26,6 +26,8 @@ from tools.config_entry_lifecycle import classify_entry_lifecycle, fetch_entry_s
 from tools.log_evidence import parse_trusted_timezone
 from tools.logs import _do_analyze_log_errors, _owner_component_attribution
 from tools.readiness_projection import (
+    REPAIRS_ATTRIBUTION_INCOMPLETE,
+    REPAIRS_CLEAR_OWNER_SCOPE,
     TRACE_AUTHORIZED,
     TRACE_UNAUTHORIZED,
     BaselineWindow,
@@ -229,6 +231,12 @@ def _trace_observation(
     run_rows = tuple(run for run in runs if isinstance(run, dict)) if isinstance(runs, list) else ()
     meta["status"] = "TRACE_COLLECTED"
     meta["retention"] = response.get("retention") if isinstance(response, dict) else None
+    meta["evidence_digest"] = (
+        response.get("evidence_digest") if isinstance(response, dict) else None
+    )
+    meta["run_ids"] = [run.get("run_id") for run in run_rows if isinstance(run.get("run_id"), str)][
+        :5
+    ]
     return TraceObservation(authorization=TRACE_AUTHORIZED, runs_in_window=run_rows), meta
 
 
@@ -368,6 +376,18 @@ def _log_observation(
         "components_with_errors": post.get("components_with_errors") or [],
     }
     meta.update(received_meta)
+    meta["post_window"] = [post_start.isoformat(), post_end.isoformat()]
+    meta["post_evidence_digest"] = post.get("evidence_digest")
+    post_signatures = post.get("grouped_signatures")
+    meta["post_signatures"] = (
+        [
+            {"pattern": item.get("pattern"), "count": item.get("count")}
+            for item in post_signatures[:10]
+            if isinstance(item, dict)
+        ]
+        if isinstance(post_signatures, list)
+        else []
+    )
     if not isinstance(baseline, dict) or not baseline.get("success"):
         fallback = _run("previous", base_start, base_end)
         if isinstance(fallback, dict) and fallback.get("success"):
@@ -437,12 +457,51 @@ def _log_observation(
         received_meta["post_coverage"] if isinstance(received_meta["post_coverage"], str) else None
     )
     baseline_coverage_str = baseline_coverage if isinstance(baseline_coverage, str) else None
+    meta["post_window"] = [post_start.isoformat(), post_end.isoformat()]
+    meta["baseline_window"] = [base_start.isoformat(), base_end.isoformat()]
+    meta["post_evidence_digest"] = post.get("evidence_digest")
+    meta["baseline_evidence_digest"] = baseline.get("evidence_digest")
+    post_signatures = post.get("grouped_signatures")
+    meta["post_signatures"] = (
+        [
+            {"pattern": item.get("pattern"), "count": item.get("count")}
+            for item in post_signatures[:10]
+            if isinstance(item, dict)
+        ]
+        if isinstance(post_signatures, list)
+        else []
+    )
     meta["status"] = "LOG_WINDOWS_COMPARED"
     return (
         BaselineWindow(errors=baseline_errors, coverage_status=baseline_coverage_str),
         BaselineWindow(errors=post_errors, coverage_status=post_coverage),
         meta,
     )
+
+
+def _repairs_gate(repairs: Mapping[str, Any]) -> dict[str, Any]:
+    """Reduce collected Repairs evidence to one readiness gate.
+
+    Repairs issues carry an integration domain, not an automation identity, so
+    an owner-domain issue is attribution-incomplete rather than proof that the
+    named owner failed. Only the absence of owner-domain issues is positive.
+    """
+    status = str(repairs.get("status"))
+    if status not in {"REPAIRS_COLLECTED", "REPAIRS_EMPTY_ACTIVE"}:
+        return {"state": "UNKNOWN", "reason": f"REPAIRS_{status}"}
+    owner_issues = repairs.get("owner_domain_issues")
+    if isinstance(owner_issues, int) and owner_issues > 0:
+        return {
+            "state": REPAIRS_ATTRIBUTION_INCOMPLETE,
+            "reason": "DOMAIN_LEVEL_REPAIR_NOT_OWNER_SPECIFIC",
+            "owner_domain_issues": owner_issues,
+        }
+    return {
+        "state": REPAIRS_CLEAR_OWNER_SCOPE,
+        "reason": "NO_OWNER_DOMAIN_ACTIVE_ISSUES",
+        "total_issues": repairs.get("total_issues"),
+        "empty_active_list_is_not_a_clean_claim": True,
+    }
 
 
 def _do_get_deployment_readiness(
@@ -567,6 +626,7 @@ def _do_get_deployment_readiness(
         behavior_observed=classify_behavior_observed(trace),
         error_delta=error_delta,
         observation=coverage,
+        repairs=_repairs_gate(repairs),
         unrelated_findings=unrelated,
     )
     material = {
@@ -586,6 +646,26 @@ def _do_get_deployment_readiness(
         "repairs_status": repairs.get("status"),
         "repairs_digest": repairs.get("evidence_digest"),
         "generation": log_meta.get("boot_generation"),
+        "expected_source_digest": expected_source_digest,
+        "owner_ids": {"config_item_id": config_item_id, "entity_id": resolved_entity_id},
+        "log_windows": {
+            "post": log_meta.get("post_window"),
+            "baseline": log_meta.get("baseline_window"),
+        },
+        "trace_run_ids": trace_meta.get("run_ids"),
+        "trace_evidence_digest": trace_meta.get("evidence_digest"),
+        "log_evidence_digests": {
+            "post": log_meta.get("post_evidence_digest"),
+            "baseline": log_meta.get("baseline_evidence_digest"),
+        },
+        "log_signatures": log_meta.get("post_signatures"),
+        "helper_identities": [[helper.entity_id, helper.state] for helper in (helpers or [])],
+        "repairs_issues": [
+            [issue.get("issue_id"), issue.get("domain")]
+            for issue in repairs.get("issues", [])[:10]
+            if isinstance(issue, dict)
+        ],
+        "unrelated_components": [finding.entity_id for finding in unrelated],
     }
     digest = hashlib.sha256(
         json.dumps(material, sort_keys=True, separators=(",", ":")).encode("utf-8")

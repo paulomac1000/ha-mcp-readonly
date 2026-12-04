@@ -54,6 +54,7 @@ from tools.readiness_projection import (
     OBSERVATION_PARTIAL,
     OWNER_LOADED,
     PHYSICAL_ACK_UNKNOWN,
+    REPAIRS_CLEAR_OWNER_SCOPE,
     RUNTIME_STALE,
     SOURCE_SYNCED,
     STATE_UNKNOWN,
@@ -164,6 +165,7 @@ def _project(
     coverage: CoverageObservation | None = None,
     error_delta: ErrorDeltaObservation | None = None,
     unrelated: tuple[UnrelatedOwnerFinding, ...] = (),
+    repairs: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Run the full projection with all-green defaults and selected overrides."""
     source_sync = classify_source_sync(source or _green_source())
@@ -183,6 +185,11 @@ def _project(
         behavior_observed=behavior,
         error_delta=delta,
         observation=observation,
+        repairs=(
+            repairs
+            if repairs is not None
+            else {"state": REPAIRS_CLEAR_OWNER_SCOPE, "reason": "TEST"}
+        ),
         unrelated_findings=unrelated,
     )
 
@@ -371,6 +378,37 @@ def test_observation_partial_when_trace_authorization_missing() -> None:
     result = classify_observation_coverage(coverage)
     assert result["state"] == OBSERVATION_PARTIAL
     assert "trigger:TRACE_UNAUTHORIZED" in result["missing_evidence"]
+
+
+def test_unknown_gate_value_is_not_ready() -> None:
+    result = _project(
+        repairs={"state": "SOMETHING_NEW", "reason": "unexpected"},
+    )
+    assert result["verdict"] != VERDICT_READY
+    assert "repairs" in result["unknown_gates"]
+
+
+def test_malformed_gate_state_is_unknown_not_exception() -> None:
+    result = _project(repairs={"state": [], "reason": "malformed"})
+    assert result["verdict"] != VERDICT_READY
+    assert result["states"]["repairs"]["state"] == "UNKNOWN"
+    assert result["states"]["repairs"]["reason"] == "MALFORMED_GATE_STATE"
+
+
+def test_missing_repairs_gate_is_not_ready() -> None:
+    source_sync = classify_source_sync(_green_source())
+    owner_load = classify_owner_load(_owner())
+    result = project_readiness(
+        source_sync=source_sync,
+        owner_load=owner_load,
+        helper_initialization=classify_helper_initialization(_green_helpers()),
+        trigger_active=classify_trigger_active(_trace((_post_boot_run(),))),
+        behavior_observed=classify_behavior_observed(_trace((_post_boot_run(),))),
+        error_delta=classify_baseline_error_delta(_green_error_delta()),
+        observation=classify_observation_coverage(_green_coverage()),
+    )
+    assert result["verdict"] != VERDICT_READY
+    assert result["states"]["repairs"]["state"] == "UNKNOWN"
 
 
 def test_ready_when_all_gates_green() -> None:

@@ -76,21 +76,28 @@ _PHYSICAL_ACK_REASON = (
     "Physical acknowledgement is never inferred from Home Assistant states, traces or logs."
 )
 
+REPAIRS_CLEAR_OWNER_SCOPE = "REPAIRS_CLEAR_OWNER_SCOPE"
+REPAIRS_ATTRIBUTION_INCOMPLETE = "REPAIRS_ATTRIBUTION_INCOMPLETE"
+REPAIRS_NOT_PROVIDED = "REPAIRS_NOT_PROVIDED"
+
 # Gate states that are positive evidence the owner cannot run as deployed.
 _NOT_READY_STATES_BY_GATE: Mapping[str, frozenset[str]] = {
     "owner": frozenset({ENTITY_DISABLED, ENTITY_MISSING, CONFIG_PRESENT_NOT_LOADED}),
     "error_delta": frozenset({ERROR_DELTA_INCREASED}),
 }
 
-# Gate states that leave the outcome undetermined; none of them may be green.
-_UNKNOWN_STATES_BY_GATE: Mapping[str, frozenset[str]] = {
-    "source_sync": frozenset({STATE_UNKNOWN}),
-    "owner": frozenset({STATE_UNKNOWN}),
-    "helpers": frozenset({STATE_UNKNOWN}),
-    "trigger": frozenset({STATE_UNKNOWN, TRIGGER_NOT_EVIDENCED}),
-    "behavior": frozenset({STATE_UNKNOWN, NO_POST_BOOT_EXECUTION_EVIDENCE}),
-    "error_delta": frozenset({STATE_UNKNOWN}),
-    "observation": frozenset({OBSERVATION_PARTIAL}),
+# The only states that permit a positive verdict. Anything not listed here --
+# including an unknown value, a missing gate or malformed evidence -- keeps the
+# verdict undetermined, so a new state can never make readiness greener.
+_POSITIVE_STATES_BY_GATE: Mapping[str, frozenset[str]] = {
+    "source_sync": frozenset({SOURCE_SYNCED}),
+    "owner": frozenset({OWNER_LOADED}),
+    "helpers": frozenset({HELPERS_OK}),
+    "trigger": frozenset({TRIGGER_ACTIVE}),
+    "behavior": frozenset({BEHAVIOR_OBSERVED}),
+    "error_delta": frozenset({ERROR_DELTA_UNCHANGED, ERROR_DELTA_DECREASED}),
+    "observation": frozenset({OBSERVATION_COMPLETE}),
+    "repairs": frozenset({REPAIRS_CLEAR_OWNER_SCOPE}),
 }
 
 
@@ -430,6 +437,7 @@ def project_readiness(
     behavior_observed: Mapping[str, Any],
     error_delta: Mapping[str, Any],
     observation: Mapping[str, Any],
+    repairs: Mapping[str, Any] | None = None,
     unrelated_findings: Sequence[UnrelatedOwnerFinding] = (),
 ) -> dict[str, Any]:
     """Join the gate states into one verdict.
@@ -462,16 +470,28 @@ def project_readiness(
         "behavior": dict(behavior_observed),
         "error_delta": dict(error_delta),
         "observation": dict(observation),
+        "repairs": (
+            dict(repairs)
+            if repairs is not None
+            else {"state": STATE_UNKNOWN, "reason": REPAIRS_NOT_PROVIDED}
+        ),
     }
+    for gate, value in states.items():
+        if not isinstance(value.get("state"), str):
+            states[gate] = {
+                **value,
+                "state": STATE_UNKNOWN,
+                "reason": "MALFORMED_GATE_STATE",
+            }
     not_ready_gates = [
         gate
         for gate, blocking in _NOT_READY_STATES_BY_GATE.items()
-        if states[gate]["state"] in blocking
+        if states[gate].get("state") in blocking
     ]
     unknown_gates = [
         gate
-        for gate, undetermined in _UNKNOWN_STATES_BY_GATE.items()
-        if states[gate]["state"] in undetermined
+        for gate, positive in _POSITIVE_STATES_BY_GATE.items()
+        if states[gate].get("state") not in positive and gate not in not_ready_gates
     ]
     if states["source_sync"]["state"] == RUNTIME_STALE:
         verdict = VERDICT_RUNTIME_STALE
