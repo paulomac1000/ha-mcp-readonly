@@ -891,10 +891,10 @@ class TestDeploymentReadinessSmoke:
         data = _call_tool_safe("get_deployment_readiness", automation_id="automation.home")
         assert data[0] is not None, f"tool call failed: {data[1]}"
         body = data[0].get("result", data[0])
-        if body.get("success") is True:
-            assert body["tool"] == "get_deployment_readiness"
-            assert body["physical_ack"]["state"] == "PHYSICAL_ACK_UNKNOWN"
-            assert body["verdict"] in {"READY", "NOT_READY", "UNKNOWN", "RUNTIME_STALE"}
-            assert isinstance(body["states"], dict) and body["states"]
-        else:
-            assert body["error"]["code"] in {"INVALID_ARGUMENTS", "INTERNAL_ERROR"}
+        # A query-shaped identifier passes validation, so a valid owner must
+        # produce a projection; an internal error is a regression.
+        assert body["success"] is True, body
+        assert body["tool"] == "get_deployment_readiness"
+        assert body["physical_ack"]["state"] == "PHYSICAL_ACK_UNKNOWN"
+        assert body["verdict"] in {"READY", "NOT_READY", "UNKNOWN", "RUNTIME_STALE"}
+        assert isinstance(body["states"], dict) and body["states"]
