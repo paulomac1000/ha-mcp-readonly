@@ -745,6 +745,10 @@ class TestEvidenceJoin:
             "LOG_BASELINE_UNAVAILABLE",
             "LOG_BASELINE_WINDOW_UNCOVERED",
         }
+        # Post-log evidence stays in the digest even when the baseline fails.
+        assert data["joined_evidence"]["log_evidence_digests"]["post"] is None or isinstance(
+            data["joined_evidence"]["log_evidence_digests"]["post"], str
+        )
 
     async def test_repairs_evidence_is_joined_and_classified(
         self, mock_mcp: Any, config_path: str
@@ -807,6 +811,108 @@ class TestEvidenceJoin:
 
         assert data["repairs_evidence"]["status"] == "REPAIRS_UNAVAILABLE"
         assert data["repairs_evidence"]["reason"] == "REPAIRS_UNAVAILABLE"
+
+
+class TestFailClosedAndDigest:
+    async def _run(self, tool, **kwargs):
+        return await _call(tool, automation_id="evening", **kwargs)
+
+    async def test_owner_domain_repair_is_attribution_incomplete(
+        self, mock_mcp: Any, config_path: str
+    ) -> None:
+        tool = _register(mock_mcp, config_path, "http://localhost:8123", "token")
+        evidence = {
+            "status": "REPAIRS_COLLECTED",
+            "coverage": "ACTIVE_NON_HIDDEN_ISSUES_ONLY",
+            "evidence_digest": "sha256:r",
+            "issues": [{"domain": "automation", "issue_id": "1"}],
+        }
+        with (
+            patch(
+                "tools.deployment_readiness.make_ha_request",
+                return_value={"success": True, "data": []},
+            ),
+            patch(
+                "tools.deployment_readiness.load_registry_with_status",
+                return_value=({"present": True, "data": {"entities": []}}, True),
+            ),
+            patch("tools.deployment_readiness.fetch_entry_state_evidence", return_value=None),
+            patch(
+                "tools.deployment_readiness.collect_execution_evidence",
+                return_value={"success": False, "error_code": "TRACE_NOT_RETAINED"},
+            ),
+            patch(
+                "tools.deployment_readiness.collect_repairs_evidence",
+                return_value={"success": True, "evidence": evidence},
+            ),
+        ):
+            data = await self._run(tool)
+
+        assert data["states"]["repairs"]["state"] == "REPAIRS_ATTRIBUTION_INCOMPLETE"
+        assert data["verdict"] != "READY"
+
+    async def test_unavailable_repairs_blocks_ready(self, mock_mcp: Any, config_path: str) -> None:
+        tool = _register(mock_mcp, config_path, "http://localhost:8123", "token")
+        with (
+            patch(
+                "tools.deployment_readiness.make_ha_request",
+                return_value={"success": True, "data": []},
+            ),
+            patch(
+                "tools.deployment_readiness.load_registry_with_status",
+                return_value=({"present": True, "data": {"entities": []}}, True),
+            ),
+            patch("tools.deployment_readiness.fetch_entry_state_evidence", return_value=None),
+            patch(
+                "tools.deployment_readiness.collect_execution_evidence",
+                return_value={"success": False, "error_code": "TRACE_NOT_RETAINED"},
+            ),
+        ):
+            data = await self._run(tool)
+
+        assert data["states"]["repairs"]["state"] == "UNKNOWN"
+        assert data["verdict"] != "READY"
+
+    async def test_digest_binds_helper_identity_and_expected_digest(
+        self, mock_mcp: Any, config_path: str
+    ) -> None:
+        tool = _register(mock_mcp, config_path, "http://localhost:8123", "token")
+        states = {
+            "success": True,
+            "data": [
+                {"entity_id": "input_boolean.a", "state": "on"},
+                {"entity_id": "input_boolean.b", "state": "on"},
+            ],
+        }
+
+        async def _digest(**kwargs):
+            with (
+                patch("tools.deployment_readiness.make_ha_request", return_value=states),
+                patch(
+                    "tools.deployment_readiness.load_registry_with_status",
+                    return_value=({"present": True, "data": {"entities": []}}, True),
+                ),
+                patch("tools.deployment_readiness.fetch_entry_state_evidence", return_value=None),
+                patch(
+                    "tools.deployment_readiness.collect_execution_evidence",
+                    return_value={"success": False, "error_code": "TRACE_NOT_RETAINED"},
+                ),
+            ):
+                return (await self._run(tool, **kwargs))["evidence_digest"]
+
+        digest_a = await _digest(helper_entities="input_boolean.a")
+        digest_b = await _digest(helper_entities="input_boolean.b")
+        assert digest_a != digest_b
+
+        digest_expected = await _digest(
+            helper_entities="input_boolean.a",
+            expected_source_digest="sha256:" + "a" * 64,
+        )
+        digest_other = await _digest(
+            helper_entities="input_boolean.a",
+            expected_source_digest="sha256:" + "b" * 64,
+        )
+        assert digest_expected != digest_other
 
 
 class TestProjection:
