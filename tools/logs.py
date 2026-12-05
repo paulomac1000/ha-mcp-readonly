@@ -256,6 +256,30 @@ def _categorize_error(component: str, message: str) -> str:
 # ========================================
 
 
+def _validate_explicit_bounds(
+    since_source_time: str | None, until_source_time: str | None
+) -> str | None:
+    """Validate an explicit source-local interval for the log tools."""
+    if since_source_time is None and until_source_time is None:
+        return None
+    for value in (since_source_time, until_source_time):
+        if value is None:
+            continue
+        if re.fullmatch(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}", value) is None:
+            return "window bounds must use YYYY-MM-DD HH:MM:SS (source local)"
+        try:
+            datetime.strptime(value, "%Y-%m-%d %H:%M:%S")
+        except (TypeError, ValueError):
+            return "window bounds must use YYYY-MM-DD HH:MM:SS (source local)"
+    if (
+        since_source_time is not None
+        and until_source_time is not None
+        and since_source_time > until_source_time
+    ):
+        return "since_source_time must be <= until_source_time"
+    return None
+
+
 def _do_get_log_insights(
     hours: int = 1,
     severity: str = "warning",
@@ -266,6 +290,8 @@ def _do_get_log_insights(
     ha_url: str = "",
     ha_token: str = "",
     source_timezone: str | None = None,
+    since_source_time: str | None = None,
+    until_source_time: str | None = None,
 ) -> dict[str, Any]:
     """Summarize severity-filtered log insights with bounded evidence.
 
@@ -275,6 +301,9 @@ def _do_get_log_insights(
     """
     requested_hours = int(hours)
     effective_hours = min(max(requested_hours, 1), 24)
+    bounds_error = _validate_explicit_bounds(since_source_time, until_source_time)
+    if bounds_error is not None:
+        return {"error": bounds_error}
     trusted_tz = log_evidence.parse_trusted_timezone(source_timezone)
     if source_timezone is not None and trusted_tz is None:
         return {"error": "source_timezone must be a valid IANA name or +HH:MM offset"}
@@ -321,9 +350,13 @@ def _do_get_log_insights(
         source_meta=_meta,
         clock=clock,
         rotated=False,
-        window=None,
+        window=(since_source_time, until_source_time),
     )
-    since_naive = session.select_rolling_window(effective_hours)
+    since_naive = (
+        since_source_time
+        if since_source_time is not None or until_source_time is not None
+        else session.select_rolling_window(effective_hours)
+    )
     excerpt_digest = session.excerpt_sha256
     target_digest = hashlib.sha256((config_path + "\0" + ha_url).encode("utf-8")).hexdigest()
     cache_key = repr(
@@ -342,6 +375,8 @@ def _do_get_log_insights(
             bool(_meta.get("truncated")),
             _meta.get("max_lines"),
             source_timezone,
+            since_source_time,
+            until_source_time,
         )
     )
     cached = _get_cached_result(cache_key)
@@ -550,8 +585,10 @@ def _do_get_log_insights(
         "grouped": "NORMALIZED_SIGNATURE",
     }
     result["raw_level_counts"] = session.raw_level_counts()
-    requested_window = log_evidence.hours_requested_utc_window(
-        requested_hours, effective_hours, clock
+    requested_window = (
+        log_evidence.bounds_requested_utc_window(since_source_time, until_source_time, clock)
+        if since_source_time is not None or until_source_time is not None
+        else log_evidence.hours_requested_utc_window(requested_hours, effective_hours, clock)
     )
     result["requested_utc_window"] = requested_window
     evidence = session.build(
@@ -561,6 +598,8 @@ def _do_get_log_insights(
             "requested_hours": requested_hours,
             "effective_hours": effective_hours,
             "timezone": source_timezone,
+            "since_source_time": since_source_time,
+            "until_source_time": until_source_time,
         },
         pattern_limit=max_patterns,
     )
@@ -646,6 +685,9 @@ def _do_analyze_log_errors(
     if since_source_time and until_source_time and since_source_time > until_source_time:
         return {"error": "since_source_time must be <= until_source_time"}
 
+    bounds_error = _validate_explicit_bounds(since_source_time, until_source_time)
+    if bounds_error is not None:
+        return {"error": bounds_error}
     trusted_tz = log_evidence.parse_trusted_timezone(source_timezone)
     if source_timezone is not None and trusted_tz is None:
         return {"error": "source_timezone must be a valid IANA name or +HH:MM offset"}
@@ -1277,6 +1319,8 @@ def _do_get_log_timeline(
     ha_url: str = "",
     ha_token: str = "",
     source_timezone: str | None = None,
+    since_source_time: str | None = None,
+    until_source_time: str | None = None,
 ) -> dict[str, Any]:
     """Build a bounded error/warning timeline without relabeling source time.
 
@@ -1294,6 +1338,9 @@ def _do_get_log_timeline(
         requested_hours = 1
         hours_int = 1
 
+    bounds_error = _validate_explicit_bounds(since_source_time, until_source_time)
+    if bounds_error is not None:
+        return {"error": bounds_error}
     trusted_tz = log_evidence.parse_trusted_timezone(source_timezone)
     if source_timezone is not None and trusted_tz is None:
         return {"error": "source_timezone must be a valid IANA name or +HH:MM offset"}
@@ -1317,9 +1364,13 @@ def _do_get_log_timeline(
         source_meta=source_meta,
         clock=clock,
         rotated=log_source != "current",
-        window=None,
+        window=(since_source_time, until_source_time),
     )
-    since_naive = session.select_rolling_window(hours_int)
+    since_naive = (
+        since_source_time
+        if since_source_time is not None or until_source_time is not None
+        else session.select_rolling_window(hours_int)
+    )
     target_digest = hashlib.sha256((config_path + "\0" + ha_url).encode("utf-8")).hexdigest()
     cache_key = repr(
         (
@@ -1330,6 +1381,8 @@ def _do_get_log_timeline(
             hours_int,
             since_naive,
             source_timezone,
+            since_source_time,
+            until_source_time,
             session.excerpt_sha256,
             source_meta.get("source"),
             bool(source_meta.get("truncated")),
@@ -1361,8 +1414,10 @@ def _do_get_log_timeline(
             }
         )
 
-    requested_utc_window = log_evidence.hours_requested_utc_window(
-        requested_hours, hours_int, clock
+    requested_utc_window = (
+        log_evidence.bounds_requested_utc_window(since_source_time, until_source_time, clock)
+        if since_source_time is not None or until_source_time is not None
+        else log_evidence.hours_requested_utc_window(requested_hours, hours_int, clock)
     )
     evidence = session.build(
         requested_utc_window=requested_utc_window,
@@ -1370,6 +1425,8 @@ def _do_get_log_timeline(
             "requested_hours": requested_hours,
             "effective_hours": hours_int,
             "timezone": source_timezone,
+            "since_source_time": since_source_time,
+            "until_source_time": until_source_time,
         },
         pattern_limit=20,
     )
@@ -1424,6 +1481,8 @@ def register_log_tools(  # type: ignore[no-untyped-def]
         include_affected_entities: bool = True,
         max_patterns: int = 10,
         source_timezone: str | None = None,
+        since_source_time: str | None = None,
+        until_source_time: str | None = None,
     ) -> str:
         """[READ] Intelligent log analysis: grouped error patterns, affected entities, problem categories, timeline, and fix recommendations. ~85% token savings.
 
@@ -1440,6 +1499,8 @@ def register_log_tools(  # type: ignore[no-untyped-def]
             include_affected_entities: Whether to include entity list (default: True)
             max_patterns: Maximum number of patterns to return (default: 10)
             source_timezone: Trusted IANA zone (e.g. Europe/Warsaw) or +HH:MM offset
+            since_source_time: Optional explicit source-local start (YYYY-MM-DD HH:MM:SS)
+            until_source_time: Optional explicit source-local end (YYYY-MM-DD HH:MM:SS)
 
         Returns:
             JSON with processed insights and bounded evidence provenance.
@@ -1455,6 +1516,8 @@ def register_log_tools(  # type: ignore[no-untyped-def]
                 ha_url=ha_url,
                 ha_token=ha_token,
                 source_timezone=source_timezone,
+                since_source_time=since_source_time,
+                until_source_time=until_source_time,
             )
             if isinstance(result, dict) and "error" in result:
                 return _error_response(result["error"])
@@ -1644,7 +1707,11 @@ def register_log_tools(  # type: ignore[no-untyped-def]
 
     @mcp.tool()
     def get_log_timeline(
-        hours: str = "1", log_source: str = "current", source_timezone: str | None = None
+        hours: str = "1",
+        log_source: str = "current",
+        source_timezone: str | None = None,
+        since_source_time: str | None = None,
+        until_source_time: str | None = None,
     ) -> str:
         """[READ] Creates timeline of errors and warnings from last N hours.
 
@@ -1652,6 +1719,8 @@ def register_log_tools(  # type: ignore[no-untyped-def]
             hours: Number of hours back (1-24, default: 1)
             log_source: "current" or "previous"
             source_timezone: Trusted IANA zone (e.g. Europe/Warsaw) or +HH:MM offset
+            since_source_time: Optional explicit source-local start (YYYY-MM-DD HH:MM:SS)
+            until_source_time: Optional explicit source-local end (YYYY-MM-DD HH:MM:SS)
 
         Returns:
             JSON with log source, time range, total and returned event counts,
@@ -1666,6 +1735,8 @@ def register_log_tools(  # type: ignore[no-untyped-def]
                 ha_url=ha_url,
                 ha_token=ha_token,
                 source_timezone=source_timezone,
+                since_source_time=since_source_time,
+                until_source_time=until_source_time,
             )
             if isinstance(result, dict) and "error" in result:
                 return _error_response(result["error"])

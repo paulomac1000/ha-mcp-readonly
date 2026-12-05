@@ -11,7 +11,12 @@ from unittest.mock import patch
 import pytest
 
 import tools.logs as logs_module
-from tools.logs import register_log_tools
+from tools.logs import (
+    _do_analyze_log_errors,
+    _do_get_log_insights,
+    _do_get_log_timeline,
+    register_log_tools,
+)
 
 
 def _frozen_datetime(frozen: datetime):
@@ -91,6 +96,116 @@ def clear_log_cache():
     logs_module._LOG_CACHE.clear()
     yield
     logs_module._LOG_CACHE.clear()
+
+
+class TestExplicitHistoricalWindow:
+    @staticmethod
+    def _frozen_log(root: Path) -> Path:
+        lines = [
+            "2026-12-01 08:00:00.000 INFO (MainThread) [homeassistant.bootstrap] Home Assistant initialized in boot one"
+        ]
+        for i in range(21):
+            lines.append(
+                f"2026-12-01 09:{i:02d}:00.000 ERROR (MainThread) [custom_components.hvac] HVAC cycle failed code=HVAC_{i % 3}"
+            )
+        for i in range(80):
+            lines.append(
+                f"2026-12-01 10:{i // 60:02d}:{i % 60:02d}.000 WARNING (MainThread) [custom_components.hvac] HVAC warning variant={i % 4}"
+            )
+        for i in range(3000):
+            lines.append(
+                f"2026-12-01 11:{i // 60:02d}:{i % 60:02d}.000 INFO (MainThread) [custom_components.noise] info flood {i}"
+            )
+        lines.append(
+            "2026-12-01 12:00:00.000 INFO (MainThread) [homeassistant.bootstrap] Home Assistant initialized in boot two"
+        )
+        for _ in range(2):
+            lines.append(
+                "2026-12-01 12:01:00.000 ERROR (MainThread) [custom_components.garden_pump] Garden Pump startup failed: configuration invalid"
+            )
+        path = root / "home-assistant.log"
+        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        return path
+
+    def test_all_three_tools_share_explicit_canonical_window(self, tmp_path: Path) -> None:
+        self._frozen_log(tmp_path)
+        bounds = dict(
+            config_path=str(tmp_path),
+            source_timezone="Europe/Warsaw",
+            since_source_time="2026-12-01 08:30:00",
+            until_source_time="2026-12-01 11:30:00",
+        )
+        analyze = _do_analyze_log_errors(log_source="current", max_results=100, **bounds)
+        insights = _do_get_log_insights(hours=24, severity="warning", **bounds)
+        timeline = _do_get_log_timeline(hours="24", **bounds)
+
+        assert analyze["raw_level_counts"] == {"ERROR": 21, "WARNING": 80}
+        assert insights["raw_level_counts"] == {"ERROR": 21, "WARNING": 80}
+        assert timeline["raw_level_counts"] == {"ERROR": 21, "WARNING": 80}
+        assert insights["summary"]["total_errors"] == 21
+        assert insights["summary"]["total_warnings"] == 80
+        assert (
+            analyze["requested_utc_window"]
+            == insights["requested_utc_window"]
+            == timeline["requested_utc_window"]
+        )
+        assert analyze["requested_utc_window"]["status"] == "VERIFIED"
+
+    def test_mixed_boot_fixture_keeps_garden_pump_errors(self, tmp_path: Path) -> None:
+        self._frozen_log(tmp_path)
+        bounds = dict(
+            config_path=str(tmp_path),
+            source_timezone="Europe/Warsaw",
+            since_source_time="2026-12-01 08:00:00",
+            until_source_time="2026-12-01 13:00:00",
+        )
+        analyze = _do_analyze_log_errors(log_source="current", max_results=100, **bounds)
+        insights = _do_get_log_insights(hours=24, severity="warning", **bounds)
+        assert analyze["raw_level_counts"] == {"ERROR": 23, "WARNING": 80}
+        assert insights["summary"]["total_errors"] == 23
+        assert any(
+            "garden_pump" in c.get("component", "") for c in analyze["components_with_errors"]
+        )
+        assert any(
+            "Garden Pump" in (item.get("example_message") or item.get("message") or "")
+            for item in analyze.get("recent_errors", [])
+        )
+
+    async def test_registered_timeline_tool_forwards_bounds(self, mock_mcp, tmp_path: Path) -> None:
+        self._frozen_log(tmp_path)
+        register_log_tools(mock_mcp, str(tmp_path), "", "")
+        tool = mock_mcp._tools["get_log_timeline"]
+        result = json.loads(
+            tool(
+                hours="1",
+                source_timezone="Europe/Warsaw",
+                since_source_time="2026-12-01 08:30:00",
+                until_source_time="2026-12-01 11:30:00",
+            )
+        )
+        assert result["raw_level_counts"] == {"ERROR": 21, "WARNING": 80}
+        assert result["requested_utc_window"]["status"] == "VERIFIED"
+
+    def test_unpadded_bounds_are_rejected(self, tmp_path: Path) -> None:
+        self._frozen_log(tmp_path)
+        result = _do_get_log_timeline(
+            config_path=str(tmp_path),
+            source_timezone="Europe/Warsaw",
+            since_source_time="2026-12-01 8:30:00",
+            until_source_time="2026-12-01 10:00:00",
+        )
+        assert "error" in result and "YYYY-MM-DD" in result["error"]
+
+    def test_invalid_or_reversed_bounds_are_rejected(self, tmp_path: Path) -> None:
+        self._frozen_log(tmp_path)
+        bad = _do_get_log_insights(
+            config_path=str(tmp_path),
+            since_source_time="2026-12-01 10:00:00",
+            until_source_time="2026-12-01 09:00:00",
+        )
+        malformed = _do_get_log_timeline(config_path=str(tmp_path), since_source_time="yesterday")
+        assert "error" in bad and "must be <=" in bad["error"]
+        assert "error" in malformed and "YYYY-MM-DD" in malformed["error"]
 
 
 class TestGetLogInsights:
