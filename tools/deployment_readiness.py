@@ -18,7 +18,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -462,19 +462,49 @@ def _log_observation(
     meta["post_evidence_digest"] = post.get("evidence_digest")
     meta["baseline_evidence_digest"] = baseline.get("evidence_digest")
     post_signatures = post.get("grouped_signatures")
-    meta["post_signatures"] = (
-        [
-            {"pattern": item.get("pattern"), "count": item.get("count")}
-            for item in post_signatures[:10]
-            if isinstance(item, dict)
-        ]
-        if isinstance(post_signatures, list)
-        else []
+    baseline_signatures = baseline.get("grouped_signatures")
+    exact_components = (
+        attribution_meta.get("exact_components") if isinstance(attribution_meta, Mapping) else None
     )
+    components = (
+        [item for item in exact_components if isinstance(item, str)]
+        if isinstance(exact_components, list)
+        else None
+    )
+    baseline_components = (
+        baseline_attribution.get("exact_components")
+        if isinstance(baseline_attribution, dict)
+        else None
+    )
+    baseline_components_list = (
+        [item for item in baseline_components if isinstance(item, str)]
+        if isinstance(baseline_components, list)
+        else None
+    )
+    meta["post_signatures"] = _signature_counts(post_signatures, 10)
+    meta["baseline_signatures"] = _signature_counts(baseline_signatures, 10)
     meta["status"] = "LOG_WINDOWS_COMPARED"
     return (
-        BaselineWindow(errors=baseline_errors, coverage_status=baseline_coverage_str),
-        BaselineWindow(errors=post_errors, coverage_status=post_coverage),
+        BaselineWindow(
+            errors=baseline_errors,
+            coverage_status=baseline_coverage_str,
+            signatures=_signature_map(baseline_signatures, baseline_components_list),
+            signatures_complete=(
+                _signatures_complete(baseline, baseline_signatures)
+                and baseline_components_list is not None
+                and len(baseline_components_list) < 5
+            ),
+        ),
+        BaselineWindow(
+            errors=post_errors,
+            coverage_status=post_coverage,
+            signatures=_signature_map(post_signatures, components),
+            signatures_complete=(
+                _signatures_complete(post, post_signatures)
+                and components is not None
+                and len(components) < 5
+            ),
+        ),
         meta,
     )
 
@@ -496,6 +526,53 @@ def _helper_state_class(state: object) -> str:
     if not isinstance(state, str):
         return "OTHER"
     return _HELPER_STATE_CLASSES.get(state.lower(), "OTHER")
+
+
+def _signature_counts(signatures: object, limit: int) -> list[dict[str, object]]:
+    """Project bounded signature counts from one log receipt."""
+    if not isinstance(signatures, list):
+        return []
+    return [
+        {"pattern": item.get("pattern"), "count": item.get("count")}
+        for item in signatures[:limit]
+        if isinstance(item, dict)
+    ]
+
+
+def _signature_map(
+    signatures: object, exact_components: Sequence[str] | None = None
+) -> dict[str, int] | None:
+    """Reduce a signature list to a normalized owner-scoped identity map.
+
+    The identity keeps component and severity, because two owners can emit the
+    same normalized message and must not overwrite each other. When owner
+    components are supplied, only that owner's ERROR signatures are compared.
+    """
+    if not isinstance(signatures, list):
+        return None
+    mapped: dict[str, int] = {}
+    for item in signatures:
+        if not isinstance(item, dict):
+            return None
+        pattern = item.get("pattern")
+        count = item.get("count")
+        component = item.get("component")
+        severity = item.get("severity")
+        if not isinstance(pattern, str) or not isinstance(count, int):
+            return None
+        if exact_components is not None:
+            if component not in exact_components or severity != "ERROR":
+                continue
+        mapped[f"{component}|{severity}|{pattern}"] = count
+    return mapped
+
+
+def _signatures_complete(receipt: Mapping[str, Any], signatures: object) -> bool:
+    """Report whether the bounded receipt kept every collected signature."""
+    omitted = receipt.get("grouped_signatures_omitted")
+    if isinstance(omitted, int) and omitted > 0:
+        return False
+    return isinstance(signatures, list)
 
 
 def _repairs_gate(repairs: Mapping[str, Any]) -> dict[str, Any]:

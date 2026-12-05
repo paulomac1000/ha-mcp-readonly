@@ -36,6 +36,9 @@ import pytest
 
 from tools.deployment_readiness import (
     _repairs_gate,
+    _signature_counts,
+    _signature_map,
+    _signatures_complete,
     register_deployment_readiness_tools,
 )
 
@@ -814,6 +817,40 @@ class TestEvidenceJoin:
 
         assert data["repairs_evidence"]["status"] == "REPAIRS_UNAVAILABLE"
         assert data["repairs_evidence"]["reason"] == "REPAIRS_UNAVAILABLE"
+
+
+class TestSignatureReceiptProjection:
+    def test_signature_map_rejects_malformed_rows(self) -> None:
+        assert _signature_map(
+            [{"pattern": "A", "count": 2, "component": "c", "severity": "ERROR"}]
+        ) == {"c|ERROR|A": 2}
+        assert _signature_map([{"pattern": "A", "count": "2", "component": "c"}]) is None
+        assert _signature_map(
+            [
+                {"pattern": "A", "count": 1, "component": "c", "severity": "ERROR"},
+                {"pattern": "B", "count": 1, "component": "d", "severity": "ERROR"},
+            ],
+            ["c"],
+        ) == {"c|ERROR|A": 1}
+        assert _signature_map([{"pattern": 3, "count": 2}]) is None
+        assert _signature_map(["not-a-dict"]) is None
+        assert _signature_map(None) is None
+
+    def test_signature_counts_are_bounded_and_typed(self) -> None:
+        rows = [{"pattern": f"P{i}", "count": i} for i in range(5)]
+        assert _signature_counts(rows, 2) == [
+            {"pattern": "P0", "count": 0},
+            {"pattern": "P1", "count": 1},
+        ]
+        assert _signature_counts(None, 2) == []
+        assert _signature_counts([{"pattern": "A", "count": 1}, "bad"], 5) == [
+            {"pattern": "A", "count": 1}
+        ]
+
+    def test_signatures_complete_uses_omission_count(self) -> None:
+        assert _signatures_complete({"grouped_signatures_omitted": 0}, []) is True
+        assert _signatures_complete({"grouped_signatures_omitted": 2}, []) is False
+        assert _signatures_complete({}, None) is False
 
 
 class TestRepairsGateContract:

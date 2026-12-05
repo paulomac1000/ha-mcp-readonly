@@ -49,6 +49,8 @@ from tools.readiness_projection import (
     CONTRACT_VERSION,
     ENTITY_DISABLED,
     ENTITY_MISSING,
+    ERROR_DELTA_NEW_SIGNATURE,
+    ERROR_DELTA_UNCHANGED,
     NO_POST_BOOT_EXECUTION_EVIDENCE,
     OBSERVATION_COMPLETE,
     OBSERVATION_PARTIAL,
@@ -378,6 +380,80 @@ def test_observation_partial_when_trace_authorization_missing() -> None:
     result = classify_observation_coverage(coverage)
     assert result["state"] == OBSERVATION_PARTIAL
     assert "trigger:TRACE_UNAUTHORIZED" in result["missing_evidence"]
+
+
+def test_equal_error_counts_with_a_new_signature_are_not_unchanged() -> None:
+    observation = ErrorDeltaObservation(
+        baseline=BaselineWindow(
+            errors=3,
+            coverage_status="VERIFIED",
+            signatures={"A": 3},
+            signatures_complete=True,
+        ),
+        post_boot=BaselineWindow(
+            errors=3,
+            coverage_status="VERIFIED",
+            signatures={"B": 3},
+            signatures_complete=True,
+        ),
+    )
+    result = classify_baseline_error_delta(observation)
+    assert result["state"] == ERROR_DELTA_NEW_SIGNATURE
+    assert result["delta"] == 0
+    assert result["new_signatures"] == ["B"]
+    assert result["disappeared_signatures"] == ["A"]
+
+
+def test_missing_signature_maps_stay_counts_only() -> None:
+    observation = ErrorDeltaObservation(
+        baseline=BaselineWindow(errors=2, coverage_status="VERIFIED"),
+        post_boot=BaselineWindow(errors=2, coverage_status="VERIFIED"),
+    )
+    result = classify_baseline_error_delta(observation)
+    assert result["state"] == ERROR_DELTA_UNCHANGED
+    assert result["signature_basis"] == "COUNTS_ONLY"
+
+
+def test_changed_and_disappeared_signatures_are_reported() -> None:
+    observation = ErrorDeltaObservation(
+        baseline=BaselineWindow(
+            errors=4,
+            coverage_status="VERIFIED",
+            signatures={"A": 3, "OLD": 1},
+            signatures_complete=True,
+        ),
+        post_boot=BaselineWindow(
+            errors=4,
+            coverage_status="VERIFIED",
+            signatures={"A": 4},
+            signatures_complete=True,
+        ),
+    )
+    result = classify_baseline_error_delta(observation)
+    assert result["state"] == ERROR_DELTA_UNCHANGED
+    assert result["signature_basis"] == "COMPARABLE"
+    assert result["changed_signatures"] == ["A"]
+    assert result["disappeared_signatures"] == ["OLD"]
+
+
+def test_truncated_signatures_stay_counts_only() -> None:
+    observation = ErrorDeltaObservation(
+        baseline=BaselineWindow(
+            errors=3,
+            coverage_status="VERIFIED",
+            signatures={"A": 3},
+            signatures_complete=False,
+        ),
+        post_boot=BaselineWindow(
+            errors=3,
+            coverage_status="VERIFIED",
+            signatures={"B": 3},
+            signatures_complete=False,
+        ),
+    )
+    result = classify_baseline_error_delta(observation)
+    assert result["state"] == ERROR_DELTA_UNCHANGED
+    assert result["signature_basis"] == "COUNTS_ONLY"
 
 
 def test_unknown_gate_value_is_not_ready() -> None:
