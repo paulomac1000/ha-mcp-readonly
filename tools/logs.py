@@ -486,10 +486,11 @@ def _do_get_log_insights(
                 }
 
     # Build result
+    explicit_window = since_source_time is not None or until_source_time is not None
     result = {
         "success": True,
         "summary": {
-            "time_range_hours": effective_hours,
+            "time_range_hours": None if explicit_window else effective_hours,
             "total_errors": len(errors),
             "total_warnings": len(warnings),
             "unique_components": len(component_counter),
@@ -500,6 +501,9 @@ def _do_get_log_insights(
             else None,
         },
         "grouped_errors": grouped_errors if group_similar else {},
+        "window_mode": "EXPLICIT_SOURCE_BOUNDS" if explicit_window else "ROLLING_HOURS",
+        "requested_hours": requested_hours,
+        "effective_hours": None if explicit_window else effective_hours,
         "error_categories": dict(category_counter.most_common()),
         "affected_components": [
             {"component": comp, "count": count} for comp, count in component_counter.most_common(15)
@@ -1431,9 +1435,13 @@ def _do_get_log_timeline(
         pattern_limit=20,
     )
 
+    explicit_window = since_source_time is not None or until_source_time is not None
     result = {
         "log_source": log_file,
-        "time_range_hours": hours_int,
+        "time_range_hours": None if explicit_window else hours_int,
+        "window_mode": "EXPLICIT_SOURCE_BOUNDS" if explicit_window else "ROLLING_HOURS",
+        "requested_hours": requested_hours,
+        "effective_hours": None if explicit_window else hours_int,
         "raw_level_counts": session.raw_level_counts(),
         "cutoff_reason": evidence["cutoff_reason"],
         "time_basis": "SOURCE_LOG_LOCAL_UNVERIFIED"
