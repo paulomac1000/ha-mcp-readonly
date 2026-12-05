@@ -34,7 +34,10 @@ from unittest.mock import patch
 
 import pytest
 
-from tools.deployment_readiness import register_deployment_readiness_tools
+from tools.deployment_readiness import (
+    _repairs_gate,
+    register_deployment_readiness_tools,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -813,6 +816,45 @@ class TestEvidenceJoin:
         assert data["repairs_evidence"]["reason"] == "REPAIRS_UNAVAILABLE"
 
 
+class TestRepairsGateContract:
+    def test_valid_empty_evidence_is_clear(self) -> None:
+        gate = _repairs_gate(
+            {
+                "status": "REPAIRS_EMPTY_ACTIVE",
+                "coverage": "ACTIVE_NON_HIDDEN_ISSUES_ONLY",
+                "total_issues": 0,
+                "owner_domain_issues": 0,
+            }
+        )
+        assert gate["state"] == "REPAIRS_CLEAR_OWNER_SCOPE"
+
+    def test_missing_negative_or_inconsistent_counts_are_unknown(self) -> None:
+        base = {"status": "REPAIRS_COLLECTED", "coverage": "ACTIVE_NON_HIDDEN_ISSUES_ONLY"}
+        for extra in (
+            {},
+            {"owner_domain_issues": 0, "total_issues": -1},
+            {"owner_domain_issues": None, "total_issues": 0},
+            {"owner_domain_issues": -1, "total_issues": 0},
+            {"owner_domain_issues": True, "total_issues": 1},
+            {"owner_domain_issues": 2, "total_issues": 1},
+        ):
+            gate = _repairs_gate({**base, **extra})
+            assert gate["state"] == "UNKNOWN", extra
+            assert gate["reason"] == "REPAIRS_COUNTS_INCONSISTENT"
+
+    def test_unverified_coverage_is_unknown(self) -> None:
+        gate = _repairs_gate(
+            {
+                "status": "REPAIRS_COLLECTED",
+                "coverage": "UNKNOWN",
+                "owner_domain_issues": 0,
+                "total_issues": 0,
+            }
+        )
+        assert gate["state"] == "UNKNOWN"
+        assert gate["reason"] == "REPAIRS_COVERAGE_UNVERIFIED"
+
+
 class TestFailClosedAndDigest:
     async def _run(self, tool, **kwargs):
         return await _call(tool, automation_id="evening", **kwargs)
@@ -872,6 +914,32 @@ class TestFailClosedAndDigest:
 
         assert data["states"]["repairs"]["state"] == "UNKNOWN"
         assert data["verdict"] != "READY"
+
+    async def test_helper_state_text_is_not_serialized(
+        self, mock_mcp: Any, config_path: str
+    ) -> None:
+        tool = _register(mock_mcp, config_path, "http://localhost:8123", "token")
+        states = {
+            "success": True,
+            "data": [{"entity_id": "input_text.secret", "state": "sk-live-SECRET-TEXT"}],
+        }
+        with (
+            patch("tools.deployment_readiness.make_ha_request", return_value=states),
+            patch(
+                "tools.deployment_readiness.load_registry_with_status",
+                return_value=({"present": True, "data": {"entities": []}}, True),
+            ),
+            patch("tools.deployment_readiness.fetch_entry_state_evidence", return_value=None),
+            patch(
+                "tools.deployment_readiness.collect_execution_evidence",
+                return_value={"success": False, "error_code": "TRACE_NOT_RETAINED"},
+            ),
+        ):
+            data = await self._run(tool, helper_entities="input_text.secret")
+
+        serialized = json.dumps(data)
+        assert "SECRET-TEXT" not in serialized
+        assert data["joined_evidence"]["helper_identities"] == [["input_text.secret", "OTHER"]]
 
     async def test_digest_binds_helper_identity_and_expected_digest(
         self, mock_mcp: Any, config_path: str
