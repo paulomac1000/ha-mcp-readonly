@@ -313,9 +313,7 @@ def classify_helper_initialization(
     rows: list[dict[str, Any]] = []
     for helper in helpers:
         initialized = helper.state is not None and helper.state not in _UNINITIALIZED_HELPER_STATES
-        rows.append(
-            {"entity_id": helper.entity_id, "state": helper.state, "initialized": initialized}
-        )
+        rows.append({"entity_id": helper.entity_id, "initialized": initialized})
     state = HELPERS_OK if all(row["initialized"] for row in rows) else STATE_UNKNOWN
     return {"state": state, "helpers": rows}
 

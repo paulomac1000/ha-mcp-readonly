@@ -479,6 +479,25 @@ def _log_observation(
     )
 
 
+_HELPER_STATE_CLASSES = {
+    "on": "ACTIVE",
+    "off": "INACTIVE",
+    "unavailable": "UNAVAILABLE",
+    "unknown": "UNKNOWN",
+}
+
+
+def _helper_state_class(state: object) -> str:
+    """Classify a helper state without disclosing its raw value.
+
+    Helper entities can be free-text helpers, so the joined evidence records a
+    bounded classification and the identity instead of the state text.
+    """
+    if not isinstance(state, str):
+        return "OTHER"
+    return _HELPER_STATE_CLASSES.get(state.lower(), "OTHER")
+
+
 def _repairs_gate(repairs: Mapping[str, Any]) -> dict[str, Any]:
     """Reduce collected Repairs evidence to one readiness gate.
 
@@ -489,8 +508,20 @@ def _repairs_gate(repairs: Mapping[str, Any]) -> dict[str, Any]:
     status = str(repairs.get("status"))
     if status not in {"REPAIRS_COLLECTED", "REPAIRS_EMPTY_ACTIVE"}:
         return {"state": "UNKNOWN", "reason": f"REPAIRS_{status}"}
+    if repairs.get("coverage") != "ACTIVE_NON_HIDDEN_ISSUES_ONLY":
+        return {"state": "UNKNOWN", "reason": "REPAIRS_COVERAGE_UNVERIFIED"}
     owner_issues = repairs.get("owner_domain_issues")
-    if isinstance(owner_issues, int) and owner_issues > 0:
+    total_issues = repairs.get("total_issues")
+    if (
+        not isinstance(owner_issues, int)
+        or isinstance(owner_issues, bool)
+        or owner_issues < 0
+        or not isinstance(total_issues, int)
+        or isinstance(total_issues, bool)
+        or total_issues < owner_issues
+    ):
+        return {"state": "UNKNOWN", "reason": "REPAIRS_COUNTS_INCONSISTENT"}
+    if owner_issues > 0:
         return {
             "state": REPAIRS_ATTRIBUTION_INCOMPLETE,
             "reason": "DOMAIN_LEVEL_REPAIR_NOT_OWNER_SPECIFIC",
@@ -499,7 +530,7 @@ def _repairs_gate(repairs: Mapping[str, Any]) -> dict[str, Any]:
     return {
         "state": REPAIRS_CLEAR_OWNER_SCOPE,
         "reason": "NO_OWNER_DOMAIN_ACTIVE_ISSUES",
-        "total_issues": repairs.get("total_issues"),
+        "total_issues": total_issues,
         "empty_active_list_is_not_a_clean_claim": True,
     }
 
@@ -659,7 +690,9 @@ def _do_get_deployment_readiness(
             "baseline": log_meta.get("baseline_evidence_digest"),
         },
         "log_signatures": log_meta.get("post_signatures"),
-        "helper_identities": [[helper.entity_id, helper.state] for helper in (helpers or [])],
+        "helper_identities": [
+            [helper.entity_id, _helper_state_class(helper.state)] for helper in (helpers or [])
+        ],
         "repairs_issues": [
             [issue.get("issue_id"), issue.get("domain")]
             for issue in repairs.get("issues", [])[:10]
