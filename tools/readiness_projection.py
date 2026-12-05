@@ -49,6 +49,7 @@ BEHAVIOR_OBSERVED = "BEHAVIOR_OBSERVED"
 NO_POST_BOOT_EXECUTION_EVIDENCE = "NO_POST_BOOT_EXECUTION_EVIDENCE"
 
 ERROR_DELTA_UNCHANGED = "UNCHANGED"
+ERROR_DELTA_NEW_SIGNATURE = "NEW_SIGNATURE_OBSERVED"
 ERROR_DELTA_INCREASED = "INCREASED"
 ERROR_DELTA_DECREASED = "DECREASED"
 
@@ -179,10 +180,16 @@ class BaselineWindow:
             was not covered.
         coverage_status: Coverage status of the window as
             ``tools.log_evidence`` reports it, or None when unknown.
+        signatures: Normalized signature identities mapped to their counts,
+            or None when the collection did not return comparable signatures.
+        signatures_complete: Whether every collected signature survived the
+            bounded output, so no identity was silently dropped.
     """
 
     errors: int | None
     coverage_status: str | None
+    signatures: Mapping[str, int] | None = None
+    signatures_complete: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -392,13 +399,51 @@ def classify_baseline_error_delta(observation: ErrorDeltaObservation) -> dict[st
     if baseline.coverage_status is None or baseline.coverage_status != post_boot.coverage_status:
         return {"state": STATE_UNKNOWN, "delta": None}
     delta = post_boot.errors - baseline.errors
-    if delta == 0:
-        state = ERROR_DELTA_UNCHANGED
-    elif delta > 0:
+    signature_comparison = _compare_signatures(baseline, post_boot)
+    if delta > 0:
         state = ERROR_DELTA_INCREASED
+    elif signature_comparison.get("new_signatures"):
+        # A raw count that did not grow can still hide a brand-new failure
+        # signature, so equal counts are never enough on their own.
+        state = ERROR_DELTA_NEW_SIGNATURE
+    elif delta == 0:
+        state = ERROR_DELTA_UNCHANGED
     else:
         state = ERROR_DELTA_DECREASED
-    return {"state": state, "delta": delta, "coverage_status": baseline.coverage_status}
+    return {
+        "state": state,
+        "delta": delta,
+        "coverage_status": baseline.coverage_status,
+        **signature_comparison,
+    }
+
+
+def _compare_signatures(baseline: BaselineWindow, post_boot: BaselineWindow) -> dict[str, Any]:
+    """Compare normalized signature identities beside the raw counts.
+
+    A comparison is only claimed when both windows returned a comparable,
+    non-truncated signature map. Otherwise the result is counts-only and says so.
+    """
+    if (
+        baseline.signatures is None
+        or post_boot.signatures is None
+        or not baseline.signatures_complete
+        or not post_boot.signatures_complete
+    ):
+        return {"signature_basis": "COUNTS_ONLY"}
+    new_signatures = sorted(key for key in post_boot.signatures if key not in baseline.signatures)
+    disappeared = sorted(key for key in baseline.signatures if key not in post_boot.signatures)
+    changed = sorted(
+        key
+        for key, count in post_boot.signatures.items()
+        if key in baseline.signatures and baseline.signatures[key] != count
+    )
+    return {
+        "signature_basis": "COMPARABLE",
+        "new_signatures": new_signatures[:20],
+        "disappeared_signatures": disappeared[:20],
+        "changed_signatures": changed[:20],
+    }
 
 
 def classify_observation_coverage(coverage: CoverageObservation) -> dict[str, Any]:
