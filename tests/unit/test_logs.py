@@ -196,6 +196,29 @@ class TestExplicitHistoricalWindow:
         )
         assert "error" in result and "YYYY-MM-DD" in result["error"]
 
+    def test_explicit_bounds_do_not_advertise_rolling_hours(self, tmp_path: Path) -> None:
+        self._frozen_log(tmp_path)
+        explicit = dict(
+            config_path=str(tmp_path),
+            source_timezone="Europe/Warsaw",
+            since_source_time="2026-12-01 08:30:00",
+            until_source_time="2026-12-01 11:30:00",
+        )
+        insights = _do_get_log_insights(hours=24, **explicit)
+        timeline = _do_get_log_timeline(hours="24", **explicit)
+        assert insights["window_mode"] == "EXPLICIT_SOURCE_BOUNDS"
+        assert timeline["window_mode"] == "EXPLICIT_SOURCE_BOUNDS"
+        assert insights["summary"]["time_range_hours"] is None
+        assert timeline["time_range_hours"] is None
+        assert insights["requested_hours"] == 24
+        assert timeline["requested_hours"] == 24
+        assert insights["effective_hours"] is None
+        assert timeline["effective_hours"] is None
+
+        rolling = _do_get_log_timeline(config_path=str(tmp_path))
+        assert rolling["window_mode"] == "ROLLING_HOURS"
+        assert rolling["time_range_hours"] == 1
+
     def test_invalid_or_reversed_bounds_are_rejected(self, tmp_path: Path) -> None:
         self._frozen_log(tmp_path)
         bad = _do_get_log_insights(
