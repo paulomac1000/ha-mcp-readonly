@@ -456,6 +456,69 @@ def test_truncated_signatures_stay_counts_only() -> None:
     assert result["signature_basis"] == "COUNTS_ONLY"
 
 
+def test_counts_only_equal_errors_cannot_reach_ready() -> None:
+    result = _project(
+        error_delta=ErrorDeltaObservation(
+            baseline=BaselineWindow(errors=2, coverage_status="VERIFIED"),
+            post_boot=BaselineWindow(errors=2, coverage_status="VERIFIED"),
+        )
+    )
+    assert result["verdict"] != VERDICT_READY
+    assert "error_delta" in result["unknown_gates"]
+
+
+def test_counts_only_decreased_errors_cannot_reach_ready() -> None:
+    result = _project(
+        error_delta=ErrorDeltaObservation(
+            baseline=BaselineWindow(errors=5, coverage_status="VERIFIED"),
+            post_boot=BaselineWindow(errors=2, coverage_status="VERIFIED"),
+        )
+    )
+    assert result["verdict"] != VERDICT_READY
+    assert "error_delta" in result["unknown_gates"]
+
+
+def test_comparable_signatures_support_ready() -> None:
+    result = _project(
+        error_delta=ErrorDeltaObservation(
+            baseline=BaselineWindow(
+                errors=2,
+                coverage_status="VERIFIED",
+                signatures={"c|ERROR|A": 2},
+                signatures_complete=True,
+            ),
+            post_boot=BaselineWindow(
+                errors=2,
+                coverage_status="VERIFIED",
+                signatures={"c|ERROR|A": 2},
+                signatures_complete=True,
+            ),
+        )
+    )
+    assert result["verdict"] == VERDICT_READY
+
+
+def test_new_signature_is_a_blocking_regression() -> None:
+    result = _project(
+        error_delta=ErrorDeltaObservation(
+            baseline=BaselineWindow(
+                errors=2,
+                coverage_status="VERIFIED",
+                signatures={"c|ERROR|A": 2},
+                signatures_complete=True,
+            ),
+            post_boot=BaselineWindow(
+                errors=2,
+                coverage_status="VERIFIED",
+                signatures={"c|ERROR|B": 2},
+                signatures_complete=True,
+            ),
+        )
+    )
+    assert result["verdict"] == VERDICT_NOT_READY
+    assert "error_delta" in result["not_ready_gates"]
+
+
 def test_unknown_gate_value_is_not_ready() -> None:
     result = _project(
         repairs={"state": "SOMETHING_NEW", "reason": "unexpected"},

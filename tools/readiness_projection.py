@@ -84,7 +84,7 @@ REPAIRS_NOT_PROVIDED = "REPAIRS_NOT_PROVIDED"
 # Gate states that are positive evidence the owner cannot run as deployed.
 _NOT_READY_STATES_BY_GATE: Mapping[str, frozenset[str]] = {
     "owner": frozenset({ENTITY_DISABLED, ENTITY_MISSING, CONFIG_PRESENT_NOT_LOADED}),
-    "error_delta": frozenset({ERROR_DELTA_INCREASED}),
+    "error_delta": frozenset({ERROR_DELTA_INCREASED, ERROR_DELTA_NEW_SIGNATURE}),
 }
 
 # The only states that permit a positive verdict. Anything not listed here --
@@ -413,6 +413,8 @@ def classify_baseline_error_delta(observation: ErrorDeltaObservation) -> dict[st
     return {
         "state": state,
         "delta": delta,
+        "baseline_errors": baseline.errors,
+        "post_errors": post_boot.errors,
         "coverage_status": baseline.coverage_status,
         **signature_comparison,
     }
@@ -470,6 +472,25 @@ def classify_observation_coverage(coverage: CoverageObservation) -> dict[str, An
         "state": OBSERVATION_COMPLETE if complete else OBSERVATION_PARTIAL,
         "missing_evidence": reasons,
     }
+
+
+def _gate_has_positive_evidence(
+    gate: str, value: Mapping[str, Any], positive: frozenset[str]
+) -> bool:
+    """Require qualifying evidence, not just a green-looking gate label.
+
+    A counts-only error delta can only support readiness when the post window
+    authoritatively observed zero errors; otherwise the signature comparison
+    was incomplete and the gate stays undetermined.
+    """
+    if value.get("state") not in positive:
+        return False
+    if gate != "error_delta":
+        return True
+    basis = value.get("signature_basis")
+    if basis == "COMPARABLE":
+        return True
+    return basis == "COUNTS_ONLY" and value.get("post_errors") == 0
 
 
 def project_readiness(
@@ -534,7 +555,8 @@ def project_readiness(
     unknown_gates = [
         gate
         for gate, positive in _POSITIVE_STATES_BY_GATE.items()
-        if states[gate].get("state") not in positive and gate not in not_ready_gates
+        if not _gate_has_positive_evidence(gate, states[gate], positive)
+        and gate not in not_ready_gates
     ]
     if states["source_sync"]["state"] == RUNTIME_STALE:
         verdict = VERDICT_RUNTIME_STALE
