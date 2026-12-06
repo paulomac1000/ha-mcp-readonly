@@ -853,6 +853,46 @@ class TestSignatureReceiptProjection:
         assert _signatures_complete({}, None) is False
 
 
+class TestDeploymentAnchor:
+    async def test_invalid_anchor_is_rejected(self, mock_mcp: Any, config_path: str) -> None:
+        tool = _register(mock_mcp, config_path, "http://localhost:8123", "token")
+        for value in ("not-a-time", "2026-12-01T10:00:00"):
+            data = json.loads(await tool(automation_id="evening", deployment_observed_at_utc=value))
+            assert data["success"] is False
+            assert "deployment_observed_at_utc" in data["error"]
+
+    async def test_anchor_marks_deployment_window_basis(
+        self, mock_mcp: Any, config_path: str
+    ) -> None:
+        tool = _register(mock_mcp, config_path, "http://localhost:8123", "token")
+        with (
+            patch(
+                "tools.deployment_readiness.make_ha_request",
+                return_value={"success": True, "data": []},
+            ),
+            patch(
+                "tools.deployment_readiness.load_registry_with_status",
+                return_value=({"present": True, "data": {"entities": []}}, True),
+            ),
+            patch("tools.deployment_readiness.fetch_entry_state_evidence", return_value=None),
+            patch(
+                "tools.deployment_readiness.collect_execution_evidence",
+                return_value={"success": False, "error_code": "TRACE_NOT_RETAINED"},
+            ),
+        ):
+            data = json.loads(
+                await tool(
+                    automation_id="evening",
+                    source_timezone="Europe/Warsaw",
+                    deployment_observed_at_utc="2026-12-01T10:00:00+00:00",
+                )
+            )
+        log_windows = data["joined_evidence"]["log_windows"]
+        assert log_windows["window_basis"] == "DEPLOYMENT_ANCHOR"
+        assert log_windows["anchor_utc"] == "2026-12-01T10:00:00+00:00"
+        assert log_windows["post"][0] == "2026-12-01T11:00:00+01:00"
+
+
 class TestRepairsGateContract:
     def test_valid_empty_evidence_is_clear(self) -> None:
         gate = _repairs_gate(

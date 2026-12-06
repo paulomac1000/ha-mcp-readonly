@@ -297,6 +297,7 @@ def _log_observation(
     baseline_hours: int,
     source_timezone: str | None,
     owner_domain: str,
+    anchor_utc: datetime | None = None,
 ) -> tuple[BaselineWindow, BaselineWindow, dict[str, Any]]:
     """Read bounded baseline/post log windows through the canonical log tools."""
     unavailable = BaselineWindow(errors=None, coverage_status=None)
@@ -304,6 +305,8 @@ def _log_observation(
         "status": "LOG_EVIDENCE_UNAVAILABLE",
         "source": "current+previous",
         "owner_domain": owner_domain,
+        "window_basis": ("DEPLOYMENT_ANCHOR" if anchor_utc is not None else "ROLLING_LOOKBACK"),
+        "anchor_utc": anchor_utc.isoformat() if anchor_utc is not None else None,
     }
     if source_timezone is None:
         meta["status"] = "LOG_TIME_BASIS_NOT_PROVIDED"
@@ -316,10 +319,22 @@ def _log_observation(
         return unavailable, unavailable, meta
 
     now = datetime.now(UTC)
-    post_end_utc = now
-    post_start_utc = now - timedelta(hours=hours)
-    base_end_utc = post_start_utc
-    base_start_utc = base_end_utc - timedelta(hours=baseline_hours)
+    if anchor_utc is not None:
+        # The baseline ends just before the deployment boundary and the post
+        # window starts exactly at it, so a boundary record is counted once.
+        post_start_utc = anchor_utc
+        post_end_utc = now
+        base_end_utc = anchor_utc - timedelta(seconds=1)
+        base_start_utc = base_end_utc - timedelta(hours=baseline_hours)
+        meta["window_basis"] = "DEPLOYMENT_ANCHOR"
+        meta["anchor_utc"] = anchor_utc.isoformat()
+    else:
+        post_end_utc = now
+        post_start_utc = now - timedelta(hours=hours)
+        base_end_utc = post_start_utc
+        base_start_utc = base_end_utc - timedelta(hours=baseline_hours)
+        meta["window_basis"] = "ROLLING_LOOKBACK"
+        meta["anchor_utc"] = None
     post_end = post_end_utc.astimezone(zone)
     post_start = post_start_utc.astimezone(zone)
     base_end = base_end_utc.astimezone(zone)
@@ -622,8 +637,28 @@ def _do_get_deployment_readiness(
     config_path: str | None,
     ha_url: str,
     ha_token: str,
+    deployment_observed_at_utc: str | None = None,
 ) -> dict[str, Any]:
     """Build the joined readiness projection for one owner."""
+    anchor_utc: datetime | None = None
+    if deployment_observed_at_utc is not None:
+        try:
+            parsed_anchor = datetime.fromisoformat(
+                deployment_observed_at_utc.replace("Z", "+00:00")
+            )
+        except ValueError:
+            return {
+                "success": False,
+                "code": "INVALID_ARGUMENT",
+                "error": "deployment_observed_at_utc must be ISO-8601 with a UTC offset",
+            }
+        if parsed_anchor.tzinfo is None:
+            return {
+                "success": False,
+                "code": "INVALID_ARGUMENT",
+                "error": "deployment_observed_at_utc must include a UTC offset",
+            }
+        anchor_utc = parsed_anchor.astimezone(UTC)
     validated = _validate_item(automation_id)
     if validated is None:
         raise ValueError("invalid automation_id")
@@ -683,6 +718,7 @@ def _do_get_deployment_readiness(
         baseline_hours,
         source_timezone,
         domain,
+        anchor_utc,
     )
     source_sync = classify_source_sync(
         SourceSyncObservation(expected_digest=expected_source_digest, deployed_digest=None)
@@ -759,6 +795,8 @@ def _do_get_deployment_readiness(
         "log_windows": {
             "post": log_meta.get("post_window"),
             "baseline": log_meta.get("baseline_window"),
+            "window_basis": log_meta.get("window_basis"),
+            "anchor_utc": log_meta.get("anchor_utc"),
         },
         "trace_run_ids": trace_meta.get("run_ids"),
         "trace_evidence_digest": trace_meta.get("evidence_digest"),
@@ -843,6 +881,7 @@ def register_deployment_readiness_tools(
         baseline_hours: int = 24,
         helper_entities: str | None = None,
         source_timezone: str | None = None,
+        deployment_observed_at_utc: str | None = None,
     ) -> str:
         """Report joined deployment readiness for one automation or script owner.
 
@@ -907,6 +946,7 @@ def register_deployment_readiness_tools(
                 config_path,
                 ha_url,
                 ha_token,
+                deployment_observed_at_utc,
             )
             return _success_response(result)
         except Exception as exc:  # noqa: BLE001 - tool boundary must return an envelope
