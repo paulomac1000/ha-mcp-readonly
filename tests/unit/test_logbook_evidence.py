@@ -609,20 +609,50 @@ FIXTURE_RAW = Path("tests/fixtures/upstream/logbook_context_raw_2026.11.3.json")
 
 
 class _RawCassetteSession:
-    """Replay the recorded upstream exchanges through the real collector path."""
+    """Strictly replay recorded upstream exchanges through the real collector.
 
-    def __init__(self, exchanges):
+    A recorded response is returned only for a request that matches the
+    recording exactly: command, mode selector (context id or entity ids),
+    start and end time. A mismatched request or an extra command fails the
+    replay instead of silently replaying evidence recorded for another query.
+    """
+
+    def __init__(self, exchanges, requests, upstream_command):
         self._exchanges = exchanges
+        self._requests = list(requests)
+        self._recorded_count = len(self._requests)
+        self._upstream_command = upstream_command
         self.requests = []
         self.closed = False
 
-    def request(self, _command, payload):
+    def request(self, command, payload):
         self.requests.append(dict(payload))
-        if "context_id" in payload:
-            return [dict(row) for row in self._exchanges["CONTEXT_SCOPED"]]
-        if "entity_ids" in payload:
-            return [dict(row) for row in self._exchanges["ENTITY_SCOPED"]]
-        return []
+        if len(self.requests) > self._recorded_count:
+            raise AssertionError(
+                f"replay sent {len(self.requests)} commands, cassette recorded "
+                f"{self._recorded_count}"
+            )
+        if command != self._upstream_command:
+            raise AssertionError(
+                f"replay command {command!r} != recorded {self._upstream_command!r}"
+            )
+        mode = "CONTEXT_SCOPED" if "context_id" in payload else "ENTITY_SCOPED"
+        recorded = next((r for r in self._requests if r["mode"] == mode), None)
+        if recorded is None:
+            raise AssertionError(f"cassette recorded no {mode} exchange")
+        # Consume the matching exchange: a repeated request for the same mode
+        # overruns the recording even when other modes remain unused.
+        self._requests.remove(recorded)
+        for field in ("start_time", "end_time"):
+            if payload.get(field) != recorded["request"][field]:
+                raise AssertionError(
+                    f"replay {field} {payload.get(field)!r} != recorded "
+                    f"{recorded['request'][field]!r}"
+                )
+        selector = "context_id" if mode == "CONTEXT_SCOPED" else "entity_ids"
+        if payload.get(selector) != recorded["request"][selector]:
+            raise AssertionError(f"replay {selector} does not match the recording")
+        return [dict(row) for row in self._exchanges[mode]]
 
     def close(self):
         self.closed = True
@@ -636,11 +666,16 @@ def _raw_cassette():
     return doc, exchanges
 
 
+def _strict_session():
+    doc, exchanges = _raw_cassette()
+    return doc, _RawCassetteSession(exchanges, doc["exchanges"], doc["upstream_command"])
+
+
 def test_raw_context_cassette_replays_the_upstream_event_shape(monkeypatch) -> None:
     """The recorded context query keeps upstream fields and no message text."""
     doc, exchanges = _raw_cassette()
     request = doc["exchanges"][0]["request"]
-    session = _RawCassetteSession(exchanges)
+    session = _RawCassetteSession(exchanges, doc["exchanges"], doc["upstream_command"])
     monkeypatch.setattr(logbook, "_open_session", lambda *_a, **_k: session)
 
     result = logbook.collect_logbook_context_events(
@@ -662,11 +697,72 @@ def test_raw_context_cassette_replays_the_upstream_event_shape(monkeypatch) -> N
     assert "when" in entry and entry["when"].endswith("+00:00")
 
 
+def test_strict_replay_rejects_a_different_context(monkeypatch) -> None:
+    """A well-formed context id absent from the recording fails the replay.
+
+    Format validation cannot catch it, so the replay session itself must: the
+    request reaches the session, the mismatch is detected, and no recorded
+    evidence is returned.
+    """
+    doc, exchanges = _raw_cassette()
+    session = _RawCassetteSession(exchanges, doc["exchanges"], doc["upstream_command"])
+    monkeypatch.setattr(logbook, "_open_session", lambda *_a, **_k: session)
+    request = doc["exchanges"][0]["request"]
+
+    with pytest.raises(AssertionError, match="context_id"):
+        logbook.collect_logbook_context_events(
+            "http://localhost:8123",
+            "token",
+            request["start_time"],
+            request["end_time"],
+            "01BX5ZZKBKACTAV9WEVGEMMVS0",
+            ["automation.probe_owner"],
+        )
+
+    assert len(session.requests) == 1
+
+
+def test_strict_replay_rejects_a_different_window(monkeypatch) -> None:
+    """A request outside the recorded UTC bounds is not a replay."""
+    doc, exchanges = _raw_cassette()
+    session = _RawCassetteSession(exchanges, doc["exchanges"], doc["upstream_command"])
+    monkeypatch.setattr(logbook, "_open_session", lambda *_a, **_k: session)
+    request = doc["exchanges"][0]["request"]
+
+    with pytest.raises(AssertionError, match="start_time"):
+        logbook.collect_logbook_context_events(
+            "http://localhost:8123",
+            "token",
+            "2026-12-03T23:00:00+00:00",
+            request["end_time"],
+            request["context_id"],
+            ["automation.probe_owner"],
+        )
+
+
+def test_strict_replay_rejects_a_command_overrun(monkeypatch) -> None:
+    """Replaying more commands than the cassette recorded fails the replay."""
+    doc, exchanges = _raw_cassette()
+    session = _RawCassetteSession(exchanges, doc["exchanges"], doc["upstream_command"])
+    request = doc["exchanges"][0]["request"]
+    context_payload = dict(request, context_id=request["context_id"])
+
+    session.request(doc["upstream_command"], context_payload)
+    entity_request = doc["exchanges"][1]["request"]
+    entity_payload = dict(entity_request)
+    session.request(doc["upstream_command"], entity_payload)
+
+    # The cassette recorded two exchanges; a third command overruns it.
+    with pytest.raises(AssertionError, match="commands"):
+        session.request(doc["upstream_command"], context_payload)
+
+
 def test_raw_entity_cassette_replays_numeric_epoch_state_rows(monkeypatch) -> None:
     """State rows keep numeric-epoch upstream timestamps and no echo."""
     doc, exchanges = _raw_cassette()
     request = doc["exchanges"][1]["request"]
-    session = _RawCassetteSession(exchanges)
+    session = _RawCassetteSession(exchanges, doc["exchanges"], doc["upstream_command"])
+    monkeypatch.setattr(logbook, "_open_session", lambda *_a, **_k: session)
     monkeypatch.setattr(logbook, "_open_session", lambda *_a, **_k: session)
 
     result = logbook.collect_logbook_entity_events(
