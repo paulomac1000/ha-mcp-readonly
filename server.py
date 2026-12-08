@@ -62,6 +62,16 @@ CORS_ALLOWED_ORIGINS = list(SETTINGS.cors_allowed_origins)
 DEV_TOOLS_ENABLED = SETTINGS.dev_tools_enabled
 HA_CONFIG_PATH = SETTINGS.ha_config_path
 HA_TOKEN = SETTINGS.ha_token
+_KERNEL_ERROR_STATUS = {
+    "FORBIDDEN": 403,
+    "BUSY": 429,
+    "DEADLINE_EXCEEDED": 504,
+    "MANIFEST_INVALID": 500,
+    "MANIFEST_MISSING": 500,
+    "RESPONSE_TOO_LARGE": 502,
+    "TARGET_CHANGED": 409,
+    "UNAVAILABLE_DEPENDENCY": 503,
+}
 HA_URL = SETTINGS.ha_url
 HEALTH_CHECK_PORT = SETTINGS.health_check_port
 HEALTH_SERVER_ENABLED = SETTINGS.health_server_enabled
@@ -1002,6 +1012,15 @@ def create_rest_app(auth_token: str | None = None) -> Any:
                 result = json.loads(result)
             except json.JSONDecodeError:
                 pass
+        if (
+            isinstance(result, dict)
+            and result.get("success") is False
+            and isinstance(result.get("error"), dict)
+            and result["error"].get("code") in _KERNEL_ERROR_STATUS
+        ):
+            # The registry already converted a kernel rejection into an
+            # envelope; the REST contract keeps mapping it to a status code.
+            return JSONResponse(result, status_code=_KERNEL_ERROR_STATUS[result["error"]["code"]])
         return JSONResponse({"success": True, "tool": tool_name, "result": result})
 
     async def tool_manifest(request: Request) -> JSONResponse:

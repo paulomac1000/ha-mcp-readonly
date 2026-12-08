@@ -10,7 +10,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
-from tools.invocation import KERNEL
+from tools.invocation import KERNEL, InvocationError
 from tools.manifests import KNOWN_RISK_PREFIXES, get_manifest
 from tools.observability import increment_invocation, start_tool_context
 from tools.redaction import sanitize_response_data
@@ -72,10 +72,17 @@ class OperationRegistry:
                 start = time.monotonic()
                 start_tool_context()
                 increment_invocation(name)
-                if blocking_coroutine:
-                    result = await KERNEL.invoke_blocking_coroutine(name, raw_fn, *args, **kwargs)
-                else:
-                    result = await KERNEL.invoke_async(name, raw_fn, *args, **kwargs)
+                try:
+                    if blocking_coroutine:
+                        result = await KERNEL.invoke_blocking_coroutine(
+                            name, raw_fn, *args, **kwargs
+                        )
+                    else:
+                        result = await KERNEL.invoke_async(name, raw_fn, *args, **kwargs)
+                except InvocationError as exc:
+                    # A rejected invocation must still produce a JSON answer:
+                    # raising here leaves the stdio client without any response.
+                    return _rejected_envelope(name, exc, start)
                 return _augment_result(result, name, start)
 
             async_wrapper.__doc__ = description
@@ -86,7 +93,10 @@ class OperationRegistry:
             start = time.monotonic()
             start_tool_context()
             increment_invocation(name)
-            result = KERNEL.invoke_sync(name, raw_fn, *args, **kwargs)
+            try:
+                result = KERNEL.invoke_sync(name, raw_fn, *args, **kwargs)
+            except InvocationError as exc:
+                return _rejected_envelope(name, exc, start)
             return _augment_result(result, name, start)
 
         sync_wrapper.__doc__ = description
@@ -128,6 +138,21 @@ class OperationMCPAdapter:
             return server_decorator(operation.fn)
 
         return register
+
+
+def _rejected_envelope(name: str, exc: InvocationError, start: float) -> str:
+    """Build a typed error envelope without revalidating the manifest.
+
+    A kernel rejection (inactive capability, missing manifest) must answer
+    JSON; the size limit cannot consult a manifest that just rejected the call.
+    """
+    import json
+
+    payload = sanitize_response_data(
+        {"success": False, "error": {"code": exc.code, "message": str(exc)}}
+    )
+    payload["_meta"] = _merged_meta(payload.get("_meta"), build_meta(name, start))
+    return json.dumps(payload, indent=2, ensure_ascii=False)
 
 
 def _augment_result(result: Any, tool_name: str, start: float) -> str:
