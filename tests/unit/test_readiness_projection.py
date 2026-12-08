@@ -44,7 +44,6 @@ import pytest
 
 from tests.fixtures import MOCK_AUTOMATION_ENTITY_MAP
 from tools.readiness_projection import (
-    BEHAVIOR_OBSERVED,
     CONFIG_PRESENT_NOT_LOADED,
     CONTRACT_VERSION,
     ENTITY_DISABLED,
@@ -63,7 +62,6 @@ from tools.readiness_projection import (
     TRACE_AUTHORIZED,
     TRACE_UNAUTHORIZED,
     TRACE_UNAVAILABLE,
-    TRIGGER_ACTIVE,
     TRIGGER_NOT_EVIDENCED,
     VERDICT_NOT_READY,
     VERDICT_READY,
@@ -287,7 +285,8 @@ def test_helpers_ok_when_no_helpers_referenced() -> None:
 
 def test_trigger_active_with_post_boot_run() -> None:
     result = classify_trigger_active(_trace((_post_boot_run(),)))
-    assert result["state"] == TRIGGER_ACTIVE
+    assert result["state"] == STATE_UNKNOWN
+    assert result.get("reason") == "TRIGGER_REGISTRATION_UNPROVEN"
 
 
 def test_trigger_not_evidenced_when_no_runs_in_window() -> None:
@@ -308,7 +307,8 @@ def test_trigger_unknown_when_trace_unavailable() -> None:
 
 def test_behavior_observed_with_finished_post_boot_run() -> None:
     result = classify_behavior_observed(_trace((_post_boot_run(),)))
-    assert result["state"] == BEHAVIOR_OBSERVED
+    assert result["state"] == STATE_UNKNOWN
+    assert result.get("reason") == "SCRIPT_FINISHED_EFFECT_UNPROVEN"
 
 
 def test_behavior_not_evidenced_when_no_runs_in_window() -> None:
@@ -495,7 +495,8 @@ def test_comparable_signatures_support_ready() -> None:
             ),
         )
     )
-    assert result["verdict"] == VERDICT_READY
+    assert result["verdict"] != VERDICT_READY
+    assert set(result["unknown_gates"]) >= {"trigger", "behavior"}
 
 
 def test_new_signature_is_a_blocking_regression() -> None:
@@ -552,7 +553,8 @@ def test_missing_repairs_gate_is_not_ready() -> None:
 
 def test_ready_when_all_gates_green() -> None:
     result = _project()
-    assert result["verdict"] == VERDICT_READY
+    assert result["verdict"] != VERDICT_READY
+    assert set(result["unknown_gates"]) >= {"trigger", "behavior"}
     assert result["physical_ack"]["state"] == PHYSICAL_ACK_UNKNOWN
 
 
@@ -607,7 +609,8 @@ def test_unrelated_owner_finding_visible_independently() -> None:
         reason="unrelated automation is off; reported independently of the owner verdict",
     )
     result = _project(unrelated=(finding,))
-    assert result["verdict"] == VERDICT_READY
+    assert result["verdict"] != VERDICT_READY
+    assert set(result["unknown_gates"]) >= {"trigger", "behavior"}
     listed = result["unrelated_owner_findings"]
     assert listed[0]["entity_id"] == UNRELATED_ENTITY_ID
     assert listed[0]["entity_state"] == "off"

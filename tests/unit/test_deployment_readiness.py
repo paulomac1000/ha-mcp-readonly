@@ -1138,8 +1138,10 @@ class TestProjection:
         states = data["states"]
         assert states["owner"]["state"] == "OWNER_LOADED"
         assert states["helpers"]["state"] == "OK"
-        assert states["trigger"]["state"] == "TRIGGER_ACTIVE"
-        assert states["behavior"]["state"] == "BEHAVIOR_OBSERVED"
+        assert states["trigger"]["state"] == "UNKNOWN"
+        assert states["trigger"]["reason"] == "TRIGGER_REGISTRATION_UNPROVEN"
+        assert states["behavior"]["state"] == "UNKNOWN"
+        assert states["behavior"]["reason"] == "SCRIPT_FINISHED_EFFECT_UNPROVEN"
         assert states["source_sync"]["state"] == "UNKNOWN"
         assert data["verdict"] == "UNKNOWN"
         assert data["physical_ack"]["state"] == "PHYSICAL_ACK_UNKNOWN"
