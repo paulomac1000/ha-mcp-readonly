@@ -340,12 +340,19 @@ def classify_trigger_active(trace: TraceObservation) -> dict[str, Any]:
     accepted = [run for run in trace.runs_in_window if run.get("not_triggered") is not True]
     if trace.authorization != TRACE_AUTHORIZED:
         state = STATE_UNKNOWN
+        reason = "TRACE_UNAUTHORIZED"
     elif accepted:
-        state = TRIGGER_ACTIVE
+        # A retained run proves the owner executed, but never that the
+        # expected trigger is registered: without caller-declared trigger
+        # evidence the registration stays unproven (typed UNKNOWN).
+        state = STATE_UNKNOWN
+        reason = "TRIGGER_REGISTRATION_UNPROVEN"
     else:
         state = TRIGGER_NOT_EVIDENCED
+        reason = None
     return {
         "state": state,
+        "reason": reason,
         "trace_authorization": trace.authorization,
         "runs_in_window_count": len(accepted),
     }
@@ -367,14 +374,22 @@ def classify_behavior_observed(trace: TraceObservation) -> dict[str, Any]:
     finished = sum(1 for run in accepted if run.get("script_execution") == _FINISHED_EXECUTION)
     if trace.authorization != TRACE_AUTHORIZED:
         state = STATE_UNKNOWN
+        reason = "TRACE_UNAUTHORIZED"
     elif not accepted:
         state = NO_POST_BOOT_EXECUTION_EVIDENCE
+        reason = None
     elif finished:
-        state = BEHAVIOR_OBSERVED
+        # A finished script proves execution finished, never that the
+        # expected action ran or the result state changed; without
+        # expected-action evidence the behavior stays unverified.
+        state = STATE_UNKNOWN
+        reason = "SCRIPT_FINISHED_EFFECT_UNPROVEN"
     else:
         state = STATE_UNKNOWN
+        reason = "NO_FINISHED_RUN"
     return {
         "state": state,
+        "reason": reason,
         "trace_authorization": trace.authorization,
         "finished_runs_in_window": finished,
     }
