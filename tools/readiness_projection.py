@@ -332,10 +332,12 @@ def classify_trigger_active(trace: TraceObservation) -> dict[str, Any]:
         trace: The trace evidence and its authorization.
 
     Returns:
-        ``TRIGGER_ACTIVE`` with at least one run in the requested window. Without
-        authorization the state is ``STATE_UNKNOWN``; an authorized but empty
-        trace is ``TRIGGER_NOT_EVIDENCED``, which is not a claim that no
-        trigger exists.
+        ``STATE_UNKNOWN`` (``TRIGGER_REGISTRATION_UNPROVEN``) when runs exist:
+        retained traces prove execution but never that the caller's expected
+        trigger is registered, so the registration stays unproven until such
+        evidence is supplied. Without authorization the state is
+        ``STATE_UNKNOWN``; an authorized but empty trace is
+        ``TRIGGER_NOT_EVIDENCED``, which is not a claim that no trigger exists.
     """
     accepted = [run for run in trace.runs_in_window if run.get("not_triggered") is not True]
     if trace.authorization != TRACE_AUTHORIZED:
@@ -365,10 +367,14 @@ def classify_behavior_observed(trace: TraceObservation) -> dict[str, Any]:
         trace: The trace evidence and its authorization.
 
     Returns:
-        ``BEHAVIOR_OBSERVED`` when a run in the requested window finished. Without
-        authorization the state is ``STATE_UNKNOWN``; an authorized but empty
-        trace is ``NO_POST_BOOT_EXECUTION_EVIDENCE``; runs that exist but none
-        finished leave the state ``STATE_UNKNOWN``.
+        ``STATE_UNKNOWN`` (``SCRIPT_FINISHED_EFFECT_UNPROVEN``) when a run in
+        the requested window finished: completion never proves the expected
+        action ran or the result state changed, so the effect stays unverified
+        until such evidence is supplied. Without authorization the state is
+        ``STATE_UNKNOWN``; an authorized but empty trace is
+        ``NO_POST_BOOT_EXECUTION_EVIDENCE``; runs that exist but none finished
+        also leave the state ``STATE_UNKNOWN``; a run whose only record is
+        ``not_triggered`` counts the same as an empty trace.
     """
     accepted = [run for run in trace.runs_in_window if run.get("not_triggered") is not True]
     finished = sum(1 for run in accepted if run.get("script_execution") == _FINISHED_EXECUTION)
