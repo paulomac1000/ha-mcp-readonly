@@ -19,10 +19,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - Changelog reconciliation: release sections restored to Keep a Changelog order (Unreleased first, then 2.5.2 → 2.5.1 → 2.5.0 → 2.4.0 → older), the retry-fix bullet is recorded only under 2.5.2, and the duplicated 2.5.1 section was merged.
 
+## [2.5.3] - 2026-12-08
+
+### Fixed
+
+- Deployment readiness no longer treats trace evidence alone as positive proof: run presence keeps the trigger gate at typed `UNKNOWN` (`TRIGGER_REGISTRATION_UNPROVEN`) and a finished script keeps the behavior gate at typed `UNKNOWN` (`SCRIPT_FINISHED_EFFECT_UNPROVEN`), because retained traces prove execution but never the registered expected trigger, the expected action, or the result-state change; positive verdicts additionally require these evidence classes (original #47 contract).
+
 ## [2.5.2] - 2026-12-08
 
 ### Fixed
-- Deployment readiness no longer treats trace evidence alone as positive proof: run presence keeps the trigger gate at typed `UNKNOWN` (`TRIGGER_REGISTRATION_UNPROVEN`) and a finished script keeps the behavior gate at typed `UNKNOWN` (`SCRIPT_FINISHED_EFFECT_UNPROVEN`), because retained traces prove execution but never the registered expected trigger, the expected action, or the result-state change; positive verdicts additionally require these evidence classes (original #47 contract).
 
 - `make_ha_request` stops retrying immediately after a failure classified as non-retryable (any 4xx with unchanged credentials); previously the retry loop consumed the remaining attempts and backoff sleeps even though the final receipt was already marked `retryable: false`. Transient failures keep the existing backoff and retry contract.
 
