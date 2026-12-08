@@ -14,18 +14,21 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+### Fixed
+
+- Changelog reconciliation: release sections restored to Keep a Changelog order (Unreleased first, then 2.5.2 → 2.5.1 → 2.5.0 → 2.4.0 → older), the retry-fix bullet is recorded only under 2.5.2, and the duplicated 2.5.1 section was merged.
+
 ## [2.5.2] - 2026-12-08
 
 ### Fixed
+- Deployment readiness no longer treats trace evidence alone as positive proof: run presence keeps the trigger gate at typed `UNKNOWN` (`TRIGGER_REGISTRATION_UNPROVEN`) and a finished script keeps the behavior gate at typed `UNKNOWN` (`SCRIPT_FINISHED_EFFECT_UNPROVEN`), because retained traces prove execution but never the registered expected trigger, the expected action, or the result-state change; positive verdicts additionally require these evidence classes (original #47 contract).
 
 - `make_ha_request` stops retrying immediately after a failure classified as non-retryable (any 4xx with unchanged credentials); previously the retry loop consumed the remaining attempts and backoff sleeps even though the final receipt was already marked `retryable: false`. Transient failures keep the existing backoff and retry contract.
-
-## [Unreleased]
 
 ## [2.5.1] - 2026-12-08
 
 ### Fixed
-- `make_ha_request` stops retrying immediately after a failure classified as non-retryable (any 4xx with unchanged credentials); previously the retry loop consumed the remaining attempts and backoff sleeps even though the final receipt was already marked `retryable: false`. Transient failures keep the existing backoff and retry contract.
 
 - Registry: a rejected invocation (for example a capability inactive in the current deployment profile) answers with a typed `success: false` JSON envelope instead of raising past the registry, which left stdio clients waiting for a response that never arrived.
 - The REST tool endpoint keeps mapping kernel rejections to their HTTP statuses (`503` unavailable dependency, `409` target changed, `504` deadline exceeded, `403` forbidden, `429` busy, `502` others) even though the registry now returns the envelope.
@@ -83,14 +86,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - A requested window counts as reached when the dated source extent reaches its bounds, not only the lines inside it; a selected line or sighting whose local time has no single exact instant keeps its UTC span `UNVERIFIED`; and a clean claim also requires the requested and covered UTC windows to be verified (`REQUESTED_WINDOW_UNVERIFIED`, `COVERED_WINDOW_UNVERIFIED`).
 - A rolling window stops at the captured end time when the caller supplies a trusted source timezone, and records dated after it are counted as `dated_lines_after_captured_end`. Without a trusted timezone the window stays open at the end, because the capture time is then the host's wall clock and must not drop records of a source that keeps another clock. Under a trusted timezone the rolling tools decide membership on instants rather than on local strings, so in the repeated hour of a fall-back transition a record written before the capture is not excluded as after it, and a local time that occurs twice or never is kept when either of its neighbouring instants lies in the window.
 - The timeline's `observed_source_window` is the dated source extent of the window; the severity-only range moved to `severity_sighting_window`.
-
-## [2.5.1] - 2026-12-08
-
-### Fixed
-
-- Registry: a rejected invocation (for example a capability inactive in the current deployment profile) answers with a typed `success: false` JSON envelope instead of raising past the registry, which left stdio clients waiting for a response that never arrived.
-- The REST tool endpoint keeps mapping kernel rejections to their HTTP statuses (`503` unavailable dependency, `409` target changed, `504` deadline exceeded, `403` forbidden, `429` busy, `502` others) even though the registry now returns the envelope.
-- Raw upstream Logbook cassette replay is strict: a recorded response is returned only for a request that matches the recording's command, query mode, context id or entity selection, and exact UTC bounds; extra commands and a replayed query under a different, well-formed context id fail the replay session's recording match (a malformed id is rejected before any backend command), so recorded evidence can never be returned for a different query.
 
 ## [2.4.0] - 2026-11-27
 
