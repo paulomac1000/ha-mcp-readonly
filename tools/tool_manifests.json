@@ -38,7 +38,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 30000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "analyze_log_errors",
     "idempotency_key_required": false,
@@ -96,7 +96,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 30000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "audit_config_orphans",
     "idempotency_key_required": false,
@@ -154,7 +154,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 15000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "automation_validate_triggers",
     "idempotency_key_required": false,
@@ -212,7 +212,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 15000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "bulk_search_entities",
     "idempotency_key_required": false,
@@ -270,7 +270,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 15000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "check_entities_batch",
     "idempotency_key_required": false,
@@ -328,7 +328,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 15000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "check_entity_exists",
     "idempotency_key_required": false,
@@ -386,7 +386,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 15000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "compare_entities_state",
     "idempotency_key_required": false,
@@ -444,7 +444,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 15000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "compare_entity_health_snapshot",
     "idempotency_key_required": false,
@@ -502,7 +502,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 15000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "compare_templates",
     "idempotency_key_required": false,
@@ -560,7 +560,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 15000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "describe_ha_capabilities",
     "idempotency_key_required": false,
@@ -618,7 +618,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 15000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "device_get_wifi_status",
     "idempotency_key_required": false,
@@ -676,7 +676,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 30000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "diagnose_automation",
     "idempotency_key_required": false,
@@ -734,7 +734,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 30000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "diagnose_automation_aliases",
     "idempotency_key_required": false,
@@ -792,7 +792,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 30000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "diagnose_category_alias_mismatch",
     "idempotency_key_required": false,
@@ -850,7 +850,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 30000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "diagnose_config_entry",
     "idempotency_key_required": false,
@@ -908,7 +908,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 30000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "diagnose_connectivity",
     "idempotency_key_required": false,
@@ -966,7 +966,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 45000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "diagnose_energy_setup",
     "idempotency_key_required": false,
@@ -1024,7 +1024,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 30000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "diagnose_entity",
     "idempotency_key_required": false,
@@ -1082,7 +1082,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 30000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "diagnose_entity_threshold_proximity",
     "idempotency_key_required": false,
@@ -1140,7 +1140,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 30000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "diagnose_installation_type",
     "idempotency_key_required": false,
@@ -1198,7 +1198,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 30000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "diagnose_lovelace_setup",
     "idempotency_key_required": false,
@@ -1256,7 +1256,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 30000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "diagnose_orphan_references",
     "idempotency_key_required": false,
@@ -1314,7 +1314,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 90000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "diagnose_performance",
     "idempotency_key_required": false,
@@ -1372,7 +1372,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 30000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "diagnose_person_tracking",
     "idempotency_key_required": false,
@@ -1430,7 +1430,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 30000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "diagnose_post_update_integrations",
     "idempotency_key_required": false,
@@ -1488,7 +1488,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 30000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "diagnose_stale_entities",
     "idempotency_key_required": false,
@@ -1546,7 +1546,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 30000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "diagnose_startup_progress",
     "idempotency_key_required": false,
@@ -1604,7 +1604,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 30000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "diagnose_stuck_helpers",
     "idempotency_key_required": false,
@@ -1662,7 +1662,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 30000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "diagnose_system_health",
     "idempotency_key_required": false,
@@ -1720,7 +1720,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 30000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "diagnose_template",
     "idempotency_key_required": false,
@@ -1778,7 +1778,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 30000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "diagnose_uncategorized_automations",
     "idempotency_key_required": false,
@@ -1836,7 +1836,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 30000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "diagnose_voice",
     "idempotency_key_required": false,
@@ -1894,7 +1894,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 15000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "entity_get_context_tree",
     "idempotency_key_required": false,
@@ -1952,7 +1952,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 15000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "eval_templates_batch",
     "idempotency_key_required": false,
@@ -2010,7 +2010,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 15000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "get_all_states",
     "idempotency_key_required": false,
@@ -2068,7 +2068,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 45000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "get_area_automation_summary",
     "idempotency_key_required": false,
@@ -2126,7 +2126,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 15000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "get_area_devices_summary",
     "idempotency_key_required": false,
@@ -2184,7 +2184,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 15000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "get_area_diagnostic",
     "idempotency_key_required": false,
@@ -2242,7 +2242,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 15000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "get_area_overview",
     "idempotency_key_required": false,
@@ -2300,7 +2300,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 15000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "get_area_registry",
     "idempotency_key_required": false,
@@ -2358,7 +2358,7 @@
         "target": "home_assistant_config"
       },
       "timeout_ms": 15000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "get_automation_code",
     "idempotency_key_required": false,
@@ -2416,7 +2416,7 @@
         "target": "home_assistant_config"
       },
       "timeout_ms": 15000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "get_automation_codes_batch",
     "idempotency_key_required": false,
@@ -2474,7 +2474,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 30000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "get_automation_conflicts",
     "idempotency_key_required": false,
@@ -2532,7 +2532,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 15000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "get_automation_dependencies",
     "idempotency_key_required": false,
@@ -2590,7 +2590,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 15000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "get_automation_entity_id",
     "idempotency_key_required": false,
@@ -2648,7 +2648,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 30000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "get_automation_execution_evidence",
     "idempotency_key_required": false,
@@ -2706,7 +2706,7 @@
         "target": "home_assistant_config"
       },
       "timeout_ms": 15000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "get_automation_file_location",
     "idempotency_key_required": false,
@@ -2764,7 +2764,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 15000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "get_automation_usage_stats",
     "idempotency_key_required": false,
@@ -2822,7 +2822,7 @@
         "target": "home_assistant_config"
       },
       "timeout_ms": 15000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "get_blueprint_code",
     "idempotency_key_required": false,
@@ -2880,7 +2880,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 15000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "get_blueprint_instances",
     "idempotency_key_required": false,
@@ -2938,7 +2938,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 30000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "get_blueprint_usage_summary",
     "idempotency_key_required": false,
@@ -2996,7 +2996,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 15000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "get_cache_stats",
     "idempotency_key_required": false,
@@ -3054,7 +3054,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 30000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "get_component_logs",
     "idempotency_key_required": false,
@@ -3112,7 +3112,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 15000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "get_config_entries",
     "idempotency_key_required": false,
@@ -3170,7 +3170,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 15000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "get_config_entry_details",
     "idempotency_key_required": false,
@@ -3228,7 +3228,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 15000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "get_config_structure",
     "idempotency_key_required": false,
@@ -3286,7 +3286,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 30000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "get_context_chain",
     "idempotency_key_required": false,
@@ -3344,7 +3344,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 15000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "get_counters",
     "idempotency_key_required": false,
@@ -3402,7 +3402,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 60000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "get_deployment_readiness",
     "idempotency_key_required": false,
@@ -3460,7 +3460,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 15000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "get_device_details",
     "idempotency_key_required": false,
@@ -3518,7 +3518,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 15000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "get_device_entities",
     "idempotency_key_required": false,
@@ -3576,7 +3576,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 15000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "get_device_registry",
     "idempotency_key_required": false,
@@ -3634,7 +3634,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 15000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "get_device_triggers",
     "idempotency_key_required": false,
@@ -3692,7 +3692,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 15000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "get_devices_by_area",
     "idempotency_key_required": false,
@@ -3750,7 +3750,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 15000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "get_domains_summary",
     "idempotency_key_required": false,
@@ -3808,7 +3808,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 15000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "get_energy_dashboard_data",
     "idempotency_key_required": false,
@@ -3866,7 +3866,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 15000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "get_entity_changes",
     "idempotency_key_required": false,
@@ -3924,7 +3924,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 30000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "get_entity_consumers",
     "idempotency_key_required": false,
@@ -3982,7 +3982,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 30000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "get_entity_context",
     "idempotency_key_required": false,
@@ -4040,7 +4040,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 30000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "get_entity_dependencies",
     "idempotency_key_required": false,
@@ -4098,7 +4098,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 15000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "get_entity_details",
     "idempotency_key_required": false,
@@ -4156,7 +4156,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 15000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "get_entity_registry",
     "idempotency_key_required": false,
@@ -4214,7 +4214,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 15000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "get_entity_registry_batch",
     "idempotency_key_required": false,
@@ -4272,7 +4272,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 15000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "get_entity_state",
     "idempotency_key_required": false,
@@ -4330,7 +4330,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 15000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "get_entity_state_batch",
     "idempotency_key_required": false,
@@ -4388,7 +4388,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 15000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "get_entity_state_history_summary",
     "idempotency_key_required": false,
@@ -4446,7 +4446,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 15000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "get_entity_with_automations",
     "idempotency_key_required": false,
@@ -4504,7 +4504,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 15000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "get_exposed_entities",
     "idempotency_key_required": false,
@@ -4562,7 +4562,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 15000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "get_hacs_data",
     "idempotency_key_required": false,
@@ -4620,7 +4620,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 30000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "get_history_batch",
     "idempotency_key_required": false,
@@ -4678,7 +4678,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 30000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "get_history_stats",
     "idempotency_key_required": false,
@@ -4736,7 +4736,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 15000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "get_input_helpers",
     "idempotency_key_required": false,
@@ -4794,7 +4794,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 15000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "get_integration_entities",
     "idempotency_key_required": false,
@@ -4852,7 +4852,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 15000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "get_integration_health",
     "idempotency_key_required": false,
@@ -4910,7 +4910,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 15000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "get_integration_summary",
     "idempotency_key_required": false,
@@ -4968,7 +4968,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 30000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "get_log_insights",
     "idempotency_key_required": false,
@@ -5026,7 +5026,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 15000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "get_log_timeline",
     "idempotency_key_required": false,
@@ -5084,7 +5084,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 15000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "get_lovelace_config",
     "idempotency_key_required": false,
@@ -5142,7 +5142,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 15000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "get_lovelace_config_summary",
     "idempotency_key_required": false,
@@ -5200,7 +5200,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 15000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "get_lovelace_dashboards",
     "idempotency_key_required": false,
@@ -5258,7 +5258,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 15000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "get_lovelace_entity_usage",
     "idempotency_key_required": false,
@@ -5316,7 +5316,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 15000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "get_lovelace_resources",
     "idempotency_key_required": false,
@@ -5374,7 +5374,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 15000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "get_main_configuration",
     "idempotency_key_required": false,
@@ -5432,7 +5432,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 15000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "get_nfc_tags",
     "idempotency_key_required": false,
@@ -5490,7 +5490,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 15000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "get_notification_history",
     "idempotency_key_required": false,
@@ -5548,7 +5548,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 15000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "get_persons",
     "idempotency_key_required": false,
@@ -5606,7 +5606,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 30000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "get_previous_logs",
     "idempotency_key_required": false,
@@ -5664,7 +5664,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 30000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "get_recent_logs",
     "idempotency_key_required": false,
@@ -5722,7 +5722,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 15000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "get_recent_state_changes",
     "idempotency_key_required": false,
@@ -5780,7 +5780,7 @@
         "target": "home_assistant_config"
       },
       "timeout_ms": 15000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "get_scene_code",
     "idempotency_key_required": false,
@@ -5838,7 +5838,7 @@
         "target": "home_assistant_config"
       },
       "timeout_ms": 15000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "get_script_code",
     "idempotency_key_required": false,
@@ -5896,7 +5896,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 15000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "get_services",
     "idempotency_key_required": false,
@@ -5954,7 +5954,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 15000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "get_startup_errors",
     "idempotency_key_required": false,
@@ -6012,7 +6012,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 15000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "get_states_filtered",
     "idempotency_key_required": false,
@@ -6070,7 +6070,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 15000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "get_states_grouped",
     "idempotency_key_required": false,
@@ -6128,7 +6128,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 15000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "get_system_overview",
     "idempotency_key_required": false,
@@ -6186,7 +6186,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 15000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "get_template_dependencies",
     "idempotency_key_required": false,
@@ -6244,7 +6244,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 15000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "get_template_entities",
     "idempotency_key_required": false,
@@ -6302,7 +6302,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 15000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "get_template_entities_batch",
     "idempotency_key_required": false,
@@ -6360,7 +6360,7 @@
         "target": "home_assistant_config"
       },
       "timeout_ms": 15000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "get_template_entity_code",
     "idempotency_key_required": false,
@@ -6418,7 +6418,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 15000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "get_template_performance",
     "idempotency_key_required": false,
@@ -6476,7 +6476,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 15000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "get_timers",
     "idempotency_key_required": false,
@@ -6534,7 +6534,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 15000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "get_unavailable_entities_grouped",
     "idempotency_key_required": false,
@@ -6592,7 +6592,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 15000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "get_zones",
     "idempotency_key_required": false,
@@ -6650,7 +6650,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 30000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "graph_build_index",
     "idempotency_key_required": false,
@@ -6708,7 +6708,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 30000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "graph_detect_ghost_references",
     "idempotency_key_required": false,
@@ -6766,7 +6766,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 30000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "graph_detect_orphans",
     "idempotency_key_required": false,
@@ -6824,7 +6824,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 30000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "graph_entity_impact",
     "idempotency_key_required": false,
@@ -6882,7 +6882,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 30000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "graph_export_mermaid",
     "idempotency_key_required": false,
@@ -6940,7 +6940,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 30000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "graph_find_references",
     "idempotency_key_required": false,
@@ -6998,7 +6998,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 30000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "graph_get_neighbors",
     "idempotency_key_required": false,
@@ -7056,7 +7056,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 15000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "hacs_get_update_count",
     "idempotency_key_required": false,
@@ -7114,7 +7114,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 30000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "investigate_entity",
     "idempotency_key_required": false,
@@ -7172,7 +7172,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 15000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "list_automation_categories",
     "idempotency_key_required": false,
@@ -7230,7 +7230,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 15000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "list_automations",
     "idempotency_key_required": false,
@@ -7288,7 +7288,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 15000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "list_blueprints",
     "idempotency_key_required": false,
@@ -7346,7 +7346,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 15000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "list_config_entry_domains",
     "idempotency_key_required": false,
@@ -7404,7 +7404,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 15000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "list_custom_components",
     "idempotency_key_required": false,
@@ -7462,7 +7462,7 @@
         "target": "home_assistant_config"
       },
       "timeout_ms": 15000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "list_directory",
     "idempotency_key_required": false,
@@ -7520,7 +7520,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 15000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "list_scenes",
     "idempotency_key_required": false,
@@ -7578,7 +7578,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 15000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "list_scripts",
     "idempotency_key_required": false,
@@ -7636,7 +7636,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 15000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "list_themes",
     "idempotency_key_required": false,
@@ -7694,7 +7694,7 @@
         "target": "home_assistant_config"
       },
       "timeout_ms": 15000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "read_config_file",
     "idempotency_key_required": false,
@@ -7752,7 +7752,7 @@
         "target": "home_assistant_config"
       },
       "timeout_ms": 15000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "read_file",
     "idempotency_key_required": false,
@@ -7810,7 +7810,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 15000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "resolve_blueprint_automation",
     "idempotency_key_required": false,
@@ -7868,7 +7868,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 30000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "search_automations",
     "idempotency_key_required": false,
@@ -7926,7 +7926,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 30000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "search_automations_by_entity",
     "idempotency_key_required": false,
@@ -7984,7 +7984,7 @@
         "target": "home_assistant_config"
       },
       "timeout_ms": 60000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "search_config_by_params",
     "idempotency_key_required": false,
@@ -8042,7 +8042,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 15000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "search_config_entries",
     "idempotency_key_required": false,
@@ -8100,7 +8100,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 15000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "search_devices",
     "idempotency_key_required": false,
@@ -8158,7 +8158,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 15000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "search_entities",
     "idempotency_key_required": false,
@@ -8216,7 +8216,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 15000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "search_entity_by_name",
     "idempotency_key_required": false,
@@ -8274,7 +8274,7 @@
         "target": "home_assistant_config"
       },
       "timeout_ms": 60000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "search_files",
     "idempotency_key_required": false,
@@ -8332,7 +8332,7 @@
         "target": "home_assistant_config"
       },
       "timeout_ms": 15000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "search_in_config",
     "idempotency_key_required": false,
@@ -8390,7 +8390,7 @@
         "target": "home_assistant_config"
       },
       "timeout_ms": 15000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "search_in_config_batch",
     "idempotency_key_required": false,
@@ -8448,7 +8448,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 15000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "search_inside_automations",
     "idempotency_key_required": false,
@@ -8506,7 +8506,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 15000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "search_logs",
     "idempotency_key_required": false,
@@ -8564,7 +8564,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 15000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "search_lovelace_config",
     "idempotency_key_required": false,
@@ -8622,7 +8622,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 15000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "search_registries_batch",
     "idempotency_key_required": false,
@@ -8680,7 +8680,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 15000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "take_entity_health_snapshot",
     "idempotency_key_required": false,
@@ -8738,7 +8738,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 15000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "test_condition",
     "idempotency_key_required": false,
@@ -8796,7 +8796,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 15000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "test_service_call",
     "idempotency_key_required": false,
@@ -8854,7 +8854,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 15000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "test_template",
     "idempotency_key_required": false,
@@ -8912,7 +8912,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 15000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "test_templates_batch",
     "idempotency_key_required": false,
@@ -8970,7 +8970,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 15000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "trigger_health_report",
     "idempotency_key_required": false,
@@ -9028,7 +9028,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 15000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "validate_automation_names",
     "idempotency_key_required": false,
@@ -9086,7 +9086,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 15000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "validate_automation_trigger",
     "idempotency_key_required": false,
@@ -9144,7 +9144,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 15000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "validate_yaml_batch",
     "idempotency_key_required": false,
@@ -9202,7 +9202,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 15000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "validate_yaml_syntax",
     "idempotency_key_required": false,
@@ -9260,7 +9260,7 @@
         "target": "home_assistant"
       },
       "timeout_ms": 15000,
-      "tool_version": "2.5.0"
+      "tool_version": "2.5.1"
     },
     "id": "verify_recent_implementation",
     "idempotency_key_required": false,
