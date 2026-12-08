@@ -14,6 +14,12 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.5.2] - 2026-12-08
+
+### Fixed
+
+- `make_ha_request` stops retrying immediately after a failure classified as non-retryable (any 4xx with unchanged credentials); previously the retry loop consumed the remaining attempts and backoff sleeps even though the final receipt was already marked `retryable: false`. Transient failures keep the existing backoff and retry contract.
+
 ## [Unreleased]
 
 ## [2.5.1] - 2026-12-08
