@@ -16,8 +16,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [2.5.1] - 2026-12-08
+
+### Fixed
+
+- Registry: a rejected invocation (for example a capability inactive in the current deployment profile) answers with a typed `success: false` JSON envelope instead of raising past the registry, which left stdio clients waiting for a response that never arrived.
+- The REST tool endpoint keeps mapping kernel rejections to their HTTP statuses (`503` unavailable dependency, `409` target changed, `504` deadline exceeded, `403` forbidden, `429` busy, `502` others) even though the registry now returns the envelope.
+- Raw upstream Logbook cassette replay is strict: a recorded response is returned only for a request that matches the recording's command, query mode, context id or entity selection, and exact UTC bounds; extra commands and a replayed query under a different, well-formed context id fail the replay session's recording match (a malformed id is rejected before any backend command), so recorded evidence can never be returned for a different query.
+
+## [2.5.0] - 2026-12-07
+
 ### Added
-- Raw upstream Logbook cassette replay is strict: a recorded response is returned only for a request that matches the recording's command, query mode, context id or entity selection, and exact UTC bounds, and extra commands and a replayed query under a different context id fail the replay session's recording match (a malformed id is rejected before any backend command), so recorded evidence can never be returned for a different query.
+- Raw upstream Logbook cassette replay is strict: a recorded response is returned only for a request that matches the recording's command, query mode, context id or entity selection, and exact UTC bounds, and an extra command fails the replay; a context the collector does not know is rejected before any backend command, so recorded evidence can never be replayed for a different query.
 - `get_deployment_readiness` distinguishes a real deployment anchor from a rolling lookback: an explicit `deployment_observed_at_utc` anchors the baseline/post windows at that instant and the joined evidence records `window_basis: DEPLOYMENT_ANCHOR` plus the anchor, while the default stays `ROLLING_LOOKBACK` instead of implying a post-deployment observation; malformed or offset-less anchors are rejected.
 - Readiness requires qualifying error-delta evidence: a counts-only comparison can support `READY` only when the post window authoritatively observed zero errors, while an incomplete comparison with observed errors stays undetermined and a newly observed owner signature is an explicit blocking `NOT_READY` regression rather than an untouched green gate.
 - Readiness error deltas compare normalized signature identities beside raw counts: equal ERROR counts with a newly observed signature report `NEW_SIGNATURE_OBSERVED` instead of `UNCHANGED`, with new/disappeared/changed signature lists; a bounded signature collection that dropped entries stays `COUNTS_ONLY` and is never treated as proof that no new failure appeared.
@@ -36,8 +46,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Log analysis (`analyze_log_errors`, `get_log_insights`, `get_log_timeline`) shares one bounded evidence contract: raw ERROR/WARNING counts and pattern counts are comparable across the three tools, every result carries a stable evidence digest, and an unchanged source replays the same receipt. `boot_generation` is the digest of the startup marker, so another record of the same boot leaves it unchanged while `excerpt_sha256` tracks the content revision. Each result reports two distinct windows: `covered_utc_window`, the UTC interval spanned by the dated source lines, and `sighting_utc_span`, the interval between the first and last ERROR/WARNING sighting.
 
 ### Fixed
-- The REST tool endpoint keeps mapping kernel rejections to their HTTP statuses (`503` for an unavailable dependency) even though the registry now returns a typed envelope, preserving the runtime boundary contract.
-- A rejected invocation (for example a capability inactive in the current deployment profile) now answers with a typed `success: false` JSON envelope instead of raising past the registry, which left stdio clients waiting for a response that never arrived.
 - `get_deployment_readiness` fails closed at the final decision: a gate whose state is unknown, missing or malformed can no longer produce `READY`, because the reducer only accepts states on an explicit positive allowlist, and Repairs evidence participates through its own gate where owner-domain issues keep `REPAIRS_ATTRIBUTION_INCOMPLETE` uncertainty instead of being attributed to the named owner.
 - The joined readiness receipt binds material identities rather than verdict labels: expected and deployed source digests, owner/entity/config ids, exact log windows and their evidence digests, grouped signatures, helper identities, trace run ids and digest, Repairs issue identities and digest, and boot generation. Helper states are reduced to a bounded classification, so free-text helper values are never serialized, and an invalid Repairs status, coverage, or issue counter degrades the gate to `UNKNOWN` instead of a clean claim.
 ### Fixed
@@ -68,6 +76,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - A requested window counts as reached when the dated source extent reaches its bounds, not only the lines inside it; a selected line or sighting whose local time has no single exact instant keeps its UTC span `UNVERIFIED`; and a clean claim also requires the requested and covered UTC windows to be verified (`REQUESTED_WINDOW_UNVERIFIED`, `COVERED_WINDOW_UNVERIFIED`).
 - A rolling window stops at the captured end time when the caller supplies a trusted source timezone, and records dated after it are counted as `dated_lines_after_captured_end`. Without a trusted timezone the window stays open at the end, because the capture time is then the host's wall clock and must not drop records of a source that keeps another clock. Under a trusted timezone the rolling tools decide membership on instants rather than on local strings, so in the repeated hour of a fall-back transition a record written before the capture is not excluded as after it, and a local time that occurs twice or never is kept when either of its neighbouring instants lies in the window.
 - The timeline's `observed_source_window` is the dated source extent of the window; the severity-only range moved to `severity_sighting_window`.
+
+## [2.5.1] - 2026-12-08
+
+### Fixed
+
+- Registry: a rejected invocation (for example a capability inactive in the current deployment profile) answers with a typed `success: false` JSON envelope instead of raising past the registry, which left stdio clients waiting for a response that never arrived.
+- The REST tool endpoint keeps mapping kernel rejections to their HTTP statuses (`503` unavailable dependency, `409` target changed, `504` deadline exceeded, `403` forbidden, `429` busy, `502` others) even though the registry now returns the envelope.
+- Raw upstream Logbook cassette replay is strict: a recorded response is returned only for a request that matches the recording's command, query mode, context id or entity selection, and exact UTC bounds; extra commands and a replayed query under a different, well-formed context id fail the replay session's recording match (a malformed id is rejected before any backend command), so recorded evidence can never be returned for a different query.
 
 ## [2.4.0] - 2026-11-27
 
