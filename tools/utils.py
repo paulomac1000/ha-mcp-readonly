@@ -418,6 +418,10 @@ def make_ha_request(
             else:
                 last_code = "HTTP_ERROR"
                 last_retryable = True
+            if not last_retryable:
+                # A classified non-retryable failure (4xx with unchanged
+                # credentials) must not consume further retry attempts.
+                break
             if attempt < retries - 1:
                 sleep_for = backoff * (2**attempt)
                 remaining = remaining_budget_seconds()
