@@ -19,6 +19,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [2.5.1] - 2026-12-08
 
 ### Fixed
+- `make_ha_request` stops retrying immediately after a failure classified as non-retryable (any 4xx with unchanged credentials); previously the retry loop consumed the remaining attempts and backoff sleeps even though the final receipt was already marked `retryable: false`. Transient failures keep the existing backoff and retry contract.
 
 - Registry: a rejected invocation (for example a capability inactive in the current deployment profile) answers with a typed `success: false` JSON envelope instead of raising past the registry, which left stdio clients waiting for a response that never arrived.
 - The REST tool endpoint keeps mapping kernel rejections to their HTTP statuses (`503` unavailable dependency, `409` target changed, `504` deadline exceeded, `403` forbidden, `429` busy, `502` others) even though the registry now returns the envelope.
