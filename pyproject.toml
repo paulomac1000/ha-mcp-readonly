@@ -29,7 +29,7 @@ dependencies = [
     "requests>=2.34.2,<2.35",
     "pyyaml>=6.0.3,<6.1",
     "starlette>=1.0,<2",
-    "uvicorn>=0.54,<0.55",
+    "uvicorn>=0.54,<0.56",
     "python-dateutil>=4.0,<5",
     "pydantic>=2.14.3,<2.15",
     "websockets>=17.0,<18",
@@ -44,12 +44,12 @@ dev = [
     "pytest-asyncio==1.5.0",
     "pytest-mock==3.17.0",
     "pytest-cov==7.1.0",
-    "ruff==0.17.5",
+    "ruff==0.17.6",
     "mypy==2.4.1",
     "bandit==1.9.4",
     "build==1.6.1",
     "wheel==0.48.0",
-    "httpx==0.28.1",
+    "httpx==0.29.0",
 ]
 
 [project.urls]
