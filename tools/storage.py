@@ -584,7 +584,8 @@ def _do_get_entity_registry(config_path: str, limit: int = 200, offset: int = 0)
         )
     total_count = len(simplified)
     paginated = simplified[offset : offset + limit]
-    result: dict[str, Any] = {"total_entities": len(paginated), "entities": paginated}
+    result: dict[str, Any] = {"total_entities": total_count,
+            "returned_entities": len(paginated), "entities": paginated}
     if total_count > len(paginated):
         result["_meta"] = {"truncated": True, "total_count": total_count}
     return result
@@ -681,9 +682,164 @@ def _do_get_device_registry(config_path: str, limit: int = 200, offset: int = 0)
         )
     total_count = len(simplified)
     paginated = simplified[offset : offset + limit]
-    result: dict[str, Any] = {"total_devices": len(paginated), "devices": paginated}
+    result: dict[str, Any] = {"total_devices": total_count,
+            "returned_devices": len(paginated), "devices": paginated}
     if total_count > len(paginated):
         result["_meta"] = {"truncated": True, "total_count": total_count}
+    return result
+
+
+def _do_get_entity_registry_remote(
+    ha_url: str,
+    ha_token: str,
+    limit: int = 200,
+    offset: int = 0,
+) -> dict[str, Any]:
+    """Read the entity registry directly from Home Assistant via WebSocket."""
+    from tools.ws_transport import HaWebSocketSession
+
+    session = HaWebSocketSession.connect(ha_url, ha_token)
+    try:
+        data = session.request("config/entity_registry/list")
+    finally:
+        session.close()
+
+    if not isinstance(data, list):
+        raise ValueError("Unexpected response from entity registry")
+
+    simplified = []
+    for e in data:
+        simplified.append(
+            {
+                "entity_id": e.get("entity_id"),
+                "aliases": e.get("aliases", []),
+                "name": get_best_name(e, "entity"),
+                "platform": e.get("platform"),
+                "device_id": e.get("device_id"),
+                "area_id": e.get("area_id"),
+                "disabled_by": e.get("disabled_by"),
+                "hidden_by": e.get("hidden_by"),
+                "unique_id": e.get("unique_id"),
+                "config_entry_id": e.get("config_entry_id"),
+                "categories": e.get("categories"),
+                "labels": e.get("labels"),
+            }
+        )
+
+    total_count = len(simplified)
+    paginated = simplified[offset : offset + limit]
+
+    result: dict[str, Any] = {
+        "source": "Home Assistant WebSocket API",
+        "total_entities": total_count,
+            "returned_entities": len(paginated),
+        "entities": paginated,
+    }
+
+    has_more = offset + len(paginated) < total_count
+    result["_meta"] = {
+        "truncated": has_more,
+        "has_more": has_more,
+        "next_offset": offset + len(paginated) if has_more else None,
+        "total_count": total_count,
+        "limit": limit,
+        "offset": offset,
+    }
+    return result
+
+
+def _do_get_device_registry_remote(
+    ha_url: str,
+    ha_token: str,
+    limit: int = 200,
+    offset: int = 0,
+) -> dict[str, Any]:
+    """Read the device registry directly from Home Assistant via WebSocket."""
+    from tools.ws_transport import HaWebSocketSession
+
+    session = HaWebSocketSession.connect(ha_url, ha_token)
+    try:
+        data = session.request("config/device_registry/list")
+    finally:
+        session.close()
+
+    if not isinstance(data, list):
+        raise ValueError("Unexpected response from device registry")
+
+    simplified = []
+    for d in data:
+        simplified.append(
+            {
+                "id": d.get("id"),
+                "name": get_best_name(d, "device"),
+                "manufacturer": d.get("manufacturer"),
+                "model": d.get("model"),
+                "sw_version": d.get("sw_version"),
+                "area_id": d.get("area_id"),
+                "disabled_by": d.get("disabled_by"),
+                "config_entries": d.get("config_entries", []),
+            }
+        )
+
+    total_count = len(simplified)
+    paginated = simplified[offset : offset + limit]
+
+    result: dict[str, Any] = {
+        "source": "Home Assistant WebSocket API",
+        "total_devices": total_count,
+            "returned_devices": len(paginated),
+        "devices": paginated,
+    }
+
+    has_more = offset + len(paginated) < total_count
+    result["_meta"] = {
+        "truncated": has_more,
+        "has_more": has_more,
+        "next_offset": offset + len(paginated) if has_more else None,
+        "total_count": total_count,
+        "limit": limit,
+        "offset": offset,
+    }
+    return result
+
+
+def _do_get_area_registry_remote(
+    ha_url: str,
+    ha_token: str,
+    limit: int = 200,
+    offset: int = 0,
+) -> dict[str, Any]:
+    """Read the area registry directly from Home Assistant via WebSocket."""
+    from tools.ws_transport import HaWebSocketSession
+
+    session = HaWebSocketSession.connect(ha_url, ha_token)
+    try:
+        data = session.request("config/area_registry/list")
+    finally:
+        session.close()
+
+    if not isinstance(data, list):
+        raise ValueError("Unexpected response from area registry")
+
+    total_count = len(data)
+    paginated = data[offset : offset + limit]
+
+    result: dict[str, Any] = {
+	"source": "Home Assistant WebSocket API",
+        "total_areas": total_count,
+            "returned_areas": len(paginated),
+        "areas": paginated,
+    }
+
+    has_more = offset + len(paginated) < total_count
+    result["_meta"] = {
+        "truncated": has_more,
+        "has_more": has_more,
+        "next_offset": offset + len(paginated) if has_more else None,
+        "total_count": total_count,
+        "limit": limit,
+        "offset": offset,
+    }
     return result
 
 
@@ -691,7 +847,8 @@ def _do_get_area_registry(config_path: str, limit: int = 200, offset: int = 0) -
     data = load_registry("core.area_registry", config_path).get("data", {}).get("areas", [])
     total_count = len(data)
     paginated = data[offset : offset + limit]
-    result: dict[str, Any] = {"total_areas": len(paginated), "areas": paginated}
+    result: dict[str, Any] = {"total_areas": total_count,
+            "returned_areas": len(paginated), "areas": paginated}
     if total_count > len(paginated):
         result["_meta"] = {"truncated": True, "total_count": total_count}
     return result
@@ -2014,7 +2171,7 @@ def register_storage_tools(  # type: ignore[no-untyped-def]
 
     @mcp.tool()
     async def get_entity_registry(limit: int = 200, offset: int = 0) -> str:
-        """[READ] Fetches registry of all entities from .storage.
+        """[READ] Fetches the entity registry via the official Home Assistant WebSocket API when credentials are available; otherwise uses local .storage.
         Contains: entity_id, platform, device_id, aliases, disabled_by, hidden_by.
 
         Warning: returns all entities - use search_registries_batch() for filtering.
@@ -2029,34 +2186,61 @@ def register_storage_tools(  # type: ignore[no-untyped-def]
             labels), total_entities count, and _meta pagination metadata.
         """
         try:
-            result = _do_get_entity_registry(config_path=config_path, limit=limit, offset=offset)
+            if ha_url and ha_token:
+                result = _do_get_entity_registry_remote(
+                    ha_url=ha_url,
+                    ha_token=ha_token,
+                    limit=limit,
+                    offset=offset,
+                )
+            else:
+                result = _do_get_entity_registry(
+                    config_path=config_path,
+                    limit=limit,
+                    offset=offset,
+                )
+
             return _success_response(result)
         except Exception as e:
             return _error_response(str(e))
 
     @mcp.tool()
     async def get_device_registry(limit: int = 200, offset: int = 0) -> str:
-        """[READ] Fetches registry of all devices from .storage.
-        Contains: name, manufacturer, model, sw_version, connections, identifiers.
+        """[READ] Fetches the device registry via the official Home Assistant WebSocket API when credentials are available; otherwise uses local .storage.
+        Contains device information, identifiers and configuration.
 
         Args:
             limit: Maximum number of devices to return (default: 200).
             offset: Number of devices to skip for pagination (default: 0).
 
         Returns:
-            JSON with device registry entries (id, name, manufacturer, model,
-            sw_version, area_id, disabled_by, config_entries), total_devices count,
-            and _meta pagination metadata.
+            JSON with device registry entries and pagination metadata.
         """
         try:
-            result = _do_get_device_registry(config_path=config_path, limit=limit, offset=offset)
+            if ha_url and ha_token:
+                result = _do_get_device_registry_remote(
+                    ha_url=ha_url,
+                    ha_token=ha_token,
+                    limit=limit,
+                    offset=offset,
+                )
+            else:
+                result = _do_get_device_registry(
+                    config_path=config_path,
+                    limit=limit,
+                    offset=offset,
+                )
+
             return _success_response(result)
         except Exception as e:
             return _error_response(str(e))
 
     @mcp.tool()
     async def get_area_registry(limit: int = 200, offset: int = 0) -> str:
-        """[READ] Fetches registry of all areas/rooms from .storage.
+        """[READ] Fetches the area registry directly from Home Assistant
+        via the official WebSocket API (config/area_registry/list).
+        No local .storage files are accessed when HA credentials are available.
+
         Contains: name, aliases, picture, icon.
 
         Args:
@@ -2064,14 +2248,27 @@ def register_storage_tools(  # type: ignore[no-untyped-def]
             offset: Number of areas to skip for pagination (default: 0).
 
         Returns:
-            JSON with area registry entries (name, aliases, picture, icon),
-            total_areas count, and _meta pagination metadata.
+            JSON with area registry entries and pagination metadata.
         """
         try:
-            result = _do_get_area_registry(config_path=config_path, limit=limit, offset=offset)
+            if ha_url and ha_token:
+                result = _do_get_area_registry_remote(
+                    ha_url=ha_url,
+                    ha_token=ha_token,
+                    limit=limit,
+                    offset=offset,
+                )
+            else:
+                result = _do_get_area_registry(
+                    config_path=config_path,
+                    limit=limit,
+                    offset=offset,
+                )
+
             return _success_response(result)
         except Exception as e:
             return _error_response(str(e))
+
 
     @mcp.tool()
     async def get_config_entries(limit: int = 200, offset: int = 0) -> str:

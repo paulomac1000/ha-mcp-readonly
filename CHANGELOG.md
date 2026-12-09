@@ -92,6 +92,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - A rolling window stops at the captured end time when the caller supplies a trusted source timezone, and records dated after it are counted as `dated_lines_after_captured_end`. Without a trusted timezone the window stays open at the end, because the capture time is then the host's wall clock and must not drop records of a source that keeps another clock. Under a trusted timezone the rolling tools decide membership on instants rather than on local strings, so in the repeated hour of a fall-back transition a record written before the capture is not excluded as after it, and a local time that occurs twice or never is kept when either of its neighbouring instants lies in the window.
 - The timeline's `observed_source_window` is the dated source extent of the window; the severity-only range moved to `severity_sighting_window`.
 
+## [Unreleased]
+
+### Changed
+
+- Entity-, Device- und Area-Registry können bei vorhandener HA-Verbindung über die authentifizierte Home-Assistant-WebSocket-API gelesen werden; die lokale `.storage`-Datei bleibt als Fallback erhalten.
+- Alle drei Registry-Abfragen liefern konsistente Pagination-Metadaten, einschliesslich `has_more`, `next_offset`, `total_count`, `limit` und `offset`.
+- Die Registry-Ergebnisse enthalten Gesamt- und Rückgabezahlen sowie die Herkunft der Daten.
+
 ## [2.4.0] - 2026-11-27
 
 ### Added
