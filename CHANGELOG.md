@@ -14,7 +14,7 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [2.6.0] - 2026-12-12
 ### Added
 
 - Entity, device and area registry tools can read live registries from Home Assistant through the authenticated WebSocket API (`config/entity_registry/list`, `config/device_registry/list`, `config/area_registry/list`) using the existing bounded, token-redacting WebSocket transport; the blocking read runs off the async event loop and the connection is closed on every path.
