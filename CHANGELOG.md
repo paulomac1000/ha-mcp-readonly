@@ -15,6 +15,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+### Added
+
+- Entity, device and area registry tools can read live registries from Home Assistant through the authenticated WebSocket API (`config/entity_registry/list`, `config/device_registry/list`, `config/area_registry/list`) using the existing bounded, token-redacting WebSocket transport; the blocking read runs off the async event loop and the connection is closed on every path.
+
+### Changed
+
+- All three registry tools report a `source` (`home_assistant_websocket` or `local_storage`), an explicit returned-record field (`returned_entities`, `returned_devices`, `returned_areas`) and a uniform `_meta` envelope (`total_count`, `has_more`, `next_offset`, `limit`, `offset`, `truncated`). `total_entities`, `total_devices` and `total_areas` keep their existing meaning: records in the returned page.
+- Registry pagination arguments are validated before any I/O (`limit` between 1 and 1000, `offset` at least 0), malformed registry entries are skipped and counted in `_meta.skipped_entries`, and area records are normalized so both sources expose the identifier as `id` for dependent area tools.
+- Registry source selection is explicit and documented in each tool: configured credentials select the live WebSocket read, missing credentials select the local `.storage` file, and a failed live read returns an error instead of silently falling back.
+
 ### Fixed
 
 - Changelog reconciliation: release sections restored to Keep a Changelog order (Unreleased first, then 2.5.2 → 2.5.1 → 2.5.0 → 2.4.0 → older), the retry-fix bullet is recorded only under 2.5.2, and the duplicated 2.5.1 section was merged.
