@@ -45,7 +45,7 @@ jobs:
           cache: pip
 
       - name: Install validator dependencies
-        run: python -m pip install -c constraints-ci.txt pyyaml==6.0.3 jsonschema==4.26.0
+        run: python -m pip install -c constraints-ci.txt pyyaml==6.0.4 jsonschema==4.26.0
 
       - name: Verify ai-skills lock and normative digests
         shell: bash
