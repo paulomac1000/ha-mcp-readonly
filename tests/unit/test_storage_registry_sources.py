@@ -375,3 +375,35 @@ class TestAsyncOffload:
 
         assert result["success"] is True
         assert ticks >= 5, "event loop stalled while the sync WebSocket read was running"
+
+    @pytest.mark.asyncio
+    async def test_blocking_local_read_does_not_block_the_event_loop(self, mock_mcp, config_path):
+        def slow_local(config_path, limit=200, offset=0):
+            time.sleep(0.3)
+            return {
+                "source": "local_storage",
+                "total_entities": 0,
+                "returned_entities": 0,
+                "entities": [],
+                "_meta": {
+                    "truncated": False,
+                    "has_more": False,
+                    "next_offset": None,
+                    "total_count": 0,
+                    "returned": 0,
+                    "limit": limit,
+                    "offset": offset,
+                },
+            }
+
+        tools = _register(mock_mcp, config_path)
+        with patch("tools.storage._do_get_entity_registry", side_effect=slow_local):
+            task = asyncio.create_task(tools["get_entity_registry"]())
+            ticks = 0
+            while not task.done():
+                await asyncio.sleep(0.01)
+                ticks += 1
+            result = json.loads(await task)
+
+        assert result["success"] is True
+        assert ticks >= 5, "event loop stalled while the local read was running"

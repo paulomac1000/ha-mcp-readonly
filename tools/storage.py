@@ -2297,8 +2297,11 @@ def register_storage_tools(  # type: ignore[no-untyped-def]
                     offset=offset,
                 )
             else:
-                result = _do_get_entity_registry(
-                    config_path=config_path, limit=limit, offset=offset
+                result = await asyncio.to_thread(
+                    _do_get_entity_registry,
+                    config_path=config_path,
+                    limit=limit,
+                    offset=offset,
                 )
             return _success_response(result)
         except Exception as e:
@@ -2336,8 +2339,11 @@ def register_storage_tools(  # type: ignore[no-untyped-def]
                     offset=offset,
                 )
             else:
-                result = _do_get_device_registry(
-                    config_path=config_path, limit=limit, offset=offset
+                result = await asyncio.to_thread(
+                    _do_get_device_registry,
+                    config_path=config_path,
+                    limit=limit,
+                    offset=offset,
                 )
             return _success_response(result)
         except Exception as e:
@@ -2376,7 +2382,12 @@ def register_storage_tools(  # type: ignore[no-untyped-def]
                     offset=offset,
                 )
             else:
-                result = _do_get_area_registry(config_path=config_path, limit=limit, offset=offset)
+                result = await asyncio.to_thread(
+                    _do_get_area_registry,
+                    config_path=config_path,
+                    limit=limit,
+                    offset=offset,
+                )
             return _success_response(result)
         except Exception as e:
             return _error_response(str(e))
