@@ -209,10 +209,10 @@ class TestAreaOverview:
 class TestRegistryDumpTools:
     @pytest.mark.asyncio
     async def test_get_entity_registry(self, mock_mcp, config_path, mock_registry_data):
-        with patch("tools.storage.load_registry") as mock_load:
-            mock_load.side_effect = lambda name, path, use_cache=True: mock_registry_data.get(
-                name, {}
-            )
+        from tools.utils import RegistryPayload
+
+        payload = RegistryPayload(mock_registry_data["core.entity_registry"])
+        with patch("tools.storage.load_registry_with_status", return_value=(payload, True)):
             register_storage_tools(mock_mcp, config_path)
             data = json.loads(await mock_mcp._tools["get_entity_registry"]())
         assert "total_entities" in data
@@ -227,7 +227,10 @@ class TestRegistryDumpTools:
 
         unreadable = RegistryPayload()
         unreadable.readable = False
-        with patch("tools.storage.load_registry", return_value=unreadable):
+        with (
+            patch("tools.storage.load_registry", return_value=unreadable),
+            patch("tools.storage.load_registry_with_status", return_value=(unreadable, False)),
+        ):
             register_storage_tools(mock_mcp, config_path)
             data = json.loads(await mock_mcp._tools[tool_name]())
 
@@ -236,10 +239,10 @@ class TestRegistryDumpTools:
 
     @pytest.mark.asyncio
     async def test_get_device_registry(self, mock_mcp, config_path, mock_registry_data):
-        with patch("tools.storage.load_registry") as mock_load:
-            mock_load.side_effect = lambda name, path, use_cache=True: mock_registry_data.get(
-                name, {}
-            )
+        from tools.utils import RegistryPayload
+
+        payload = RegistryPayload(mock_registry_data["core.device_registry"])
+        with patch("tools.storage.load_registry_with_status", return_value=(payload, True)):
             register_storage_tools(mock_mcp, config_path)
             data = json.loads(await mock_mcp._tools["get_device_registry"]())
         assert "total_devices" in data
@@ -247,10 +250,10 @@ class TestRegistryDumpTools:
 
     @pytest.mark.asyncio
     async def test_get_area_registry(self, mock_mcp, config_path, mock_registry_data):
-        with patch("tools.storage.load_registry") as mock_load:
-            mock_load.side_effect = lambda name, path, use_cache=True: mock_registry_data.get(
-                name, {}
-            )
+        from tools.utils import RegistryPayload
+
+        payload = RegistryPayload(mock_registry_data["core.area_registry"])
+        with patch("tools.storage.load_registry_with_status", return_value=(payload, True)):
             register_storage_tools(mock_mcp, config_path)
             data = json.loads(await mock_mcp._tools["get_area_registry"]())
         assert "total_areas" in data

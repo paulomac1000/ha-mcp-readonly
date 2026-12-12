@@ -1121,17 +1121,28 @@ class TestPaginatedRegistries:
             assert len(overlap) == 0, f"Pages overlap: {overlap}"
 
     def test_get_entity_registry_meta(self, real_mcp):
-        """Verify _meta.truncated and _meta.total_count when truncated."""
-        result = real_mcp.call_tool("get_entity_registry", limit=5)
-        data = json.loads(result)
+        """Verify completeness and continuation semantics for registry pages."""
+        data = json.loads(real_mcp.call_tool("get_entity_registry", limit=5))
         assert data["success"] is True
+        meta = data["_meta"]
+        returned = data["returned_entities"]
+        assert meta["truncated"] == (meta["total_count"] > returned)
+        assert meta["has_more"] == meta["truncated"]
+        assert meta["next_offset"] == (returned if meta["has_more"] else None)
+        assert meta["total_count"] >= returned
 
-        if data.get("_meta"):
-            assert "_meta" in data
-            assert "truncated" in data["_meta"]
-            assert data["_meta"]["truncated"] is True
-            assert "total_count" in data["_meta"]
-            assert isinstance(data["_meta"]["total_count"], int)
+        # A limit covering the whole registry must produce a complete page.
+        full = json.loads(real_mcp.call_tool("get_entity_registry", limit=1000))
+        full_meta = full["_meta"]
+        assert full_meta["truncated"] == (full_meta["total_count"] > full["returned_entities"])
+        assert full_meta["complete"] is True
+
+        # An offset beyond the registry yields an empty terminal page.
+        empty = json.loads(real_mcp.call_tool("get_entity_registry", limit=5, offset=1_000_000))
+        assert empty["success"] is True
+        assert empty["returned_entities"] == 0
+        assert empty["_meta"]["has_more"] is False
+        assert empty["_meta"]["next_offset"] is None
 
     # --- get_device_registry ---
 
