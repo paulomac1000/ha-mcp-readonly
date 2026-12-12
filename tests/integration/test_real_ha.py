@@ -1086,6 +1086,9 @@ class TestPaginatedRegistries:
         assert "entities" in data
         # Default limit is 200
         assert data["total_entities"] <= 200
+        assert data.get("source") in {"home_assistant_websocket", "local_storage"}
+        assert data["returned_entities"] == data["total_entities"]
+        assert data["_meta"]["total_count"] >= data["total_entities"]
 
     def test_get_entity_registry_paginated(self, real_mcp):
         """Call with limit=5 returns at most 5 entities."""
@@ -1139,6 +1142,8 @@ class TestPaginatedRegistries:
         assert data["success"] is True
         assert data["total_devices"] >= 0
         assert "devices" in data
+        assert data.get("source") in {"home_assistant_websocket", "local_storage"}
+        assert data["returned_devices"] == data["total_devices"]
 
     def test_get_device_registry_paginated(self, real_mcp):
         """Call with limit=3 returns at most 3 devices."""
@@ -1172,6 +1177,10 @@ class TestPaginatedRegistries:
         assert data["success"] is True
         assert data["total_areas"] >= 0
         assert "areas" in data
+        assert data.get("source") in {"home_assistant_websocket", "local_storage"}
+        if data["areas"]:
+            # Dependent area tools consume this identifier on both sources.
+            assert data["areas"][0].get("id")
 
     def test_get_area_registry_paginated(self, real_mcp):
         """Call with limit=2 returns at most 2 areas."""
