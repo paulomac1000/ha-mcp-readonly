@@ -51,7 +51,8 @@ fi
 required=(ci.yml ai-skills-policy.yml semgrep.yml official-client.yml precommit.yml migration-evidence.yml)
 dispatch_only=(official-client.yml precommit.yml migration-evidence.yml)
 
-if [[ -n "$LOCAL_FALLBACK_AUTH" && -n "$LOCAL_EVIDENCE" ]]; then
+ADMISSION_AUTHORIZATION_ID="brief-2026-12-13"
+if [[ "$LOCAL_FALLBACK_AUTH" == "$ADMISSION_AUTHORIZATION_ID" && -n "$LOCAL_EVIDENCE" ]]; then
   # Operator-authorized local-equivalence path: hosted gates may be missing
   # only when a complete evidence manifest covers every lane.
   evidence="$LOCAL_EVIDENCE"
@@ -77,13 +78,16 @@ PY
       exit 1
     fi
   done
-  python3 - "$evidence" <<'PY' >/dev/null
-import json, sys
-with open(sys.argv[2] if False else sys.argv[1], encoding="utf-8") as handle:
-    manifest = json.load(handle)
-assert manifest.get("quota_diagnosis"), "quota diagnosis required"
-assert manifest.get("authorization") == "brief-2026-12-13", "operator authorization id required"
-PY
+  manifest_authorization="$(python3 -c "import json,sys;print(json.load(open(sys.argv[1])).get('authorization',''))" "$evidence")"
+  if [[ "$manifest_authorization" != "$ADMISSION_AUTHORIZATION_ID" ]]; then
+    echo "ADMISSION_FAILED: local evidence authorization '$manifest_authorization' is not the admitted decision id" >&2
+    exit 1
+  fi
+  manifest_quota="$(python3 -c "import json,sys;print('set' if json.load(open(sys.argv[1])).get('quota_diagnosis') else '')" "$evidence")"
+  if [[ -z "$manifest_quota" ]]; then
+    echo "ADMISSION_FAILED: local evidence requires a quota diagnosis" >&2
+    exit 1
+  fi
   echo "ADMISSION_OK_LOCAL_EQUIVALENT $MAIN_SHA"
   exit 0
 fi

@@ -23,6 +23,7 @@ from .conftest import (
     REST_API_URL,
     REST_AUTH_CONFIGURED,
     REST_HEADERS,
+    _call,
     _missing_required_arguments,
     _server_running,
     discover_live_context,
@@ -51,17 +52,34 @@ def _list_tools():
 # Marked xfail because the tool logic is correct but HA state / logs /
 # history API is not in the expected condition.
 # ---------------------------------------------------------------------------
-_TOOLS_ENV_FAIL: dict[str, str] = {
-    "get_recent_state_changes": (
-        "Home Assistant 2026.11 rejects unfiltered /api/history/period queries "
-        "with 'filter_entity_id is missing'; the tool's default window has no "
-        "entity filter in this environment"
-    ),
-    "get_startup_errors": (
-        "No startup marker present in the current Home Assistant log window "
-        "(log rotation removed the marker this tool matches)"
-    ),
-}
+def _detect_environment_expected_failures() -> dict[str, str]:
+    """Probe tools whose failure is environment-conditional, once per session.
+
+    A strict xfail mark is attached only when the tool's actual response
+    matches the recorded condition; unrelated failures stay failures and a
+    healthy deployment passes.
+    """
+    marks: dict[str, str] = {}
+    try:
+        recent = _call("get_recent_state_changes", hours=1)
+    except Exception:
+        recent = None
+    if isinstance(recent, dict) and recent.get("success") is False:
+        detail = str(recent.get("error", ""))[:200]
+        if "history" in detail and "400" in detail:
+            marks["get_recent_state_changes"] = (
+                f"This Home Assistant instance rejects unfiltered history queries: {detail}"
+            )
+    try:
+        startup = _call("get_startup_errors")
+    except Exception:
+        startup = None
+    if isinstance(startup, dict) and startup.get("success") is False:
+        detail = str(startup.get("error", ""))[:200]
+        if "startup marker" in detail:
+            marks["get_startup_errors"] = f"No startup marker in this environment: {detail}"
+    return marks
+
 
 # ---------------------------------------------------------------------------
 # Tools whose parameters require an entity/device that only exists on
@@ -299,6 +317,7 @@ def _load_tool_cases():
     _add_required_drivers(params_map, context)
     _apply_discovered_entity(params_map, context)
     missing_reasons = _missing_prereq_reasons(context)
+    environment_failures = _detect_environment_expected_failures()
 
     cases = []
     for t in tools:
@@ -317,7 +336,7 @@ def _load_tool_cases():
                     ),
                 )
             )
-        reason = _TOOLS_ENV_FAIL.get(name)
+        reason = environment_failures.get(name)
         if reason:
             marks.append(pytest.mark.xfail(strict=True, reason=reason))
         missing_reason = missing_reasons.get(name)

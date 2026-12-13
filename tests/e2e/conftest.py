@@ -197,14 +197,17 @@ def discover_trace_owner() -> dict | None:
                 )
         if len(candidates) >= _TRACE_DISCOVERY_BUDGET:
             break
-    if listing_failures and not candidates:
+    if listing_failures:
+        # A failed listing is a real discovery failure even when another
+        # listing supplied candidates; it must not be reported as absence.
         raise AssertionError(
             "trace discovery could not list owners: " + "; ".join(listing_failures)
         )
 
     candidates = candidates[:_TRACE_DISCOVERY_BUDGET]
     if not candidates:
-        _TRACE_CACHE["state"] = None
+        _TRACE_CACHE.clear()
+        _TRACE_CACHE["owner"] = None
         return None
 
     absence_codes = {None, "TRACE_NOT_RETAINED"}
@@ -257,21 +260,27 @@ def discover_live_context() -> dict:
     """
     context: dict = {"snapshot_id": None}
 
-    try:
-        registry = _call("get_entity_registry", limit=5)
-        registry_entities = registry.get("entities") or []
-    except Exception:
-        registry_entities = []
-    entity_id = next(
-        (
+    # State-dependent drivers need an entity the state engine can serve;
+    # registry entries alone may be disabled or absent from live states.
+    if "entity_id" not in context:
+        try:
+            registry = _call("get_entity_registry", limit=10)
+            registry_entities = registry.get("entities") or []
+        except Exception:
+            registry_entities = []
+        candidates = [
             item.get("entity_id")
             for item in registry_entities
             if isinstance(item, dict) and item.get("entity_id")
-        ),
-        None,
-    )
-    if entity_id:
-        context["entity_id"] = entity_id
+        ][:5]
+        for candidate in candidates:
+            try:
+                state = _call("get_entity_state", entity_id=candidate)
+            except Exception:
+                continue
+            if isinstance(state, dict) and state.get("success") is True:
+                context["entity_id"] = candidate
+                break
 
     try:
         automations = _call("list_automations").get("automations") or []

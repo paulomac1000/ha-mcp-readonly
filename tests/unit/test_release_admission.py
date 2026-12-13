@@ -291,6 +291,30 @@ def test_local_fallback_without_complete_lanes_fails(tmp_path: Path) -> None:
     assert "ADMISSION_OK" not in output
 
 
+def test_fallback_with_wrong_authorization_value_fails(tmp_path: Path) -> None:
+    """A nonempty but unrecognized HMR_LOCAL_FALLBACK value must not admit."""
+    work = repo_with_origin(tmp_path)
+    sha = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=work, capture_output=True, text=True, check=True
+    ).stdout.strip()
+    evidence = _write_local_evidence(
+        work, {lane: "LOCAL_EQUIVALENT_PASS" for lane in LANES}, revision=sha
+    )
+    gh_shim = _write_gh_shim(tmp_path, {})
+    scenario_path = tmp_path / "scenario.json"
+    scenario_path.write_text(json.dumps({"runs": {}}), encoding="utf-8")
+    env = _base_env(work, gh_shim, scenario_path, sha)
+    env.update(
+        {
+            "HMR_LOCAL_FALLBACK": "0",
+            "RELEASE_ADMISSION_LOCAL_EVIDENCE": str(evidence),
+        }
+    )
+    code, output = _run_admission(work, env)
+    assert code != 0
+    assert "ADMISSION_OK" not in output
+
+
 def test_local_evidence_bound_to_a_stale_revision_is_rejected(tmp_path: Path) -> None:
     """Evidence prepared for an earlier commit must not admit a later one."""
     work = repo_with_origin(tmp_path)

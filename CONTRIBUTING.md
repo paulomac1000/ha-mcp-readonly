@@ -185,7 +185,7 @@ comparison, the dispatch and the bounded gate verification, and stops at the
 first failure:
 
 ```bash
-EXPECTED_SHA=<reviewed squash-merge commit>
+export EXPECTED_SHA=<reviewed squash-merge commit>
 scripts/release_admission.sh \
   && git tag vX.Y.Z "$EXPECTED_SHA" \
   && git push origin vX.Y.Z
