@@ -17,6 +17,7 @@ from .conftest import (
     _call,
     _server_running,
     discover_live_context,
+    is_identifier,
 )
 
 _LIVE = (
@@ -58,8 +59,8 @@ def test_automation_execution_evidence_positive_path() -> None:
 
 def test_deployment_readiness_positive_path() -> None:
     """Readiness returns its joined evidence without inventing a READY verdict."""
-    if not _CONTEXT.get("automation_id"):
-        pytest.skip("No automation owner in this environment")
+    if not is_identifier(_CONTEXT.get("automation_id")):
+        pytest.skip("No identifier-shaped automation owner in this environment")
 
     data = _call(
         "get_deployment_readiness",

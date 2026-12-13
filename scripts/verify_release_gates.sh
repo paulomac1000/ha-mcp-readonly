@@ -5,9 +5,10 @@
 #   scripts/verify_release_gates.sh <sha>              # verify, fail on any gap
 #   scripts/verify_release_gates.sh <sha> --dispatch   # dispatch the PR-only gates
 #
-# The verify mode requires a successful run whose headSha is exactly <sha> for
-# every mandatory workflow, including the push-triggered CI, AI Skills policy
-# and Semgrep Security Scan runs.
+# Each workflow is checked for the event that produces authoritative evidence:
+# CI, AI Skills policy and Semgrep must be the push run (a manual ci.yml
+# dispatch without full=true skips tests, wheel and containers), while the
+# remaining gates are dispatched explicitly.
 set -euo pipefail
 
 if [[ $# -lt 1 || $# -gt 2 ]]; then
@@ -22,13 +23,13 @@ if [[ -n "$mode" && "$mode" != "--dispatch" ]]; then
 fi
 
 repo="$(gh repo view --json nameWithOwner -q .nameWithOwner)"
-required=(
-  ci.yml
-  ai-skills-policy.yml
-  semgrep.yml
-  official-client.yml
-  precommit.yml
-  migration-evidence.yml
+declare -A required_event=(
+  [ci.yml]=push
+  [ai-skills-policy.yml]=push
+  [semgrep.yml]=push
+  [official-client.yml]=workflow_dispatch
+  [precommit.yml]=workflow_dispatch
+  [migration-evidence.yml]=workflow_dispatch
 )
 dispatch_only=(official-client.yml precommit.yml migration-evidence.yml)
 
@@ -42,14 +43,15 @@ if [[ "$mode" == "--dispatch" ]]; then
 fi
 
 missing=()
-for workflow in "${required[@]}"; do
+for workflow in "${!required_event[@]}"; do
+  event="${required_event[$workflow]}"
   successes="$(
-    gh run list --repo "$repo" --commit "$sha" --workflow "$workflow" --limit 10 \
-      --json headSha,conclusion \
-      --jq "[.[] | select(.headSha==\"$sha\" and .conclusion==\"success\")] | length"
+    gh run list --repo "$repo" --commit "$sha" --workflow "$workflow" --limit 20 \
+      --json headSha,conclusion,event \
+      --jq "[.[] | select(.headSha==\"$sha\" and .conclusion==\"success\" and .event==\"$event\")] | length"
   )"
   if [[ "$successes" == "0" ]]; then
-    missing+=("$workflow")
+    missing+=("$workflow ($event)")
   fi
 done
 

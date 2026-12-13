@@ -80,6 +80,13 @@ def _discover_config_root() -> str:
     return path
 
 
+def is_identifier(value: object) -> bool:
+    """Return whether a value is an identifier-shaped automation reference."""
+    if not isinstance(value, str) or not value.strip() or value != value.strip():
+        return False
+    return all(character.isalnum() or character in "_.-" for character in value)
+
+
 def discover_trace_owner() -> dict | None:
     """Resolve an owner with retained execution traces, using real identifiers.
 
@@ -108,6 +115,7 @@ def discover_trace_owner() -> dict | None:
         if item_id:
             candidates.append(("script", str(item_id)))
 
+    hard_failures: list[str] = []
     for domain, item_id in candidates:
         try:
             data = _call(
@@ -117,10 +125,21 @@ def discover_trace_owner() -> dict | None:
                 hours=168,
                 limit=1,
             )
-        except Exception:
+        except Exception as exc:
+            hard_failures.append(f"{domain}:{item_id}: transport={type(exc).__name__}")
             continue
         if isinstance(data, dict) and data.get("success") and data.get("evidence"):
             return {"trace_domain": domain, "trace_item_id": item_id}
+        error = data.get("error") if isinstance(data, dict) else None
+        code = error.get("code") if isinstance(error, dict) else None
+        # Absence of retained traces is a valid prerequisite outcome; anything
+        # else is a real read failure the harness must not report as "no fixture".
+        if code not in (None, "TRACE_NOT_RETAINED"):
+            hard_failures.append(f"{domain}:{item_id}: {code or 'UNKNOWN'}")
+    if hard_failures:
+        raise AssertionError(
+            "trace discovery failed for every candidate: " + "; ".join(hard_failures[:5])
+        )
     return None
 
 

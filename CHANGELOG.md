@@ -14,9 +14,14 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [2.6.2] - 2026-12-13
 ### Fixed
 
+- Release gate verification now requires an authoritative trigger for every gate: `ci.yml`, `ai-skills-policy.yml` and `semgrep.yml` must be the push run (a manual `ci.yml` dispatch without `full=true` skips tests, wheel and containers), and the documented procedure aborts when `git fetch` fails instead of comparing against a stale tracking ref.
+- E2E trace discovery distinguishes genuine absence of retained traces (`TRACE_NOT_RETAINED`) from read failures; `TRACE_MALFORMED`, `TRACE_UNAVAILABLE`, authorization and transport errors now fail the harness instead of silently reporting "no fixture".
+- The readiness driver and its positive-path test accept only identifier-shaped automation owners, so a human-readable alias from an id-less listing can no longer produce `INVALID_ARGUMENTS`.
+- The integration registry metadata test validates pagination invariants against each response's own `total_count`, so concurrent registry changes between independent reads cannot fail a correct response.
+- The deadline regression test waits deterministically for the abandoned worker to close its session before teardown.
 - Registry identity validation now rejects whitespace-only identifiers for entities, devices and areas; blank identities are treated as missing and counted in `_meta.skipped_entries`, and area records fall back from a blank `area_id` to a valid `id`.
 - Registry transport failures forward an upstream error code only when it is one Home Assistant is known to emit. Unrecognized codes and unexpected types are dropped, so free-form or credential-like upstream text can never reach the model-visible response.
 - The exact-final-revision release procedure fetches `origin/main` before resolving the release SHA, fails when `origin/main` moved away from the reviewed revision, and requires a successful exact-SHA run for every mandatory workflow (CI, AI Skills policy, Semgrep Security Scan, Official MCP client, Full pre-commit, Migration evidence) through the new `scripts/verify_release_gates.sh`.

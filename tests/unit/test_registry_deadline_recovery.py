@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import threading
 import time
 from unittest.mock import patch
 
@@ -118,6 +119,7 @@ async def test_independent_operation_remains_available_during_slow_read() -> Non
 class _SlowSession:
     def __init__(self) -> None:
         self.closed = False
+        self.closed_event = threading.Event()
 
     def request(self, command):
         time.sleep(0.6)
@@ -125,15 +127,20 @@ class _SlowSession:
 
     def close(self) -> None:
         self.closed = True
+        self.closed_event.set()
 
 
 @pytest.mark.asyncio
 async def test_slow_registry_connect_is_bounded_and_cleaned_up() -> None:
     name = "get_entity_registry"
 
+    created: list[_SlowSession] = []
+
     def slow_connect(ha_url, ha_token, **kwargs):
+        session = _SlowSession()
+        created.append(session)
         time.sleep(0.6)
-        return _SlowSession()
+        return session
 
     def manifest_with_short_timeout(tool_name):
         manifest = real_get_manifest(tool_name)
@@ -164,5 +171,8 @@ async def test_slow_registry_connect_is_bounded_and_cleaned_up() -> None:
         payload = await operation.fn()
     assert _envelope_code(payload) == "DEADLINE_EXCEEDED"
 
-    # The abandoned worker finishes on its own instead of running unbounded.
-    await asyncio.sleep(0.75)
+    # The abandoned worker finishes on its own and closes the session, even
+    # though connect (0.6 s) and request (0.6 s) outlive the caller deadline.
+    assert await asyncio.to_thread(created[0].closed_event.wait, 3.0), (
+        "abandoned registry session was never closed"
+    )
