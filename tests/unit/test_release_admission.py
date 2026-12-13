@@ -232,10 +232,11 @@ def test_manual_ci_dispatch_run_is_not_accepted(tmp_path: Path) -> None:
 
 
 def _write_local_evidence(
-    work: Path, lanes: dict, *, authorization: str = "brief-2026-12-13"
+    work: Path, lanes: dict, *, revision: str, authorization: str = "brief-2026-12-13"
 ) -> Path:
     manifest = {
         "lanes": lanes,
+        "revision": revision,
         "quota_diagnosis": "GitHub Actions billing restriction confirmed",
         "authorization": authorization,
     }
@@ -249,7 +250,9 @@ def test_local_equivalence_fallback_admits_with_authorization(tmp_path: Path) ->
     sha = subprocess.run(
         ["git", "rev-parse", "HEAD"], cwd=work, capture_output=True, text=True, check=True
     ).stdout.strip()
-    evidence = _write_local_evidence(work, {lane: "LOCAL_EQUIVALENT_PASS" for lane in LANES})
+    evidence = _write_local_evidence(
+        work, {lane: "LOCAL_EQUIVALENT_PASS" for lane in LANES}, revision=sha
+    )
     gh_shim = _write_gh_shim(tmp_path, {})
     scenario_path = tmp_path / "scenario.json"
     scenario_path.write_text(json.dumps({"runs": {}}), encoding="utf-8")
@@ -272,7 +275,7 @@ def test_local_fallback_without_complete_lanes_fails(tmp_path: Path) -> None:
     ).stdout.strip()
     lanes = {lane: "LOCAL_EQUIVALENT_PASS" for lane in LANES}
     lanes["ci.yml"] = "FAIL"
-    evidence = _write_local_evidence(work, lanes)
+    evidence = _write_local_evidence(work, lanes, revision=sha)
     gh_shim = _write_gh_shim(tmp_path, {})
     scenario_path = tmp_path / "scenario.json"
     scenario_path.write_text(json.dumps({"runs": {}}), encoding="utf-8")
@@ -288,13 +291,44 @@ def test_local_fallback_without_complete_lanes_fails(tmp_path: Path) -> None:
     assert "ADMISSION_OK" not in output
 
 
+def test_local_evidence_bound_to_a_stale_revision_is_rejected(tmp_path: Path) -> None:
+    """Evidence prepared for an earlier commit must not admit a later one."""
+    work = repo_with_origin(tmp_path)
+    sha = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=work, capture_output=True, text=True, check=True
+    ).stdout.strip()
+    stale = "0" * 40
+    evidence = _write_local_evidence(
+        work,
+        {lane: "LOCAL_EQUIVALENT_PASS" for lane in LANES},
+        revision=stale,
+    )
+    gh_shim = _write_gh_shim(tmp_path, {})
+    scenario_path = tmp_path / "scenario.json"
+    scenario_path.write_text(json.dumps({"runs": {}}), encoding="utf-8")
+    env = _base_env(work, gh_shim, scenario_path, sha)
+    env.update(
+        {
+            "HMR_LOCAL_FALLBACK": "brief-2026-12-13",
+            "RELEASE_ADMISSION_LOCAL_EVIDENCE": str(evidence),
+        }
+    )
+    code, output = _run_admission(work, env)
+    assert code != 0
+    assert "does not match" in output
+    assert "ADMISSION_OK" not in output
+
+
 def test_local_fallback_without_authorization_fails(tmp_path: Path) -> None:
     work = repo_with_origin(tmp_path)
     sha = subprocess.run(
         ["git", "rev-parse", "HEAD"], cwd=work, capture_output=True, text=True, check=True
     ).stdout.strip()
     evidence = _write_local_evidence(
-        work, {lane: "LOCAL_EQUIVALENT_PASS" for lane in LANES}, authorization="self-granted"
+        work,
+        {lane: "LOCAL_EQUIVALENT_PASS" for lane in LANES},
+        revision=sha,
+        authorization="self-granted",
     )
     gh_shim = _write_gh_shim(tmp_path, {})
     scenario_path = tmp_path / "scenario.json"

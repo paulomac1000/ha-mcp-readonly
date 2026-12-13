@@ -22,6 +22,7 @@
 # The evidence manifest must contain all six lanes mapped to
 # LOCAL_EQUIVALENT_PASS, a quota diagnosis, and the authorizing decision id.
 set -euo pipefail
+trap 'echo "ADMISSION_FAILED: unexpected error at ${0##*/}:${LINENO}" >&2' ERR
 
 EXPECTED_SHA="${EXPECTED_SHA:?set EXPECTED_SHA to the reviewed squash-merge commit}"
 GH_BIN="${HMR_GH:-gh}"
@@ -55,6 +56,11 @@ if [[ -n "$LOCAL_FALLBACK_AUTH" && -n "$LOCAL_EVIDENCE" ]]; then
   # only when a complete evidence manifest covers every lane.
   evidence="$LOCAL_EVIDENCE"
   [[ -f "$evidence" ]] || { echo "ADMISSION_FAILED: local evidence manifest not found: $evidence" >&2; exit 1; }
+  manifest_revision="$(python3 -c "import json,sys;print(json.load(open(sys.argv[1])).get('revision',''))" "$evidence")"
+  if [[ "$manifest_revision" != "$MAIN_SHA" ]]; then
+    echo "ADMISSION_FAILED: local evidence revision $manifest_revision does not match $MAIN_SHA" >&2
+    exit 1
+  fi
   for workflow in "${required[@]}"; do
     verdict="$(python3 - "$workflow" "$evidence" <<'PY'
 import json, sys

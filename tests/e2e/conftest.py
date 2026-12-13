@@ -176,11 +176,11 @@ def discover_trace_owner() -> dict | None:
     Raises:
         AssertionError: when a candidate read fails for a non-absence reason.
     """
-    if "state" in _TRACE_CACHE:
-        state = _TRACE_CACHE["state"]
-        if isinstance(state, dict):
-            return dict(state)
-        raise AssertionError(str(state))
+    if _TRACE_CACHE:
+        if _TRACE_CACHE.get("error"):
+            raise AssertionError(_TRACE_CACHE["error"])
+        owner = _TRACE_CACHE.get("owner")
+        return dict(owner) if isinstance(owner, dict) else None
 
     candidates: list[tuple[str, str]] = []
     listing_failures: list[str] = []
@@ -209,7 +209,6 @@ def discover_trace_owner() -> dict | None:
 
     absence_codes = {None, "TRACE_NOT_RETAINED"}
     hard_failures: list[str] = []
-    saw_absence = False
     for domain, item_id in candidates:
         try:
             data = _call(
@@ -226,7 +225,6 @@ def discover_trace_owner() -> dict | None:
             error = data.get("error") if isinstance(data, dict) else None
             code = error.get("code", "UNKNOWN") if isinstance(error, dict) else "malformed"
             if code in absence_codes:
-                saw_absence = True
                 continue
             hard_failures.append(f"{domain}:{item_id}: {code}")
             continue
@@ -235,17 +233,17 @@ def discover_trace_owner() -> dict | None:
             hard_failures.append(f"{domain}:{item_id}: malformed evidence shape")
             continue
         if not evidence:
-            saw_absence = True
             continue
         state = {"trace_domain": domain, "trace_item_id": item_id}
-        _TRACE_CACHE["state"] = state
+        _TRACE_CACHE["owner"] = state
         return dict(state)
     if hard_failures:
         message = "trace discovery failed for every candidate: " + "; ".join(hard_failures[:5])
-        _TRACE_CACHE["state"] = message
+        _TRACE_CACHE.clear()
+        _TRACE_CACHE["error"] = message
         raise AssertionError(message)
-    _TRACE_CACHE["state"] = None
-    del saw_absence
+    _TRACE_CACHE.clear()
+    _TRACE_CACHE["owner"] = None
     return None
 
 

@@ -203,3 +203,36 @@ def test_tool_result_contract_is_enforced() -> None:
     )
     assert ok is False
     assert "TRACE_MALFORMED" in reason
+
+
+def test_cached_absence_is_replayed_without_raising() -> None:
+    _reset_cache()
+    responses = {
+        "list_automations": {"success": True, "automations": [{"id": "qual53_on"}]},
+        "list_scripts": {"success": True, "scripts": []},
+        "get_automation_execution_evidence": {
+            "success": False,
+            "error": {"code": "TRACE_NOT_RETAINED", "message": "none"},
+        },
+    }
+    with _patch_call(responses) as calls:
+        assert discover_trace_owner() is None
+        assert discover_trace_owner() is None
+    assert calls.count("list_automations") == 1, "cached absence must not re-discover"
+
+
+def test_cached_hard_failure_is_replayed_as_the_same_error() -> None:
+    _reset_cache()
+    responses = {
+        "list_automations": {"success": True, "automations": [{"id": "qual53_on"}]},
+        "list_scripts": {"success": True, "scripts": []},
+        "get_automation_execution_evidence": RuntimeError("connection reset"),
+    }
+    with _patch_call(responses):
+        with pytest.raises(AssertionError, match="transport=RuntimeError"):
+            discover_trace_owner()
+    # A cached failure replays the aggregated message without re-reading the
+    # transport: the side_effect below would fail the replay if it re-called.
+    with patch.object(conftest, "_call", side_effect=AssertionError("must not re-call")):
+        with pytest.raises(AssertionError, match="trace discovery failed"):
+            discover_trace_owner()

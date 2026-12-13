@@ -186,11 +186,13 @@ first failure:
 
 ```bash
 EXPECTED_SHA=<reviewed squash-merge commit>
-scripts/release_admission.sh
-# On success it prints: ADMISSION_OK <sha>. Any other outcome must stop the
-# release; tag creation happens only after this command exits zero:
-git tag vX.Y.Z "$EXPECTED_SHA" && git push origin vX.Y.Z
+scripts/release_admission.sh \
+  && git tag vX.Y.Z "$EXPECTED_SHA" \
+  && git push origin vX.Y.Z
 ```
+
+The `&&` chain is mandatory: when admission fails, the tag and push commands
+must never run, even in a shell without `set -e`.
 
 If `origin/main` moved away from the reviewed revision, admission fails and the
 candidate must be re-evaluated — never tag a newer, unreviewed revision.
@@ -206,8 +208,8 @@ RELEASE_ADMISSION_LOCAL_EVIDENCE=<dir>/local-equivalence.json \
 scripts/release_admission.sh
 ```
 
-The evidence manifest must map all six lanes to `LOCAL_EQUIVALENT_PASS` and
-carry the quota diagnosis and the authorizing decision id; otherwise admission
-fails closed. Hosted validation remains the default path. The publish workflow
+The evidence manifest must map all six lanes to `LOCAL_EQUIVALENT_PASS`, bind
+`revision` to the exact admitted commit, and carry the quota diagnosis and the
+authorizing decision id; otherwise admission fails closed. Hosted validation remains the default path. The publish workflow
 then re-validates the tagged revision in quarantine, smoke-tests its exact
 digest on amd64 and arm64, and promotes only that digest.
