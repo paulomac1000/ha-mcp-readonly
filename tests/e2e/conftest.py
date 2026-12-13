@@ -7,10 +7,12 @@ from pathlib import Path
 
 import pytest
 
-from tests.e2e.harness import (
-    discover_trace_owner,
-    is_identifier,
-)  # noqa: F401  (re-exported for the smoke module)
+from tests.e2e.harness import (  # noqa: F401  (re-exported for the smoke module)
+    _missing_required_arguments as _missing_required_arguments,
+    discover_trace_owner as discover_trace_owner,
+    is_identifier as is_identifier,
+    tool_result_ok as tool_result_ok,
+)
 
 # Load .env
 env_paths = [Path("/app/.env"), Path(".env")]
