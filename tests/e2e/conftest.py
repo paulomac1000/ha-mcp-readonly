@@ -9,8 +9,14 @@ import pytest
 
 from tests.e2e.harness import (  # noqa: F401  (re-exported for the smoke module)
     _missing_required_arguments as _missing_required_arguments,
+)
+from tests.e2e.harness import (
     discover_trace_owner as discover_trace_owner,
+)
+from tests.e2e.harness import (
     is_identifier as is_identifier,
+)
+from tests.e2e.harness import (
     tool_result_ok as tool_result_ok,
 )
 
