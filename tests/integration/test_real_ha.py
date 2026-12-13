@@ -1129,9 +1129,12 @@ class TestPaginatedRegistries:
             total = meta["total_count"]
             # Source completeness describes the snapshot, not this page.
             assert meta["complete"] == (meta["source_state"] in {"complete", "empty"})
-            assert meta["truncated"] == (total > returned)
-            assert meta["has_more"] == meta["truncated"]
-            assert meta["next_offset"] == (returned if meta["has_more"] else None)
+            # Continuation is relative to the page position, not the total alone.
+            expected_more = meta["offset"] + returned < total
+            assert meta["truncated"] == expected_more
+            assert meta["has_more"] == expected_more
+            expected_next = meta["offset"] + returned if expected_more else None
+            assert meta["next_offset"] == expected_next
             return total, returned, meta
 
         first = json.loads(real_mcp.call_tool("get_entity_registry", limit=5))
