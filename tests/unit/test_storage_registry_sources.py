@@ -580,3 +580,145 @@ class TestDeadlinePropagation:
 
         assert result["success"] is True
         assert ticks >= 5, "invocation kernel event loop stalled during the registry read"
+
+
+class TestWhitespaceIdentities:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("blank", ["   ", "\t\n", " \u00a0 "])
+    async def test_entity_blank_identity_is_skipped(self, mock_mcp, blank):
+        payload = _payload("entities", [_entity(ENTITY_ID_LIGHT), {"entity_id": blank}])
+        with patch("tools.storage.load_registry_with_status", return_value=(payload, True)):
+            tools = _register(mock_mcp)
+            data = json.loads(await tools["get_entity_registry"]())
+
+        assert data["success"] is True
+        assert data["total_entities"] == 1
+        assert data["_meta"]["skipped_entries"] == 1
+        assert data["_meta"]["source_state"] == "partial"
+
+    @pytest.mark.asyncio
+    async def test_device_blank_identity_is_skipped(self, mock_mcp):
+        payload = _payload("devices", [_device("zigbee_hub_device_001"), {"id": "   "}])
+        with patch("tools.storage.load_registry_with_status", return_value=(payload, True)):
+            tools = _register(mock_mcp)
+            data = json.loads(await tools["get_device_registry"]())
+
+        assert data["total_devices"] == 1
+        assert data["_meta"]["skipped_entries"] == 1
+
+    @pytest.mark.asyncio
+    async def test_area_blank_identities_are_skipped(self, mock_mcp):
+        blank = dict(_area("office"))
+        blank["id"] = "   "
+        payload = _payload("areas", [_area("living_room"), blank])
+        with patch("tools.storage.load_registry_with_status", return_value=(payload, True)):
+            tools = _register(mock_mcp)
+            data = json.loads(await tools["get_area_registry"]())
+
+        assert data["total_areas"] == 1
+        assert data["_meta"]["skipped_entries"] == 1
+
+    @pytest.mark.asyncio
+    async def test_blank_area_id_falls_back_to_valid_local_id(self, mock_mcp):
+        record = dict(_area("office"))
+        record["area_id"] = "   "
+        payload = _payload("areas", [record])
+        with patch("tools.storage.load_registry_with_status", return_value=(payload, True)):
+            tools = _register(mock_mcp)
+            data = json.loads(await tools["get_area_registry"]())
+
+        assert data["total_areas"] == 1
+        assert data["areas"][0]["id"] == "office"
+        assert "skipped_entries" not in data["_meta"]
+
+    @pytest.mark.asyncio
+    async def test_all_blank_identities_fail_closed(self, mock_mcp):
+        payload = _payload("entities", [{"entity_id": "   "}, {"entity_id": "\t"}])
+        with patch("tools.storage.load_registry_with_status", return_value=(payload, True)):
+            tools = _register(mock_mcp)
+            data = json.loads(await tools["get_entity_registry"]())
+
+        assert data["success"] is False
+        assert "no usable records" in data["error"]
+
+    @pytest.mark.asyncio
+    async def test_remote_blank_identity_is_skipped(self, mock_mcp):
+        session = FakeSession(result=[{"entity_id": ENTITY_ID_LIGHT}, {"entity_id": "  "}])
+        with patch("tools.ws_transport.HaWebSocketSession.connect", return_value=session):
+            tools = _register(mock_mcp, "http://ha", "token")
+            data = json.loads(await tools["get_entity_registry"]())
+
+        assert data["total_entities"] == 1
+        assert data["_meta"]["skipped_entries"] == 1
+        assert data["_meta"]["source_state"] == "partial"
+
+    @pytest.mark.asyncio
+    async def test_pagination_progresses_over_usable_records(self, mock_mcp):
+        records = [
+            _entity(ENTITY_ID_LIGHT),
+            {"entity_id": "   "},
+            _entity(ENTITY_ID_BINARY_SENSOR),
+        ]
+        payload = _payload("entities", records)
+        with patch("tools.storage.load_registry_with_status", return_value=(payload, True)):
+            tools = _register(mock_mcp)
+            page = json.loads(await tools["get_entity_registry"](limit=1, offset=1))
+
+        assert page["_meta"]["total_count"] == 2
+        assert page["total_entities"] == 1
+        assert page["_meta"]["has_more"] is False
+        assert page["_meta"]["skipped_entries"] == 1
+
+
+class TestRemoteCodeProjection:
+    def _denial(self, code: object, message: str):
+        from tools.ws_transport import WebSocketRemoteError
+
+        return WebSocketRemoteError(code, message)  # type: ignore[arg-type]
+
+    @pytest.mark.asyncio
+    async def test_known_remote_code_is_preserved(self, mock_mcp):
+        session = FakeSession(error=self._denial("unauthorized", "Admin required"))
+        with patch("tools.ws_transport.HaWebSocketSession.connect", return_value=session):
+            tools = _register(mock_mcp, "http://ha", "token")
+            data = json.loads(await tools["get_entity_registry"]())
+
+        assert data["success"] is False
+        assert data["error"]["code"] == "REMOTE_ERROR"
+        assert data["error"]["remote_code"] == "unauthorized"
+        assert "Admin required" not in json.dumps(data)
+
+    @pytest.mark.asyncio
+    async def test_unknown_remote_code_is_dropped(self, mock_mcp):
+        session = FakeSession(error=self._denial("synthetic-token-abc123", "boom"))
+        with patch("tools.ws_transport.HaWebSocketSession.connect", return_value=session):
+            tools = _register(mock_mcp, "http://ha", "token")
+            data = json.loads(await tools["get_entity_registry"]())
+
+        assert data["success"] is False
+        assert "remote_code" not in data["error"]
+        assert "synthetic-token-abc123" not in json.dumps(data)
+
+    @pytest.mark.asyncio
+    async def test_secret_in_message_is_not_forwarded(self, mock_mcp):
+        token = "synthetic-token-message-xyz"
+        session = FakeSession(error=self._denial("unauthorized", f"echo {token}"))
+        with patch("tools.ws_transport.HaWebSocketSession.connect", return_value=session):
+            tools = _register(mock_mcp, "http://ha", token)
+            data = json.loads(await tools["get_entity_registry"]())
+
+        assert token not in json.dumps(data)
+        assert "echo" not in json.dumps(data)
+        assert data["error"]["remote_code"] == "unauthorized"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("bad_code", [42, ["x"], {"code": "unauthorized"}, None])
+    async def test_unexpected_remote_code_type_is_dropped(self, mock_mcp, bad_code):
+        session = FakeSession(error=self._denial(bad_code, "boom"))
+        with patch("tools.ws_transport.HaWebSocketSession.connect", return_value=session):
+            tools = _register(mock_mcp, "http://ha", "token")
+            data = json.loads(await tools["get_entity_registry"]())
+
+        assert data["success"] is False
+        assert data["error"]["code"] == "REMOTE_ERROR"
+        assert "remote_code" not in data["error"]

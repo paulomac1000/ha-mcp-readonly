@@ -80,6 +80,50 @@ def _discover_config_root() -> str:
     return path
 
 
+def discover_trace_owner() -> dict | None:
+    """Resolve an owner with retained execution traces, using real identifiers.
+
+    Returns:
+        ``{"trace_domain", "trace_item_id"}`` for the first candidate whose
+        bounded trace read returns retained evidence, or None when this
+        environment exposes no trace-bearing automation or script.
+    """
+    candidates: list[tuple[str, str]] = []
+    try:
+        automations = _call("list_automations").get("automations") or []
+    except Exception:
+        automations = []
+    for item in automations:
+        item_id = item.get("id") if isinstance(item, dict) else None
+        if item_id:
+            candidates.append(("automation", str(item_id)))
+    try:
+        scripts = _call("list_scripts").get("scripts") or []
+    except Exception:
+        scripts = []
+    for item in scripts:
+        if not isinstance(item, dict):
+            continue
+        item_id = item.get("id") or item.get("script_id")
+        if item_id:
+            candidates.append(("script", str(item_id)))
+
+    for domain, item_id in candidates:
+        try:
+            data = _call(
+                "get_automation_execution_evidence",
+                domain=domain,
+                item_id=item_id,
+                hours=168,
+                limit=1,
+            )
+        except Exception:
+            continue
+        if isinstance(data, dict) and data.get("success") and data.get("evidence"):
+            return {"trace_domain": domain, "trace_item_id": item_id}
+    return None
+
+
 def discover_live_context() -> dict:
     """Discover real identifiers from the live server for smoke/e2e parameters.
 
@@ -94,6 +138,10 @@ def discover_live_context() -> dict:
     if automation:
         context["automation_id"] = automation.get("id") or automation.get("alias")
         context["automation_alias"] = automation.get("alias") or automation.get("id")
+
+    trace_owner = discover_trace_owner()
+    if trace_owner:
+        context.update(trace_owner)
 
     area = _first_item("get_area_registry", "areas")
     if area:
