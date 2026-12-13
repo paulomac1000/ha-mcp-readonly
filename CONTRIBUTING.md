@@ -179,7 +179,10 @@ runs prove the PR head, not the squash-merge commit, so after merging:
 
 ```bash
 EXPECTED_SHA=<reviewed squash-merge commit>
-git fetch origin main --tags
+if ! git fetch origin main --tags; then
+  echo "git fetch failed; refusing to resolve the release SHA from a stale ref" >&2
+  exit 1
+fi
 MAIN_SHA=$(git rev-parse origin/main)
 if [ "$MAIN_SHA" != "$EXPECTED_SHA" ]; then
   echo "origin/main moved to $MAIN_SHA; re-evaluate the candidate before tagging" >&2
@@ -198,7 +201,11 @@ git push origin vX.Y.Z
 ```
 
 `scripts/verify_release_gates.sh` fails when any mandatory workflow lacks a
-successful run whose `headSha` is exactly the candidate commit. Never tag a
+successful run whose `headSha` is exactly the candidate commit *and* whose
+trigger is authoritative: `ci.yml`, `ai-skills-policy.yml` and `semgrep.yml`
+must be the push run (a manual `ci.yml` dispatch without `full=true` skips
+tests, wheel and containers), while Official MCP client, Full pre-commit and
+Migration evidence must be the dispatched runs. Never tag a
 newer, unreviewed revision merely because `origin/main` advanced: re-run the
 gate verification for the intended revision or re-evaluate the candidate.
 

@@ -25,6 +25,7 @@ from .conftest import (
     REST_HEADERS,
     _server_running,
     discover_live_context,
+    is_identifier,
 )
 
 pytestmark = pytest.mark.skipif(
@@ -259,9 +260,11 @@ def _add_required_drivers(params_map: dict, context: dict) -> None:
             "hours": 168,
             "limit": 5,
         }
-    if context.get("automation_id"):
+    automation_ref = context.get("automation_id")
+    if is_identifier(automation_ref):
+        # Readiness resolves identifiers, not human-readable aliases.
         params_map["get_deployment_readiness"] = {
-            "automation_id": context["automation_id"],
+            "automation_id": automation_ref,
             "hours": 168,
             "baseline_hours": 168,
         }
