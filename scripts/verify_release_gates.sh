@@ -22,7 +22,8 @@ if [[ -n "$mode" && "$mode" != "--dispatch" ]]; then
   exit 2
 fi
 
-repo="$(gh repo view --json nameWithOwner -q .nameWithOwner)"
+gh_bin="${HMR_GH:-gh}"
+repo="$("$gh_bin" repo view --json nameWithOwner -q .nameWithOwner)"
 declare -A required_event=(
   [ci.yml]=push
   [ai-skills-policy.yml]=push
@@ -46,7 +47,7 @@ missing=()
 for workflow in "${!required_event[@]}"; do
   event="${required_event[$workflow]}"
   successes="$(
-    gh run list --repo "$repo" --commit "$sha" --workflow "$workflow" --limit 20 \
+    "$gh_bin" run list --repo "$repo" --commit "$sha" --workflow "$workflow" --limit 20 \
       --json headSha,conclusion,event \
       --jq "[.[] | select(.headSha==\"$sha\" and .conclusion==\"success\" and .event==\"$event\")] | length"
   )"

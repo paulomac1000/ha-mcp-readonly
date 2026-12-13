@@ -174,41 +174,42 @@ Automatic pull-request full gates remain enabled while newly introduced workflow
 ### Exact final-revision validation
 
 A release tag may only be created after every mandatory workflow has a
-successful conclusion for the exact commit that will be tagged. Pull-request
-runs prove the PR head, not the squash-merge commit, so after merging:
+successful conclusion for the exact commit that will be tagged, and only the
+authoritative trigger counts: `ci.yml`, `ai-skills-policy.yml` and
+`semgrep.yml` must be the push run (a manual `ci.yml` dispatch without
+`full=true` skips tests, wheel and containers), while Official MCP client,
+Full pre-commit and Migration evidence are the dispatched runs.
+
+Run the fail-closed admission entrypoint — it performs the fetch, the exact-SHA
+comparison, the dispatch and the bounded gate verification, and stops at the
+first failure:
 
 ```bash
-EXPECTED_SHA=<reviewed squash-merge commit>
-if ! git fetch origin main --tags; then
-  echo "git fetch failed; refusing to resolve the release SHA from a stale ref" >&2
-  exit 1
-fi
-MAIN_SHA=$(git rev-parse origin/main)
-if [ "$MAIN_SHA" != "$EXPECTED_SHA" ]; then
-  echo "origin/main moved to $MAIN_SHA; re-evaluate the candidate before tagging" >&2
-  exit 1
-fi
-
-# Dispatch the pull-request-only gates against main.
-scripts/verify_release_gates.sh "$MAIN_SHA" --dispatch
-# Wait for those runs to finish, then require a successful exact-SHA run for
-# every mandatory workflow: CI, AI Skills policy, Semgrep Security Scan,
-# Official MCP client, Full pre-commit and Migration evidence.
-scripts/verify_release_gates.sh "$MAIN_SHA"
-
-git tag vX.Y.Z "$MAIN_SHA"
-git push origin vX.Y.Z
+export EXPECTED_SHA=<reviewed squash-merge commit>
+scripts/release_admission.sh \
+  && git tag vX.Y.Z "$EXPECTED_SHA" \
+  && git push origin vX.Y.Z
 ```
 
-`scripts/verify_release_gates.sh` fails when any mandatory workflow lacks a
-successful run whose `headSha` is exactly the candidate commit *and* whose
-trigger is authoritative: `ci.yml`, `ai-skills-policy.yml` and `semgrep.yml`
-must be the push run (a manual `ci.yml` dispatch without `full=true` skips
-tests, wheel and containers), while Official MCP client, Full pre-commit and
-Migration evidence must be the dispatched runs. Never tag a
-newer, unreviewed revision merely because `origin/main` advanced: re-run the
-gate verification for the intended revision or re-evaluate the candidate.
+The `&&` chain is mandatory: when admission fails, the tag and push commands
+must never run, even in a shell without `set -e`.
 
-The publish workflow then re-validates the tagged revision, builds one
-multi-platform candidate into quarantine, smoke-tests its exact digest on amd64
-and arm64, and promotes only that digest.
+If `origin/main` moved away from the reviewed revision, admission fails and the
+candidate must be re-evaluated — never tag a newer, unreviewed revision.
+
+Conditional local-equivalence fallback: when GitHub Actions execution is
+blocked by a confirmed quota or billing restriction, the maintainer may run the
+six validation lanes locally (same commands, pinned tools, per-lane verdicts)
+and admit with:
+
+```bash
+HMR_LOCAL_FALLBACK=brief-2026-12-13 \
+RELEASE_ADMISSION_LOCAL_EVIDENCE=<dir>/local-equivalence.json \
+scripts/release_admission.sh
+```
+
+The evidence manifest must map all six lanes to `LOCAL_EQUIVALENT_PASS`, bind
+`revision` to the exact admitted commit, and carry the quota diagnosis and the
+authorizing decision id; otherwise admission fails closed. Hosted validation remains the default path. The publish workflow
+then re-validates the tagged revision in quarantine, smoke-tests its exact
+digest on amd64 and arm64, and promotes only that digest.

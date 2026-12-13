@@ -23,9 +23,11 @@ from .conftest import (
     REST_API_URL,
     REST_AUTH_CONFIGURED,
     REST_HEADERS,
+    _call,
+    _missing_required_arguments,
     _server_running,
     discover_live_context,
-    is_identifier,
+    tool_result_ok,
 )
 
 pytestmark = pytest.mark.skipif(
@@ -50,7 +52,34 @@ def _list_tools():
 # Marked xfail because the tool logic is correct but HA state / logs /
 # history API is not in the expected condition.
 # ---------------------------------------------------------------------------
-_TOOLS_ENV_FAIL: dict[str, str] = {}
+def _detect_environment_expected_failures() -> dict[str, str]:
+    """Probe tools whose failure is environment-conditional, once per session.
+
+    A strict xfail mark is attached only when the tool's actual response
+    matches the recorded condition; unrelated failures stay failures and a
+    healthy deployment passes.
+    """
+    marks: dict[str, str] = {}
+    try:
+        recent = _call("get_recent_state_changes", hours=1)
+    except Exception:
+        recent = None
+    if isinstance(recent, dict) and recent.get("success") is False:
+        detail = str(recent.get("error", ""))[:200]
+        if "history" in detail and "400" in detail:
+            marks["get_recent_state_changes"] = (
+                f"This Home Assistant instance rejects unfiltered history queries: {detail}"
+            )
+    try:
+        startup = _call("get_startup_errors")
+    except Exception:
+        startup = None
+    if isinstance(startup, dict) and startup.get("success") is False:
+        detail = str(startup.get("error", ""))[:200]
+        if "startup marker" in detail:
+            marks["get_startup_errors"] = f"No startup marker in this environment: {detail}"
+    return marks
+
 
 # ---------------------------------------------------------------------------
 # Tools whose parameters require an entity/device that only exists on
@@ -249,6 +278,16 @@ def _missing_prereq_reasons(context: dict) -> dict:
     return missing
 
 
+def _apply_discovered_entity(params_map: dict, context: dict) -> None:
+    """Replace placeholder entity ids with the discovered registry entity."""
+    entity_id = context.get("entity_id")
+    if not entity_id:
+        return
+    for params in params_map.values():
+        if isinstance(params, dict) and params.get("entity_id") == "sun.sun":
+            params["entity_id"] = entity_id
+
+
 def _add_required_drivers(params_map: dict, context: dict) -> None:
     """Add drivers for tools whose required arguments need live identifiers."""
     trace_domain = context.get("trace_domain")
@@ -260,24 +299,14 @@ def _add_required_drivers(params_map: dict, context: dict) -> None:
             "hours": 168,
             "limit": 5,
         }
-    automation_ref = context.get("automation_id")
-    if is_identifier(automation_ref):
-        # Readiness resolves identifiers, not human-readable aliases.
+    automation_ref = context.get("automation_owner_id")
+    if automation_ref:
+        # Readiness resolves genuine identifiers, not human-readable aliases.
         params_map["get_deployment_readiness"] = {
             "automation_id": automation_ref,
             "hours": 168,
             "baseline_hours": 168,
         }
-
-
-def _missing_required_arguments(tool: dict, params: dict | None) -> list[str]:
-    """Return required argument names that no driver supplies."""
-    schema = tool.get("parameters") or {}
-    required = schema.get("required") if isinstance(schema, dict) else None
-    if not isinstance(required, list):
-        return []
-    provided = params if isinstance(params, dict) else {}
-    return [str(name) for name in required if provided.get(name) in (None, "")]
 
 
 def _load_tool_cases():
@@ -286,7 +315,9 @@ def _load_tool_cases():
     context = discover_live_context()
     params_map = _discover_params(context)
     _add_required_drivers(params_map, context)
+    _apply_discovered_entity(params_map, context)
     missing_reasons = _missing_prereq_reasons(context)
+    environment_failures = _detect_environment_expected_failures()
 
     cases = []
     for t in tools:
@@ -305,7 +336,7 @@ def _load_tool_cases():
                     ),
                 )
             )
-        reason = _TOOLS_ENV_FAIL.get(name)
+        reason = environment_failures.get(name)
         if reason:
             marks.append(pytest.mark.xfail(strict=True, reason=reason))
         missing_reason = missing_reasons.get(name)
@@ -343,6 +374,5 @@ def test_tool_smoke(tool_name, params):
     assert resp.status_code == 200, f"{tool_name}: HTTP {resp.status_code} {resp.text[:200]}"
 
     data = resp.json()
-    assert data.get("success") is True, (
-        f"{tool_name}: success=False, error={data.get('error', 'N/A')[:200]}"
-    )
+    ok, reason = tool_result_ok(tool_name, data)
+    assert ok, reason
