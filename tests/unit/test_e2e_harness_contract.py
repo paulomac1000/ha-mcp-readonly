@@ -5,7 +5,7 @@ when the nested operation failed; the harness must accept only a genuinely
 successful operation.
 """
 
-from tests.e2e.conftest import tool_result_ok
+from tests.e2e.harness import tool_result_ok
 
 
 def test_http_and_operation_success_is_accepted() -> None:
