@@ -52,16 +52,19 @@ def _list_tools():
 # Marked xfail because the tool logic is correct but HA state / logs /
 # history API is not in the expected condition.
 # ---------------------------------------------------------------------------
-def _detect_environment_expected_failures() -> dict[str, str]:
+def _detect_environment_expected_failures(params_map: dict) -> dict[str, str]:
     """Probe tools whose failure is environment-conditional, once per session.
 
-    A strict xfail mark is attached only when the tool's actual response
-    matches the recorded condition; unrelated failures stay failures and a
-    healthy deployment passes.
+    Each probe sends exactly the body the smoke case will send, so schema
+    rejections cannot mask the recorded condition. A strict xfail mark is
+    attached only when the actual response matches the recorded condition;
+    unrelated failures stay failures and a healthy deployment passes.
     """
     marks: dict[str, str] = {}
+    probe_body = params_map.get("get_recent_state_changes")
+    body = probe_body if isinstance(probe_body, dict) else {}
     try:
-        recent = _call("get_recent_state_changes", hours=1)
+        recent = _call("get_recent_state_changes", **body)
     except Exception:
         recent = None
     if isinstance(recent, dict) and recent.get("success") is False:
@@ -317,7 +320,7 @@ def _load_tool_cases():
     _add_required_drivers(params_map, context)
     _apply_discovered_entity(params_map, context)
     missing_reasons = _missing_prereq_reasons(context)
-    environment_failures = _detect_environment_expected_failures()
+    environment_failures = _detect_environment_expected_failures(params_map)
 
     cases = []
     for t in tools:
