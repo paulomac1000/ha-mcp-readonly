@@ -170,3 +170,27 @@ Automatic pull-request full gates remain enabled while newly introduced workflow
 - [ ] No hardcoded credentials
 - [ ] `.env.example` updated
 - [ ] `CHANGELOG.md` updated
+
+### Exact final-revision validation
+
+A release tag may only be created after every required gate has run on the exact
+commit that will be tagged. Pull-request runs prove the PR head, not the
+squash-merge commit, so after merging:
+
+```bash
+MAIN_SHA=$(git rev-parse origin/main)
+git fetch origin --tags
+for workflow in official-client.yml precommit.yml migration-evidence.yml; do
+  gh workflow run "$workflow" --ref main
+done
+# For every dispatched run, confirm the recorded commit before tagging:
+#   gh run view <run-id> --json headSha,status,conclusion
+#   headSha must equal MAIN_SHA and conclusion must be "success".
+git tag vX.Y.Z "$MAIN_SHA"
+git push origin vX.Y.Z
+```
+
+`ci.yml`, `ai-skills-policy.yml` and the Semgrep workflows already run on every
+push to `main`. The publish workflow then re-validates the tagged revision,
+builds one multi-platform candidate into quarantine, smoke-tests its exact
+digest on amd64 and arm64, and promotes only that digest.

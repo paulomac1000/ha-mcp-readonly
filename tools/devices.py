@@ -673,7 +673,9 @@ def register_device_tools(mcp, config_path: str, ha_url: str, ha_token: str) -> 
 
     @mcp.tool()
     async def get_devices_by_area(area_id: str) -> str:
-        """[READ] Fetches all devices in a given area.
+        """[READ] Fetches all devices in a given area from the local registry copy.
+        Reads the Home Assistant `.storage` device registry; it requires
+        HA_CONFIG_PATH and is not a live WebSocket read.
 
         Args:
             area_id: Area id (e.g. "living_room", "office")

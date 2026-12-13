@@ -14,6 +14,16 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+### Fixed
+
+- Registry WebSocket reads now inherit the original invocation deadline: the session budget is bounded by the remaining invocation budget and the absolute deadline is handed to the transport, so a timed-out call can no longer retain a worker and concurrency permit after the caller has gone.
+- The three registry tools share one source-state contract. Unreadable or undecodable registries fail closed for devices and areas as they already did for entities; an absent source is reported as `_meta.source_state="missing"` with `complete=false` instead of an empty registry; every result carries `source_state` (`complete`, `partial`, `empty`, `missing`) and `complete`.
+- Registry records without an authoritative identity (`entity_id`, device `id`, area `area_id`/`id`) are rejected and counted in `_meta.skipped_entries`; a response whose every record is unusable fails closed instead of returning a successful empty page.
+- Registry transport failures now return a typed error (`code`, fixed message, and `remote_code` where applicable) instead of raw transport text, so a credential leaked into an exception message can never reach the model-visible response.
+- The integration registry metadata test validates completeness and continuation semantics for complete, partial and out-of-range pages instead of requiring `truncated=true`.
+- Registry unit tests derive names from the shared fixtures and no longer create temporary directories for mocked storage reads.
+
 ## [2.6.0] - 2026-12-12
 ### Added
 

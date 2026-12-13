@@ -158,7 +158,9 @@ def register_area_tools(mcp: Any, config_path: str, ha_url: str, ha_token: str) 
 
     @mcp.tool()
     async def get_area_devices_summary(area_id: str) -> str:
-        """[READ] Summary of devices in an area.
+        """[READ] Summary of devices in an area from the local registry copy.
+        Reads the Home Assistant `.storage` registries (and `/api/states` for live
+        state); it requires HA_CONFIG_PATH and is not a WebSocket registry read.
 
         ~80% token savings vs get_area_overview() + get_device_registry().
 
