@@ -14,8 +14,10 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [2.6.5] - 2026-12-13
 ### Fixed
+
+- Version-metadata sync restored: v2.6.4 shipped with `version.py` still reporting 2.6.3 (the harness/admission follow-up cycle skipped the version bump). The published v2.6.4 artifact is otherwise exactly the code described in the entries below.
 
 - The E2E smoke harness validates the complete REST tool envelope, including the nested operation result: the adapter answers HTTP 200 with an outer `success: true` even when the operation itself failed (for example `TRACE_MALFORMED`), so positive-path acceptance can no longer accept a failed tool result.
 - The release admission procedure is fail-closed end to end: `scripts/release_admission.sh` performs the fetch, exact-SHA comparison, dispatch and bounded gate verification under `set -euo pipefail` and only then permits tag creation; the documented sequence chains admission, tag and push so a failed admission stops them even without `set -e`.
