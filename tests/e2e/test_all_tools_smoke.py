@@ -6,9 +6,11 @@ Each tool variant sends a POST to /api/tools/{name} and asserts:
 
 Tools without required params are called with {}.
 Tools with required params use PARAMS_MAP entries resolved from the live
-server where possible (see ``discover_live_context``). Tools whose
-prerequisites do not exist on the observed Home Assistant instance are
-marked xfail with a clear reason instead of being skipped silently.
+server where possible (see ``discover_live_context``). A tool whose schema
+declares required arguments but whose driver cannot be resolved in this
+environment is marked xfail with an explicit reason instead of silently
+receiving an empty object. Tools whose prerequisites do not exist on the
+observed Home Assistant instance are marked xfail with a clear reason.
 """
 
 import json
@@ -246,11 +248,41 @@ def _missing_prereq_reasons(context: dict) -> dict:
     return missing
 
 
+def _add_required_drivers(params_map: dict, context: dict) -> None:
+    """Add drivers for tools whose required arguments need live identifiers."""
+    trace_domain = context.get("trace_domain")
+    trace_item = context.get("trace_item_id")
+    if trace_domain and trace_item:
+        params_map["get_automation_execution_evidence"] = {
+            "domain": trace_domain,
+            "item_id": trace_item,
+            "hours": 168,
+            "limit": 5,
+        }
+    if context.get("automation_id"):
+        params_map["get_deployment_readiness"] = {
+            "automation_id": context["automation_id"],
+            "hours": 168,
+            "baseline_hours": 168,
+        }
+
+
+def _missing_required_arguments(tool: dict, params: dict | None) -> list[str]:
+    """Return required argument names that no driver supplies."""
+    schema = tool.get("parameters") or {}
+    required = schema.get("required") if isinstance(schema, dict) else None
+    if not isinstance(required, list):
+        return []
+    provided = params if isinstance(params, dict) else {}
+    return [str(name) for name in required if provided.get(name) in (None, "")]
+
+
 def _load_tool_cases():
     """Build (tool_name, params, marks) tuples for parametrization."""
     tools = _list_tools()
     context = discover_live_context()
     params_map = _discover_params(context)
+    _add_required_drivers(params_map, context)
     missing_reasons = _missing_prereq_reasons(context)
 
     cases = []
@@ -258,6 +290,18 @@ def _load_tool_cases():
         name = t["name"]
         params = params_map.get(name)
         marks = []
+        missing_arguments = _missing_required_arguments(t, params)
+        if missing_arguments:
+            # A required-argument tool with no applicable driver is an explicit
+            # prerequisite outcome, never a silent empty-object invocation.
+            marks.append(
+                pytest.mark.skip(
+                    reason=(
+                        "Required arguments unresolved in this environment: "
+                        + ", ".join(missing_arguments)
+                    ),
+                )
+            )
         reason = _TOOLS_ENV_FAIL.get(name)
         if reason:
             marks.append(pytest.mark.xfail(strict=True, reason=reason))

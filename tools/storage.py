@@ -583,6 +583,28 @@ _TRANSPORT_ERROR_MESSAGES = {
     "TRANSPORT_ERROR": "Home Assistant WebSocket request failed",
 }
 
+# Upstream error codes are data, not authority. Only codes Home Assistant is
+# known to emit may be forwarded; anything else is dropped so free-form or
+# credential-like upstream text cannot reach the model-visible response.
+_KNOWN_REMOTE_ERROR_CODES = frozenset(
+    {
+        "unauthorized",
+        "unknown_command",
+        "invalid_format",
+        "not_found",
+        "invalid_id",
+        "home_assistant_error",
+        "unknown_error",
+    }
+)
+
+
+def _safe_remote_code(value: object) -> str | None:
+    """Return a recognized upstream error code, or None for anything else."""
+    if isinstance(value, str) and value in _KNOWN_REMOTE_ERROR_CODES:
+        return value
+    return None
+
 
 def _registry_failure(exc: Exception) -> str:
     """Build a registry tool failure response without echoing raw transport text.
@@ -605,29 +627,40 @@ def _registry_failure(exc: Exception) -> str:
             ),
             "retryable": False,
         }
-        remote_code = getattr(exc, "remote_code", None)
-        if isinstance(remote_code, str) and remote_code:
+        remote_code = _safe_remote_code(getattr(exc, "remote_code", None))
+        if remote_code is not None:
             error["remote_code"] = remote_code
         return _error_response(error)
     return _error_response(str(exc))
 
 
+def _usable_identity(value: object) -> bool:
+    """Return whether a value is a non-blank string identifier."""
+    return isinstance(value, str) and bool(value.strip())
+
+
 def _entity_has_identity(record: dict[str, Any]) -> bool:
     """Return whether the record carries a usable entity identity."""
-    value = record.get("entity_id")
-    return isinstance(value, str) and bool(value)
+    return _usable_identity(record.get("entity_id"))
 
 
 def _device_has_identity(record: dict[str, Any]) -> bool:
     """Return whether the record carries a usable device identity."""
-    value = record.get("id")
-    return isinstance(value, str) and bool(value)
+    return _usable_identity(record.get("id"))
+
+
+def _area_identity(record: dict[str, Any]) -> str | None:
+    """Return the first usable area identifier without rewriting it."""
+    for key in ("area_id", "id"):
+        value = record.get(key)
+        if _usable_identity(value):
+            return value
+    return None
 
 
 def _area_has_identity(record: dict[str, Any]) -> bool:
     """Return whether the record carries a usable area identity."""
-    value = record.get("area_id") or record.get("id")
-    return isinstance(value, str) and bool(value)
+    return _area_identity(record) is not None
 
 
 def _registry_source_state(*, present: bool, raw_count: int, skipped: int) -> str:
@@ -780,7 +813,7 @@ def _simplify_area_record(record: dict[str, Any]) -> dict[str, Any]:
     ``id`` because dependent tools consume that field.
     """
     return {
-        "id": record.get("area_id") or record.get("id"),
+        "id": _area_identity(record),
         "name": record.get("name"),
         "aliases": record.get("aliases", []),
         "icon": record.get("icon"),

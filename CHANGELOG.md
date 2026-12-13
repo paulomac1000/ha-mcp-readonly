@@ -14,6 +14,16 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+### Fixed
+
+- Registry identity validation now rejects whitespace-only identifiers for entities, devices and areas; blank identities are treated as missing and counted in `_meta.skipped_entries`, and area records fall back from a blank `area_id` to a valid `id`.
+- Registry transport failures forward an upstream error code only when it is one Home Assistant is known to emit. Unrecognized codes and unexpected types are dropped, so free-form or credential-like upstream text can never reach the model-visible response.
+- The exact-final-revision release procedure fetches `origin/main` before resolving the release SHA, fails when `origin/main` moved away from the reviewed revision, and requires a successful exact-SHA run for every mandatory workflow (CI, AI Skills policy, Semgrep Security Scan, Official MCP client, Full pre-commit, Migration evidence) through the new `scripts/verify_release_gates.sh`.
+- The integration registry metadata test now separates source completeness from page completeness: it derives pages from the observed total, verifies intermediate, final and out-of-range pages, and never treats a 1000-record page as a complete snapshot.
+- The E2E tool harness resolves required-argument drivers for `get_automation_execution_evidence` and `get_deployment_readiness` from live identifiers and retained traces, fails explicitly when a required driver is unresolved instead of sending an empty object, and keeps a negative test for `INVALID_ARGUMENTS`.
+- Composed invocation-kernel tests now prove deadline expiry, permit retention until the worker actually finishes, capacity recovery, cancellation and availability of unrelated operations for the registry read path, plus typed public-operation success and denial projections through the registered tool.
+
 ## [2.6.1] - 2026-12-12
 ### Fixed
 

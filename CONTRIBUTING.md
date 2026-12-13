@@ -173,24 +173,35 @@ Automatic pull-request full gates remain enabled while newly introduced workflow
 
 ### Exact final-revision validation
 
-A release tag may only be created after every required gate has run on the exact
-commit that will be tagged. Pull-request runs prove the PR head, not the
-squash-merge commit, so after merging:
+A release tag may only be created after every mandatory workflow has a
+successful conclusion for the exact commit that will be tagged. Pull-request
+runs prove the PR head, not the squash-merge commit, so after merging:
 
 ```bash
+EXPECTED_SHA=<reviewed squash-merge commit>
+git fetch origin main --tags
 MAIN_SHA=$(git rev-parse origin/main)
-git fetch origin --tags
-for workflow in official-client.yml precommit.yml migration-evidence.yml; do
-  gh workflow run "$workflow" --ref main
-done
-# For every dispatched run, confirm the recorded commit before tagging:
-#   gh run view <run-id> --json headSha,status,conclusion
-#   headSha must equal MAIN_SHA and conclusion must be "success".
+if [ "$MAIN_SHA" != "$EXPECTED_SHA" ]; then
+  echo "origin/main moved to $MAIN_SHA; re-evaluate the candidate before tagging" >&2
+  exit 1
+fi
+
+# Dispatch the pull-request-only gates against main.
+scripts/verify_release_gates.sh "$MAIN_SHA" --dispatch
+# Wait for those runs to finish, then require a successful exact-SHA run for
+# every mandatory workflow: CI, AI Skills policy, Semgrep Security Scan,
+# Official MCP client, Full pre-commit and Migration evidence.
+scripts/verify_release_gates.sh "$MAIN_SHA"
+
 git tag vX.Y.Z "$MAIN_SHA"
 git push origin vX.Y.Z
 ```
 
-`ci.yml`, `ai-skills-policy.yml` and the Semgrep workflows already run on every
-push to `main`. The publish workflow then re-validates the tagged revision,
-builds one multi-platform candidate into quarantine, smoke-tests its exact
-digest on amd64 and arm64, and promotes only that digest.
+`scripts/verify_release_gates.sh` fails when any mandatory workflow lacks a
+successful run whose `headSha` is exactly the candidate commit. Never tag a
+newer, unreviewed revision merely because `origin/main` advanced: re-run the
+gate verification for the intended revision or re-evaluate the candidate.
+
+The publish workflow then re-validates the tagged revision, builds one
+multi-platform candidate into quarantine, smoke-tests its exact digest on amd64
+and arm64, and promotes only that digest.

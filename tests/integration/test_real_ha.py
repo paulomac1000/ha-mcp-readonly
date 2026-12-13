@@ -1121,28 +1121,57 @@ class TestPaginatedRegistries:
             assert len(overlap) == 0, f"Pages overlap: {overlap}"
 
     def test_get_entity_registry_meta(self, real_mcp):
-        """Verify completeness and continuation semantics for registry pages."""
-        data = json.loads(real_mcp.call_tool("get_entity_registry", limit=5))
-        assert data["success"] is True
-        meta = data["_meta"]
-        returned = data["returned_entities"]
-        assert meta["truncated"] == (meta["total_count"] > returned)
+        """Separate source completeness from pagination completeness."""
+        first = json.loads(real_mcp.call_tool("get_entity_registry", limit=5))
+        assert first["success"] is True
+        meta = first["_meta"]
+        total = meta["total_count"]
+        returned = first["returned_entities"]
+
+        # Source completeness describes the observed snapshot, not this page.
+        assert meta["complete"] == (meta["source_state"] in {"complete", "empty"})
+        assert meta["truncated"] == (total > returned)
         assert meta["has_more"] == meta["truncated"]
         assert meta["next_offset"] == (returned if meta["has_more"] else None)
-        assert meta["total_count"] >= returned
 
-        # A limit covering the whole registry must produce a complete page.
-        full = json.loads(real_mcp.call_tool("get_entity_registry", limit=1000))
-        full_meta = full["_meta"]
-        assert full_meta["truncated"] == (full_meta["total_count"] > full["returned_entities"])
-        assert full_meta["complete"] is True
+        if total == 0:
+            assert meta["source_state"] == "empty"
+            assert meta["has_more"] is False
+            return
 
-        # An offset beyond the registry yields an empty terminal page.
-        empty = json.loads(real_mcp.call_tool("get_entity_registry", limit=5, offset=1_000_000))
-        assert empty["success"] is True
-        assert empty["returned_entities"] == 0
-        assert empty["_meta"]["has_more"] is False
-        assert empty["_meta"]["next_offset"] is None
+        # A page is complete only when the requested limit covers the snapshot.
+        page_limit = min(total, 1000)
+        full = json.loads(real_mcp.call_tool("get_entity_registry", limit=page_limit))
+        assert full["returned_entities"] == page_limit
+        if total <= page_limit:
+            assert full["_meta"]["has_more"] is False
+            assert full["_meta"]["next_offset"] is None
+        else:
+            assert full["_meta"]["has_more"] is True
+            assert full["_meta"]["next_offset"] == page_limit
+        # Pagination never changes the source completeness verdict.
+        assert full["_meta"]["complete"] == meta["complete"]
+
+        # Intermediate page: paginates while the source stays complete.
+        mid_offset = max(0, total // 2 - 1)
+        mid = json.loads(real_mcp.call_tool("get_entity_registry", limit=2, offset=mid_offset))
+        assert mid["_meta"]["total_count"] == total
+        assert mid["_meta"]["complete"] == meta["complete"]
+        assert mid["_meta"]["has_more"] == (mid_offset + mid["returned_entities"] < total)
+
+        # Final page: no continuation even when the limit is not exhausted.
+        last_offset = max(0, total - 5)
+        last = json.loads(real_mcp.call_tool("get_entity_registry", limit=5, offset=last_offset))
+        assert last["_meta"]["has_more"] is False
+        assert last["_meta"]["next_offset"] is None
+
+        # Out-of-range page: empty terminal page, source unchanged.
+        beyond = json.loads(
+            real_mcp.call_tool("get_entity_registry", limit=5, offset=total + 1_000_000)
+        )
+        assert beyond["returned_entities"] == 0
+        assert beyond["_meta"]["has_more"] is False
+        assert beyond["_meta"]["complete"] == meta["complete"]
 
     # --- get_device_registry ---
 
