@@ -5,13 +5,13 @@ tests drive discovery with synthetic responders and never touch deployment
 configuration or the network.
 """
 
+import time
 from contextlib import contextmanager
 
 import pytest
 
 from tests.e2e import harness
 from tests.e2e.harness import (
-    _TRACE_DISCOVERY_BUDGET,
     _missing_required_arguments,
     discover_trace_owner,
     is_identifier,
@@ -112,7 +112,7 @@ class TestCandidateSelection:
         assert is_identifier("Morning lights") is False
         assert is_identifier("qual53_on") is True
 
-    def test_discovery_budget_is_bounded(self) -> None:
+    def test_discovery_deadline_exhaustion_is_not_absence(self) -> None:
         _reset_cache()
         automations = [{"id": f"owner_{index}"} for index in range(20)]
         absence = {"success": False, "error": {"code": "TRACE_NOT_RETAINED", "message": "n"}}
@@ -122,6 +122,7 @@ class TestCandidateSelection:
                 return {"success": True, "automations": automations}
             if name == "list_scripts":
                 return {"success": True, "scripts": []}
+            time.sleep(0.02)  # each probe outlasts the injected deadline
             return absence
 
         reads: list[str] = []
@@ -130,10 +131,10 @@ class TestCandidateSelection:
             reads.append(name)
             return fake_call(name, **params)
 
-        with pytest.raises(harness.TraceDiscoveryIncomplete, match="budget exhausted"):
-            discover_trace_owner(counting_call)
+        with pytest.raises(harness.TraceDiscoveryIncomplete, match="deadline exhausted"):
+            discover_trace_owner(counting_call, deadline_s=0.01)
         evidence_reads = sum(1 for name in reads if name == "get_automation_execution_evidence")
-        assert evidence_reads <= _TRACE_DISCOVERY_BUDGET
+        assert evidence_reads >= 1  # deadline-bounded, count is time-dependent
 
 
 class TestTraceResultSemantics:
