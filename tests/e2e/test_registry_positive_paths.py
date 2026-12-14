@@ -134,13 +134,14 @@ def test_get_recent_state_changes_unfiltered_invocation_classified() -> None:
 
     Healthy HA instances that accept unfiltered history return a successful
     result; instances whose history API requires filter_entity_id fail with
-    the recorded identity, and the strict same-parameters differential probe
-    (the only varying variable is the entity filter) confirms the recorded
-    restriction. Unrelated 400s, authentication, transport, timeout and
-    malformed failures remain failures.
+    the recorded identity, and the restriction is confirmed only with
+    qualified upstream environment evidence (the deployment's history API
+    names the missing filter_entity_id) plus a structurally valid filtered
+    probe. Unrelated 400s, authentication, transport, timeout and malformed
+    failures remain failures.
     """
-    from .conftest import _call
-    from .harness import classify_unfiltered_history_rejection
+    from .conftest import HA_TOKEN, HA_URL, _call
+    from .harness import classify_unfiltered_history_rejection, qualify_history_environment_contract
 
     data = _call("get_recent_state_changes")
 
@@ -148,7 +149,10 @@ def test_get_recent_state_changes_unfiltered_invocation_classified() -> None:
         # This deployment's HA accepts unfiltered history: valid outcome.
         assert isinstance(data.get("changes") or data.get("states") or [], list)
         return
-    classified, why = classify_unfiltered_history_rejection(data, _call, _CONTEXT.get("entity_id"))
+    upstream_reason = qualify_history_environment_contract(HA_URL, HA_TOKEN)
+    classified, why = classify_unfiltered_history_rejection(
+        data, _call, _CONTEXT.get("entity_id"), upstream_reason=upstream_reason
+    )
     assert classified, (
         "unrelated failure surfaced for unfiltered history: "
         f"{str(data.get('error', ''))[:200]} ({why})"
@@ -188,4 +192,6 @@ def test_get_startup_errors_semantic_contract() -> None:
             assert errors == []
         return
     detail = str(data.get("error", ""))
-    assert "startup marker" in detail, f"unrelated failure surfaced for startup errors: {detail}"
+    assert "Could not find startup marker in logs" in detail, (
+        f"unrelated failure surfaced for startup errors: {detail}"
+    )

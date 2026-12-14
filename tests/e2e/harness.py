@@ -73,7 +73,9 @@ def _missing_required_arguments(tool: dict, params: dict | None) -> list[str]:
     return [str(name) for name in required if provided.get(name) in (None, "")]
 
 
-def _listing(_call: CallFn, name: str, list_key: str) -> tuple[list[dict[str, Any]], str | None]:
+def _listing(
+    _call: CallFn, name: str, list_key: str, **extra: Any
+) -> tuple[list[dict[str, Any]], str | None]:
     """Read one listing, separating valid emptiness from a failed call.
 
     Returns:
@@ -81,7 +83,7 @@ def _listing(_call: CallFn, name: str, list_key: str) -> tuple[list[dict[str, An
         ``((), reason)`` when the call itself failed.
     """
     try:
-        payload = _call(name)
+        payload = _call(name, **extra)
     except Exception as exc:
         return [], f"{name} failed: {type(exc).__name__}"
     if not isinstance(payload, dict) or payload.get("success") is not True:
@@ -101,27 +103,126 @@ def reset_trace_cache() -> None:
     _TRACE_CACHE.clear()
 
 
+_HISTORY_ENV_CACHE: dict[str, str | None] = {}
+
+
+def reset_history_environment_cache() -> None:
+    """Clear the qualified history environment contract (unit-test isolation)."""
+    _HISTORY_ENV_CACHE.clear()
+
+
+def qualify_history_environment_contract(ha_url: str, ha_token: str) -> str | None:
+    """Independently qualify the deployment's history filter contract.
+
+    Performs two bounded direct Home Assistant REST reads (never through the
+    product tool, never logging tokens or raw bodies): an unfiltered history
+    read that must fail with HTTP 400 and a body naming ``filter_entity_id``,
+    and a filtered history read that must succeed. When both hold, the
+    bounded upstream reason is returned as the qualified environment
+    capability evidence; otherwise ``None`` means the restriction cause is
+    not established and must not be claimed.
+
+    Args:
+        ha_url: Home Assistant base URL.
+        ha_token: Home Assistant access token.
+
+    Returns:
+        The bounded upstream reason naming the missing filter, or None.
+    """
+    if "reason" in _HISTORY_ENV_CACHE:
+        return _HISTORY_ENV_CACHE["reason"]
+    reason: str | None = None
+    if ha_url and ha_token:
+        import requests
+
+        headers = {"Authorization": f"Bearer {ha_token}"}
+        try:
+            unfiltered = requests.get(
+                f"{ha_url.rstrip('/')}/api/history/period/2026-01-01T00:00:00.000Z",
+                headers=headers,
+                timeout=30,
+            )
+            filtered_ok = (
+                requests.get(
+                    f"{ha_url.rstrip('/')}/api/history/period/2026-01-01T00:00:00.000Z"
+                    "?filter_entity_id=sun.sun",
+                    headers=headers,
+                    timeout=30,
+                ).status_code
+                == 200
+            )
+        except requests.RequestException:
+            unfiltered = None
+            filtered_ok = False
+        if unfiltered is not None and unfiltered.status_code == 400 and filtered_ok:
+            try:
+                message = str(unfiltered.json().get("message", ""))
+            except ValueError:
+                message = ""
+            if "filter_entity_id" in message:
+                reason = message.strip()[:120]
+    _HISTORY_ENV_CACHE["reason"] = reason
+    return reason
+
+
+def _filtered_probe_is_structurally_valid(data: object, entity: str) -> bool:
+    """Check that a filtered probe returned the real public history contract.
+
+    A bare ``success=True`` envelope is not sufficient: the probe must carry
+    the Recorder-sourced window, consistent totals, a change list whose every
+    entry belongs to the requested entity, and coherent emptiness semantics.
+    """
+    if not isinstance(data, dict) or data.get("success") is not True:
+        return False
+    for field in ("changes", "total_changes", "period_minutes", "requested_utc_window"):
+        if field not in data:
+            return False
+    changes = data["changes"]
+    if not isinstance(changes, list) or not isinstance(data["total_changes"], int):
+        return False
+    window = data["requested_utc_window"]
+    if not isinstance(window, dict) or window.get("source") != "HA_RECORDER_HISTORY_API":
+        return False
+    for change in changes:
+        if not isinstance(change, dict) or change.get("entity_id") != entity:
+            return False
+    if data["total_changes"] == 0:
+        return changes == []
+    return bool(changes)
+
+
 def classify_unfiltered_history_rejection(
     data: Mapping[str, Any],
     probe_call: CallFn,
     entity: str | None,
+    upstream_reason: str | None = None,
 ) -> tuple[bool, str]:
     """Distinguish the recorded missing-filter history restriction from any
     unrelated failure.
 
-    The unfiltered invocation shares every parameter with the filtered probe
-    except ``entity_ids``, so a strict differential applies: when the
-    unfiltered call fails with an HTTP 400 history error and the identical
-    call plus a single entity filter succeeds, the missing filter is the only
-    varying variable and the recorded restriction is confirmed. Authentication
-    failures, transport errors, timeouts, malformed responses and any other
-    failure shape are never classified as the recorded condition.
+    A differential probe alone cannot establish causation: an unrelated 400
+    followed by a successful filtered read would also pass it. The recorded
+    restriction is therefore confirmed only when ALL of the following hold:
+
+    1. The unfiltered invocation failed with the recorded history-400 shape.
+    2. Qualified environment capability evidence (``upstream_reason`` from
+       :func:`qualify_history_environment_contract`) names the missing
+       ``filter_entity_id`` as the upstream cause.
+    3. A bounded filtered probe with otherwise identical parameters returned
+       a structurally valid Recorder operation result for the requested
+       entity.
+
+    Authentication failures, transport errors, timeouts, malformed
+    responses, any other failure shape, and any missing evidence leg are
+    never classified as the recorded condition.
 
     Args:
-        data: Parsed response of the failed unfiltered invocation.
+        data: Parsed operation response of the failed unfiltered invocation.
         probe_call: Callable that performs the bounded filtered probe with
             otherwise identical parameters.
         entity: A state-confirmed entity id used for the probe, or None.
+        upstream_reason: Qualified upstream reason naming the missing filter,
+            or None when the cause has not been established.
 
     Returns:
         ``(True, reason)`` when the recorded restriction is confirmed,
@@ -130,15 +231,24 @@ def classify_unfiltered_history_rejection(
     detail = str(data.get("error", ""))
     if "Failed to fetch history" not in detail or "400" not in detail:
         return False, (f"failure shape is not the recorded history 400 rejection: {detail[:160]}")
+    if not upstream_reason or "filter_entity_id" not in upstream_reason:
+        return False, (
+            "upstream cause not established: no qualified environment evidence "
+            "names the missing filter_entity_id restriction"
+        )
     if not entity:
         return False, "no state-confirmed entity available to run the distinguishing probe"
     probe = probe_call("get_recent_state_changes", entity_ids=entity, minutes=10)
-    if not isinstance(probe, dict) or probe.get("success") is not True:
-        probe_detail = str(probe.get("error", ""))[:160] if isinstance(probe, dict) else "malformed"
-        return False, f"identical filtered probe also failed; unrelated breakdown: {probe_detail}"
+    if not _filtered_probe_is_structurally_valid(probe, entity):
+        return False, (
+            "filtered probe did not return a structurally valid Recorder "
+            "operation result for the requested entity"
+        )
     return True, (
-        "unfiltered history rejected with 400 while the identical filtered "
-        "request succeeded (missing-filter restriction confirmed)"
+        "unfiltered history rejected with 400; the deployment's history API "
+        f"names '{upstream_reason}' and the identical filtered request "
+        "returned a structurally valid Recorder result (missing-filter "
+        "restriction confirmed)"
     )
 
 
@@ -154,9 +264,11 @@ def discover_trace_owner(
     error codes, authorization failures and transport errors fail the discovery
     loudly instead of being reported as "no fixture". Candidate enumeration is
     bounded by one wall-clock discovery deadline that starts before the owner
-    listings and covers both listings and every evidence read; individual
-    request timeouts remain owned by the transport wrapper, and the harness
-    stops initiating reads once the budget is exhausted.
+    listings and covers both listings and every evidence read; remaining
+    time is checked before each listing and each read, and is passed to the
+    transport wrapper as ``_budget_s`` so a request cannot outlive the
+    applicable budget. The harness stops initiating reads once the budget is
+    exhausted.
 
     Args:
         _call: Callable that performs one authenticated tool call.
@@ -186,7 +298,16 @@ def discover_trace_owner(
     candidates: list[tuple[str, str]] = []
     listing_failures: list[str] = []
     for name, key in (("list_automations", "automations"), ("list_scripts", "scripts")):
-        items, failure = _listing(_call, name, key)
+        listing_remaining = discovery_deadline - time.monotonic()
+        if listing_remaining <= 0:
+            message = (
+                "trace discovery deadline exhausted before owner listing "
+                f"{name} (deadline {deadline_s}s)"
+            )
+            _TRACE_CACHE.clear()
+            _TRACE_CACHE.update({"kind": "incomplete", "message": message})
+            raise TraceDiscoveryIncomplete(message)
+        items, failure = _listing(_call, name, key, _budget_s=round(listing_remaining, 3))
         if failure:
             listing_failures.append(failure)
             continue
@@ -228,6 +349,7 @@ def discover_trace_owner(
                 item_id=item_id,
                 hours=168,
                 limit=1,
+                _budget_s=round(remaining, 3),
             )
         except Exception as exc:
             hard_failures.append(f"{domain}:{item_id}: transport={type(exc).__name__}")
