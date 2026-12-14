@@ -7,11 +7,12 @@ so unit tests can exercise the harness with synthetic responders.
 
 from __future__ import annotations
 
+import time
 from typing import Any
 
 CallFn = Any
 
-_TRACE_DISCOVERY_BUDGET = 10
+_TRACE_DISCOVERY_DEADLINE_S = 120.0
 _TRACE_CACHE: dict[str, Any] = {}
 
 ABSENCE_ERROR_CODES = {"TRACE_NOT_RETAINED"}
@@ -99,7 +100,9 @@ def reset_trace_cache() -> None:
     _TRACE_CACHE.clear()
 
 
-def discover_trace_owner(_call: CallFn) -> dict | None:
+def discover_trace_owner(
+    _call: CallFn, *, deadline_s: float = _TRACE_DISCOVERY_DEADLINE_S
+) -> dict | None:
     """Resolve an owner with retained execution traces, using real identifiers.
 
     The qualified fixture is cached for the process so repeated calls reuse the
@@ -147,24 +150,23 @@ def discover_trace_owner(_call: CallFn) -> dict | None:
             "trace discovery could not list owners: " + "; ".join(listing_failures)
         )
 
-    # Budget applies to evidence reads only: both listings are enumerated in
-    # full first, so budget exhaustion here means unchecked owners remain.
-    if len(candidates) > _TRACE_DISCOVERY_BUDGET:
-        message = (
-            f"trace discovery budget exhausted with unchecked candidates: "
-            f"{len(candidates)} owners exist, budget {_TRACE_DISCOVERY_BUDGET}"
-        )
-        _TRACE_CACHE.clear()
-        _TRACE_CACHE["error"] = message
-        raise TraceDiscoveryIncomplete(message)
-    candidates = candidates[:_TRACE_DISCOVERY_BUDGET]
     if not candidates:
         _TRACE_CACHE.clear()
         _TRACE_CACHE["owner"] = None
         return None
 
     hard_failures: list[str] = []
+    deadline = time.monotonic() + deadline_s
     for domain, item_id in candidates:
+        if time.monotonic() >= deadline:
+            message = (
+                "trace discovery deadline exhausted with unchecked candidates: "
+                f"{len(candidates)} owners exist, deadline "
+                f"{_TRACE_DISCOVERY_DEADLINE_S}s"
+            )
+            _TRACE_CACHE.clear()
+            _TRACE_CACHE["error"] = message
+            raise TraceDiscoveryIncomplete(message)
         try:
             data = _call(
                 "get_automation_execution_evidence",
