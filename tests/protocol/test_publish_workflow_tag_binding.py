@@ -1,11 +1,15 @@
 """Behavioral regressions for the publish workflow tag-version binding.
 
-The workflow step is rendered exactly as GitHub Actions would render it
-(YAML-parsed, ``run`` script extracted) and the version-binding block is
-executed with ``bash`` against inert synthetic release trees, so shell/data
-handling and real exit behavior are verified rather than only the embedded
-Python syntax. The release tag must reach the script as environment data and
-never as interpolated shell source.
+Protocol suite placement: this module executes the rendered release
+workflow's version-binding block with real ``bash`` and ``python3``
+processes against isolated synthetic release trees, so the shell/data
+handling and actual exit behavior are verified rather than only the
+embedded Python syntax. Real subprocess execution belongs here (matching
+``test_release_smoke_binding.py``), not in the dependency-isolated unit
+suite. The release tag must reach the script as environment data and never
+as interpolated shell source, and the subprocess environment carries only
+PATH/HOME plus the tag under test, so unrelated credentials are never
+exposed.
 """
 
 from __future__ import annotations
@@ -68,10 +72,17 @@ def _run_block(block: str, sandbox: Path, release_tag: str) -> subprocess.Comple
     script_path.write_text(block, encoding="utf-8")
     import os
 
+    # Minimal environment: the active interpreter stays selected through
+    # PATH, but unrelated credentials (HA tokens, registry secrets) from the
+    # calling session are never exposed to the subprocess.
     return subprocess.run(
         ["bash", script_path.name],
         cwd=sandbox,
-        env={**os.environ, "RELEASE_TAG": release_tag},
+        env={
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin:/usr/local/bin"),
+            "HOME": os.environ.get("HOME", "/tmp"),
+            "RELEASE_TAG": release_tag,
+        },
         capture_output=True,
         text=True,
         timeout=60,
