@@ -63,7 +63,7 @@ def _list_tools():
 # Environment-conditional tools: the recorded identity is the only accepted
 # nested-failure shape. Anything else stays a hard failure.
 _RECORDED_ENVIRONMENT_FAILURES: dict[str, str] = {
-    "get_recent_state_changes": "filter_entity_id",
+    "get_recent_state_changes": "Failed to fetch history: 400",
     "get_startup_errors": "startup marker",
 }
 
