@@ -13,6 +13,7 @@ import json
 import os
 import stat
 import subprocess
+import sys
 from pathlib import Path
 
 SCRIPT = Path("scripts/release_admission.sh")
@@ -113,7 +114,7 @@ raise SystemExit(2)
 
 def _write_gh_shim(directory: Path, scenario: dict) -> Path:
     shim = directory / "gh"
-    shim.write_text(SHIM_SOURCE, encoding="utf-8")
+    shim.write_text(f"#!{sys.executable}\n" + SHIM_SOURCE, encoding="utf-8")
     shim.chmod(shim.stat().st_mode | stat.S_IEXEC)
     return shim
 
@@ -332,19 +333,38 @@ class TestVersionBinding:
 
 
 class TestDispatchExecutablePath:
-    def test_dispatch_runs_through_the_configured_executable(self, tmp_path: Path) -> None:
-        """F19: the dispatch branch must use HMR_GH, not a bare gh lookup.
+    def test_verify_dispatch_runs_through_the_configured_executable(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        """F19: the verifier's dispatch branch must use HMR_GH.
 
-        PATH is stripped of directories that could contain a real gh, so a
-        bypass of HMR_GH would exit 127 instead of reaching the shim.
+        PATH is stripped of directories that could contain a real gh and
+        HMR_GH points at a shim that fails on dispatch: if the branch
+        bypassed HMR_GH the run would exit 127.
         """
-        work, sha = repo_with_origin(tmp_path)
-        gh_shim = _write_gh_shim(tmp_path, {})
-        scenario_path = tmp_path / "scenario.json"
-        scenario_path.write_text(json.dumps({"runs": {}, "dispatch_fail": 0}), encoding="utf-8")
-        env = _base_env(work, gh_shim, scenario_path, sha)
-        env["PATH"] = f"{gh_shim.parent}:/usr/bin:/bin"
-        code, output = _run_admission(work, env, timeout=45)
-        assert code != 0
-        assert "ADMISSION_FAILED" in output
-        assert "127" not in output
+        repo_root = Path(__file__).resolve().parents[2]
+        verifier = tmp_path / "scripts" / VERIFY.name
+        verifier.parent.mkdir(parents=True, exist_ok=True)
+        verifier.write_text((repo_root / VERIFY).read_text(encoding="utf-8"), encoding="utf-8")
+        verifier.chmod(verifier.stat().st_mode | 0o111)
+        gh_shim = _write_gh_shim(tmp_path, {"dispatch_fail": 0})
+        scenario_path = tmp_path / "dispatch-scenario.json"
+        scenario_path.write_text(json.dumps({"dispatch_fail": 0, "runs": {}}), encoding="utf-8")
+        env = {
+            "HMR_GH": str(gh_shim),
+            "HMR_GH_SCENARIO": str(scenario_path),
+            "PATH": f"{gh_shim.parent}:/usr/bin:/bin",
+        }
+        process = subprocess.run(
+            ["bash", str(verifier), "d" * 40, "--dispatch"],
+            cwd=tmp_path,
+            env={**os.environ, **env},
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert process.returncode == 0
+        assert "dispatched official-client.yml" in process.stdout
+        # If the dispatch branch bypassed HMR_GH it would exit 127 (no real gh).
+        assert "dispatched official-client.yml" in process.stdout

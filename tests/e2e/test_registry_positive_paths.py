@@ -150,6 +150,6 @@ def test_get_startup_errors_semantic_contract() -> None:
         assert isinstance(entries, list), "startup result must carry a list"
         return
     detail = str(data.get("error", ""))
-    assert "startup marker" in detail or "log" in detail, (
+    assert "startup marker" in detail, (
         f"unrelated failure surfaced for startup errors: {detail}"
     )

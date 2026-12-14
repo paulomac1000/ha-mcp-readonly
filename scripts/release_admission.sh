@@ -58,9 +58,19 @@ if [[ -n "$INTENDED_TAG" ]]; then
   [[ "$INTENDED_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] \
     || { echo "ADMISSION_FAILED: INTENDED_TAG must be vX.Y.Z, got: $INTENDED_TAG" >&2; exit 1; }
   intended_version="${INTENDED_TAG#v}"
-  if git rev-parse -q --verify "refs/tags/$INTENDED_TAG" >/dev/null \
-    || git ls-remote --exit-code --tags origin "refs/tags/$INTENDED_TAG" >/dev/null 2>&1; then
-    echo "ADMISSION_FAILED: tag $INTENDED_TAG already exists; release tags are immutable" >&2
+  if git rev-parse -q --verify "refs/tags/$INTENDED_TAG" >/dev/null; then
+    echo "ADMISSION_FAILED: tag $INTENDED_TAG already exists locally; release tags are immutable" >&2
+    exit 1
+  fi
+  lsremote_status=0
+  git ls-remote --exit-code --tags origin "refs/tags/$INTENDED_TAG" > /tmp/admission-lsremote.$$ 2>&1 || lsremote_status=$?
+  rm -f /tmp/admission-lsremote.$$
+  if [[ $lsremote_status -ne 0 && $lsremote_status -ne 2 ]]; then
+    echo "ADMISSION_FAILED: remote tag lookup failed (exit $lsremote_status); cannot establish tag absence" >&2
+    exit 1
+  fi
+  if [[ $lsremote_status -eq 0 ]]; then
+    echo "ADMISSION_FAILED: tag $INTENDED_TAG already exists on origin; release tags are immutable" >&2
     exit 1
   fi
   declared="$(git show "$EXPECTED_SHA:version.py" \
@@ -72,9 +82,9 @@ if [[ -n "$INTENDED_TAG" ]]; then
   [[ "$pyproject_declared" == "$intended_version" ]] \
     || { echo "ADMISSION_FAILED: pyproject.toml declares '$pyproject_declared', intended tag $INTENDED_TAG" >&2; exit 1; }
   stale_manifests="$(git show "$EXPECTED_SHA:tools/tool_manifests.json" \
-    | grep -c "\"tool_version\": \"$intended_version\"" || true)"
+    | grep -ic "\"tool_version\": *\"$intended_version\"" || true)"
   total_manifests="$(git show "$EXPECTED_SHA:tools/tool_manifests.json" \
-    | grep -c '"tool_version":' || true)"
+    | grep -ic '"tool_version":' || true)"
   [[ "$stale_manifests" == "$total_manifests" && "$total_manifests" != "0" ]] \
     || { echo "ADMISSION_FAILED: capability manifests do not all declare $intended_version" >&2; exit 1; }
 fi
