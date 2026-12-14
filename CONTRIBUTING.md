@@ -198,19 +198,14 @@ must never run, even in a shell without `set -e`.
 If `origin/main` moved away from the reviewed revision, admission fails and the
 candidate must be re-evaluated — never tag a newer, unreviewed revision.
 
-Conditional local-equivalence fallback: when GitHub Actions execution is
-blocked by a confirmed quota or billing restriction, the maintainer may run the
-six validation lanes locally (same commands, pinned tools, per-lane verdicts)
-and admit with:
-
-```bash
-HMR_LOCAL_FALLBACK=brief-2026-12-13 \
-RELEASE_ADMISSION_LOCAL_EVIDENCE=<dir>/local-equivalence.json \
-scripts/release_admission.sh
-```
-
-The evidence manifest must map all six lanes to `LOCAL_EQUIVALENT_PASS`, bind
-`revision` to the exact admitted commit, and carry the quota diagnosis and the
-authorizing decision id; otherwise admission fails closed. Hosted validation remains the default path. The publish workflow
-then re-validates the tagged revision in quarantine, smoke-tests its exact
-digest on amd64 and arm64, and promotes only that digest.
+Local-equivalent validation under a confirmed GitHub Actions quota or billing
+restriction is DIAGNOSTIC ONLY. The six mandatory lanes may be executed
+locally with the same commands and pinned tools and the reports retained as
+evidence, but `scripts/release_admission.sh` rejects any attempt to admit a
+release from caller-authored local-equivalence manifests: hosted exact-SHA
+gate verification is the only admission authority. If the hosted gates cannot
+run, admission fails closed and the release stays blocked until they can; a
+release must not be tagged or published on the strength of local validation
+alone. The publish workflow re-validates the tagged revision in quarantine,
+smoke-tests its exact digest on amd64 and arm64, and promotes only that
+digest.
