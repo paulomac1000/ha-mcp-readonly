@@ -122,7 +122,7 @@ class TestCandidateSelection:
                 return {"success": True, "automations": automations}
             if name == "list_scripts":
                 return {"success": True, "scripts": []}
-            time.sleep(0.02)  # each probe outlasts the injected deadline
+            time.sleep(0.02)  # outlasts the injected deadline
             return absence
 
         reads: list[str] = []
@@ -131,10 +131,13 @@ class TestCandidateSelection:
             reads.append(name)
             return fake_call(name, **params)
 
+        # A negative deadline makes the exhaustion check deterministic on the
+        # first read; the retained-owner test above covers the positive path.
         with pytest.raises(harness.TraceDiscoveryIncomplete, match="deadline exhausted"):
-            discover_trace_owner(counting_call, deadline_s=0.01)
-        evidence_reads = sum(1 for name in reads if name == "get_automation_execution_evidence")
-        assert evidence_reads >= 1  # deadline-bounded, count is time-dependent
+            discover_trace_owner(counting_call, deadline_s=-1.0)
+        assert reads == ["list_automations", "list_scripts"], (
+            "a negative deadline must exhaust before any evidence read"
+        )
 
 
 class TestTraceResultSemantics:

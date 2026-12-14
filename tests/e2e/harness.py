@@ -157,13 +157,16 @@ def discover_trace_owner(
 
     hard_failures: list[str] = []
     deadline = time.monotonic() + deadline_s
-    for domain, item_id in candidates:
+    for index, (domain, item_id) in enumerate(candidates):
         if time.monotonic() >= deadline:
             message = (
                 "trace discovery deadline exhausted with unchecked candidates: "
-                f"{len(candidates)} owners exist, deadline "
-                f"{_TRACE_DISCOVERY_DEADLINE_S}s"
+                f"{len(candidates) - index} owners unchecked of {len(candidates)} "
+                f"total, deadline {deadline_s}s"
             )
+            _TRACE_CACHE.clear()
+            _TRACE_CACHE["error"] = message
+            raise TraceDiscoveryIncomplete(message)
             _TRACE_CACHE.clear()
             _TRACE_CACHE["error"] = message
             raise TraceDiscoveryIncomplete(message)
