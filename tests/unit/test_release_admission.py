@@ -11,6 +11,7 @@ hosted gate runs.
 
 import json
 import os
+import re
 import stat
 import subprocess
 import sys
@@ -32,7 +33,12 @@ def _git(*args: str, cwd: Path) -> None:
     subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True)
 
 
-def repo_with_origin(tmp_path: Path, *, version: str = "2.6.6") -> tuple[Path, str]:
+def repo_with_origin(
+    tmp_path: Path,
+    *,
+    version: str = "2.6.6",
+    manifest_json: str | None = None,
+) -> tuple[Path, str]:
     """Create a candidate worktree (with release-identity files) and a local
     bare origin, then return the worktree path and the candidate commit sha."""
     work = tmp_path / "work"
@@ -59,12 +65,15 @@ def repo_with_origin(tmp_path: Path, *, version: str = "2.6.6") -> tuple[Path, s
         encoding="utf-8",
     )
     manifests = (repo_root / "tools" / "tool_manifests.json").read_text(encoding="utf-8")
-    current = re.search(r'"tool_version": "([^"]+)"', manifests).group(1)
+    if manifest_json is not None:
+        manifest_payload = manifest_json
+    else:
+        current = re.search(r'"tool_version": "([^"]+)"', manifests).group(1)
+        manifest_payload = manifests.replace(
+            f'"tool_version": "{current}"', f'"tool_version": "{version}"'
+        )
     (work / "tools").mkdir(exist_ok=True)
-    (work / "tools" / "tool_manifests.json").write_text(
-        manifests.replace(f'"tool_version": "{current}"', f'"tool_version": "{version}"'),
-        encoding="utf-8",
-    )
+    (work / "tools" / "tool_manifests.json").write_text(manifest_payload, encoding="utf-8")
     _git("add", ".", cwd=work)
     _git("commit", "-q", "-m", "candidate", cwd=work)
     _git("remote", "add", "origin", str(origin), cwd=work)
@@ -330,6 +339,56 @@ class TestVersionBinding:
         code, output = _run_admission(work, env)
         assert code != 0
         assert "vX.Y.Z" in output
+
+
+class TestManifestStructuralBinding:
+    """Version binding parses manifest JSON structurally, not by grep (F18)."""
+
+    @staticmethod
+    def _versioned_manifest(version: str) -> str:
+        repo_root = Path(__file__).resolve().parents[2]
+        raw = (repo_root / "tools" / "tool_manifests.json").read_text(encoding="utf-8")
+        current = re.search(r'"tool_version": "([^"]+)"', raw).group(1)
+        return raw.replace(f'"tool_version": "{current}"', f'"tool_version": "{version}"')
+
+    def _tagged_run(self, tmp_path: Path, manifest_json: str) -> tuple[int, str]:
+        work, sha = repo_with_origin(tmp_path, version="2.6.6", manifest_json=manifest_json)
+        gh_shim = _write_gh_shim(tmp_path, {})
+        scenario_path = tmp_path / "scenario.json"
+        scenario_path.write_text(json.dumps(_all_runs_success(sha)), encoding="utf-8")
+        env = _base_env(work, gh_shim, scenario_path, sha)
+        env["INTENDED_TAG"] = "v2.6.6"
+        return _run_admission(work, env)
+
+    def test_compact_manifest_json_is_admitted(self, tmp_path: Path) -> None:
+        compact = json.dumps(json.loads(self._versioned_manifest("2.6.6")), separators=(",", ":"))
+        code, output = self._tagged_run(tmp_path, compact)
+        assert code == 0, output
+        assert "ADMISSION_OK" in output
+
+    def test_missing_tool_version_declaration_is_rejected(self, tmp_path: Path) -> None:
+        payload = json.loads(self._versioned_manifest("2.6.6"))
+        del payload[next(iter(payload))]["extensions"]["tool_version"]
+        code, output = self._tagged_run(tmp_path, json.dumps(payload))
+        assert code != 0
+        assert "missing tool_version declaration" in output
+
+    def test_single_mismatched_manifest_version_is_rejected(self, tmp_path: Path) -> None:
+        payload = json.loads(self._versioned_manifest("2.6.6"))
+        payload[next(iter(payload))]["extensions"]["tool_version"] = "2.6.5"
+        code, output = self._tagged_run(tmp_path, json.dumps(payload))
+        assert code != 0
+        assert "2.6.5" in output and "ADMISSION_OK" not in output
+
+    def test_manifest_without_any_version_declaration_is_rejected(self, tmp_path: Path) -> None:
+        code, output = self._tagged_run(tmp_path, json.dumps({}))
+        assert code != 0
+        assert "must be a non-empty object of tool entries" in output
+
+    def test_malformed_manifest_json_is_rejected(self, tmp_path: Path) -> None:
+        code, output = self._tagged_run(tmp_path, '{"tool_version": "2.6.6",')
+        assert code != 0
+        assert "not valid JSON" in output
 
 
 class TestDispatchExecutablePath:

@@ -264,3 +264,131 @@ class TestDriverCoverage:
         )
         assert ok is False
         assert "TRACE_MALFORMED" in reason
+
+
+class TestDiscoveryBudgetSemantics:
+    """One discovery budget covers listings and every evidence read (F16)."""
+
+    def test_exhausted_budget_stops_initiating_further_reads(self, monkeypatch) -> None:
+        _reset_cache()
+        automations = [{"id": "owner_one"}]
+        clock = iter([0.0, 2.0])  # budget start, then exhausted at the first check
+        monkeypatch.setattr(harness.time, "monotonic", lambda: next(clock, 99.0))
+
+        def fake_call(name, **params):
+            if name == "list_automations":
+                return {"success": True, "automations": automations}
+            if name == "list_scripts":
+                return {"success": True, "scripts": []}
+            raise AssertionError("no evidence read may start after budget exhaustion")
+
+        with pytest.raises(harness.TraceDiscoveryIncomplete, match="1 owners unchecked"):
+            discover_trace_owner(fake_call, deadline_s=1.0)
+
+    def test_incomplete_outcome_is_cached_and_replayable(self) -> None:
+        _reset_cache()
+        responses = {
+            "list_automations": {"success": True, "automations": [{"id": "owner_one"}]},
+            "list_scripts": {"success": True, "scripts": []},
+            "get_automation_execution_evidence": _ABSENCE,
+        }
+        calls: list[str] = []
+
+        def fake_call(name, **params):
+            calls.append(name)
+            return responses[name]
+
+        with pytest.raises(harness.TraceDiscoveryIncomplete, match="deadline exhausted"):
+            discover_trace_owner(fake_call, deadline_s=-1.0)
+        reads_after_first = len(calls)
+        with pytest.raises(harness.TraceDiscoveryIncomplete, match="deadline exhausted"):
+            discover_trace_owner(fake_call, deadline_s=-1.0)
+        assert len(calls) == reads_after_first, (
+            "cached incomplete must replay without re-reading listings"
+        )
+
+    def test_outcome_kinds_stay_distinct_in_cache(self) -> None:
+        _reset_cache()
+        # absent: cached as replayable None.
+        harness._TRACE_CACHE.update({"kind": "absent"})
+        assert discover_trace_owner(lambda name, **params: {}) is None
+        # failed: cached as a replayable AssertionError.
+        harness._TRACE_CACHE.update({"kind": "failed", "message": "boom"})
+        with pytest.raises(AssertionError, match="boom"):
+            discover_trace_owner(lambda name, **params: {})
+        # incomplete: cached as the typed budget exception.
+        harness._TRACE_CACHE.update({"kind": "incomplete", "message": "late"})
+        with pytest.raises(harness.TraceDiscoveryIncomplete, match="late"):
+            discover_trace_owner(lambda name, **params: {})
+        # found: cached as the qualified owner identity.
+        harness._TRACE_CACHE.update(
+            {"kind": "found", "owner": {"trace_domain": "automation", "trace_item_id": "x"}}
+        )
+        assert discover_trace_owner(lambda name, **params: {}) == {
+            "trace_domain": "automation",
+            "trace_item_id": "x",
+        }
+
+
+class TestUnfilteredHistoryClassification:
+    """The strict same-parameters differential separates recorded history
+    restrictions from unrelated failures (F17)."""
+
+    _RECORDED = {
+        "success": False,
+        "error": "Failed to fetch history: 400 Client Error: Bad Request",
+    }
+
+    @staticmethod
+    def _probe(result):
+        def probe_call(name, **params):
+            assert name == "get_recent_state_changes"
+            assert params.get("minutes") == 10, "probe must keep the identical time window"
+            return result
+
+        return probe_call
+
+    def test_recorded_rejection_with_successful_probe_is_classified(self) -> None:
+        classified, why = harness.classify_unfiltered_history_rejection(
+            self._RECORDED, self._probe({"success": True, "changes": []}), "sun.sun"
+        )
+        assert classified is True
+        assert "missing-filter restriction confirmed" in why
+
+    def test_unrelated_400_with_failing_probe_is_not_classified(self) -> None:
+        classified, why = harness.classify_unfiltered_history_rejection(
+            self._RECORDED, self._probe({"success": False, "error": "boom"}), "sun.sun"
+        )
+        assert classified is False
+        assert "unrelated breakdown" in why
+
+    def test_authentication_failure_is_never_classified(self) -> None:
+        classified, _ = harness.classify_unfiltered_history_rejection(
+            {"success": False, "error": "Failed to fetch history: 401 Unauthorized"},
+            self._probe({"success": True}),
+            "sun.sun",
+        )
+        assert classified is False
+
+    def test_timeout_is_never_classified(self) -> None:
+        classified, _ = harness.classify_unfiltered_history_rejection(
+            {"success": False, "error": "Failed to fetch history: ReadTimeout"},
+            self._probe({"success": True}),
+            "sun.sun",
+        )
+        assert classified is False
+
+    def test_malformed_response_is_never_classified(self) -> None:
+        classified, _ = harness.classify_unfiltered_history_rejection(
+            {"success": False, "error": {"code": "MALFORMED"}},
+            self._probe({"success": True}),
+            "sun.sun",
+        )
+        assert classified is False
+
+    def test_missing_entity_blocks_classification(self) -> None:
+        classified, why = harness.classify_unfiltered_history_rejection(
+            self._RECORDED, self._probe({"success": True}), None
+        )
+        assert classified is False
+        assert "no state-confirmed entity" in why

@@ -8,6 +8,7 @@ so unit tests can exercise the harness with synthetic responders.
 from __future__ import annotations
 
 import time
+from collections.abc import Mapping
 from typing import Any
 
 CallFn = Any
@@ -100,6 +101,47 @@ def reset_trace_cache() -> None:
     _TRACE_CACHE.clear()
 
 
+def classify_unfiltered_history_rejection(
+    data: Mapping[str, Any],
+    probe_call: CallFn,
+    entity: str | None,
+) -> tuple[bool, str]:
+    """Distinguish the recorded missing-filter history restriction from any
+    unrelated failure.
+
+    The unfiltered invocation shares every parameter with the filtered probe
+    except ``entity_ids``, so a strict differential applies: when the
+    unfiltered call fails with an HTTP 400 history error and the identical
+    call plus a single entity filter succeeds, the missing filter is the only
+    varying variable and the recorded restriction is confirmed. Authentication
+    failures, transport errors, timeouts, malformed responses and any other
+    failure shape are never classified as the recorded condition.
+
+    Args:
+        data: Parsed response of the failed unfiltered invocation.
+        probe_call: Callable that performs the bounded filtered probe with
+            otherwise identical parameters.
+        entity: A state-confirmed entity id used for the probe, or None.
+
+    Returns:
+        ``(True, reason)`` when the recorded restriction is confirmed,
+        ``(False, explanation)`` when the failure must remain a failure.
+    """
+    detail = str(data.get("error", ""))
+    if "Failed to fetch history" not in detail or "400" not in detail:
+        return False, (f"failure shape is not the recorded history 400 rejection: {detail[:160]}")
+    if not entity:
+        return False, "no state-confirmed entity available to run the distinguishing probe"
+    probe = probe_call("get_recent_state_changes", entity_ids=entity, minutes=10)
+    if not isinstance(probe, dict) or probe.get("success") is not True:
+        probe_detail = str(probe.get("error", ""))[:160] if isinstance(probe, dict) else "malformed"
+        return False, f"identical filtered probe also failed; unrelated breakdown: {probe_detail}"
+    return True, (
+        "unfiltered history rejected with 400 while the identical filtered "
+        "request succeeded (missing-filter restriction confirmed)"
+    )
+
+
 def discover_trace_owner(
     _call: CallFn, *, deadline_s: float = _TRACE_DISCOVERY_DEADLINE_S
 ) -> dict | None:
@@ -111,10 +153,14 @@ def discover_trace_owner(
     list) means the candidate is not a fixture; malformed responses, unknown
     error codes, authorization failures and transport errors fail the discovery
     loudly instead of being reported as "no fixture". Candidate enumeration is
-    bounded by ``_TRACE_DISCOVERY_BUDGET``.
+    bounded by one wall-clock discovery deadline that starts before the owner
+    listings and covers both listings and every evidence read; individual
+    request timeouts remain owned by the transport wrapper, and the harness
+    stops initiating reads once the budget is exhausted.
 
     Args:
         _call: Callable that performs one authenticated tool call.
+        deadline_s: Wall-clock budget shared by listings and evidence reads.
 
     Returns:
         ``{"trace_domain", "trace_item_id"}`` for the qualified owner, or None
@@ -123,13 +169,20 @@ def discover_trace_owner(
     Raises:
         AssertionError: when a candidate read or a listing fails for a
             non-absence reason.
+        TraceDiscoveryIncomplete: when the discovery budget is exhausted with
+            candidates still unchecked (never reported as absence).
     """
     if _TRACE_CACHE:
-        if _TRACE_CACHE.get("error"):
-            raise AssertionError(_TRACE_CACHE["error"])
-        owner = _TRACE_CACHE.get("owner")
-        return dict(owner) if isinstance(owner, dict) else None
+        kind = _TRACE_CACHE.get("kind")
+        if kind == "found":
+            return dict(_TRACE_CACHE["owner"])
+        if kind == "absent":
+            return None
+        if kind == "incomplete":
+            raise TraceDiscoveryIncomplete(str(_TRACE_CACHE["message"]))
+        raise AssertionError(str(_TRACE_CACHE["message"]))
 
+    discovery_deadline = time.monotonic() + deadline_s
     candidates: list[tuple[str, str]] = []
     listing_failures: list[str] = []
     for name, key in (("list_automations", "automations"), ("list_scripts", "scripts")):
@@ -146,29 +199,27 @@ def discover_trace_owner(
     if listing_failures:
         # A failed listing is a real discovery failure even when another
         # listing supplied candidates; it must not be reported as absence.
-        raise AssertionError(
-            "trace discovery could not list owners: " + "; ".join(listing_failures)
-        )
+        message = "trace discovery could not list owners: " + "; ".join(listing_failures)
+        _TRACE_CACHE.clear()
+        _TRACE_CACHE.update({"kind": "failed", "message": message})
+        raise AssertionError(message)
 
     if not candidates:
         _TRACE_CACHE.clear()
-        _TRACE_CACHE["owner"] = None
+        _TRACE_CACHE.update({"kind": "absent"})
         return None
 
     hard_failures: list[str] = []
-    deadline = time.monotonic() + deadline_s
     for index, (domain, item_id) in enumerate(candidates):
-        if time.monotonic() >= deadline:
+        remaining = discovery_deadline - time.monotonic()
+        if remaining <= 0:
             message = (
                 "trace discovery deadline exhausted with unchecked candidates: "
                 f"{len(candidates) - index} owners unchecked of {len(candidates)} "
-                f"total, deadline {deadline_s}s"
+                f"total, deadline {deadline_s}s, remaining budget 0.000s"
             )
             _TRACE_CACHE.clear()
-            _TRACE_CACHE["error"] = message
-            raise TraceDiscoveryIncomplete(message)
-            _TRACE_CACHE.clear()
-            _TRACE_CACHE["error"] = message
+            _TRACE_CACHE.update({"kind": "incomplete", "message": message})
             raise TraceDiscoveryIncomplete(message)
         try:
             data = _call(
@@ -195,13 +246,14 @@ def discover_trace_owner(
         if not evidence:
             continue
         state = {"trace_domain": domain, "trace_item_id": item_id}
-        _TRACE_CACHE["owner"] = state
+        _TRACE_CACHE.clear()
+        _TRACE_CACHE.update({"kind": "found", "owner": state})
         return dict(state)
     if hard_failures:
         message = "trace discovery failed for every candidate: " + "; ".join(hard_failures[:5])
         _TRACE_CACHE.clear()
-        _TRACE_CACHE["error"] = message
+        _TRACE_CACHE.update({"kind": "failed", "message": message})
         raise AssertionError(message)
     _TRACE_CACHE.clear()
-    _TRACE_CACHE["owner"] = None
+    _TRACE_CACHE.update({"kind": "absent"})
     return None

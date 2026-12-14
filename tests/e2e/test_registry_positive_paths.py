@@ -93,7 +93,7 @@ def test_empty_required_arguments_are_rejected() -> None:
 
 
 def test_get_recent_state_changes_filtered_positive_path() -> None:
-    """A bounded filtered history read returns a valid semantic result."""
+    """A bounded filtered history read returns the public contract structure."""
     if not _CONTEXT.get("entity_id"):
         pytest.skip("No state-confirmed entity in this environment")
 
@@ -106,11 +106,27 @@ def test_get_recent_state_changes_filtered_positive_path() -> None:
     )
 
     assert data["success"] is True
-    assert _CONTEXT["entity_id"] in str(data)[:4000], (
-        "filtered history result must reference the requested entity scope"
+    for field in ("changes", "total_changes", "period_minutes", "requested_utc_window"):
+        assert field in data, f"filtered history result missing required field: {field}"
+    assert isinstance(data["changes"], list)
+    assert isinstance(data["total_changes"], int)
+    window = data["requested_utc_window"]
+    assert isinstance(window, dict)
+    assert window.get("source") == "HA_RECORDER_HISTORY_API", (
+        f"history result must name its Recorder source, got: {window}"
     )
-    changes = data.get("changes") or data.get("state_changes") or []
-    assert isinstance(changes, list)
+    # Entity scope: every returned change belongs to the requested entity.
+    for change in data["changes"]:
+        assert isinstance(change, dict), f"malformed change entry: {change!r}"
+        assert change.get("entity_id") == _CONTEXT["entity_id"], (
+            f"filtered result leaked a foreign entity: {change!r}"
+        )
+    # Valid emptiness is distinct from missing or malformed fields: an empty
+    # result must still carry the full structural contract.
+    if data["total_changes"] == 0:
+        assert data["changes"] == [], "empty total with non-empty changes page"
+    else:
+        assert data["changes"], "non-empty total with an empty changes page"
 
 
 def test_get_recent_state_changes_unfiltered_invocation_classified() -> None:
@@ -118,9 +134,13 @@ def test_get_recent_state_changes_unfiltered_invocation_classified() -> None:
 
     Healthy HA instances that accept unfiltered history return a successful
     result; instances whose history API requires filter_entity_id fail with
-    exactly that recorded identity. Any other failure is a failure.
+    the recorded identity, and the strict same-parameters differential probe
+    (the only varying variable is the entity filter) confirms the recorded
+    restriction. Unrelated 400s, authentication, transport, timeout and
+    malformed failures remain failures.
     """
     from .conftest import _call
+    from .harness import classify_unfiltered_history_rejection
 
     data = _call("get_recent_state_changes")
 
@@ -128,9 +148,10 @@ def test_get_recent_state_changes_unfiltered_invocation_classified() -> None:
         # This deployment's HA accepts unfiltered history: valid outcome.
         assert isinstance(data.get("changes") or data.get("states") or [], list)
         return
-    detail = str(data.get("error", ""))
-    assert "Failed to fetch history: 400" in detail, (
-        f"unrelated failure surfaced for unfiltered history: {detail}"
+    classified, why = classify_unfiltered_history_rejection(data, _call, _CONTEXT.get("entity_id"))
+    assert classified, (
+        "unrelated failure surfaced for unfiltered history: "
+        f"{str(data.get('error', ''))[:200]} ({why})"
     )
 
 
@@ -146,8 +167,25 @@ def test_get_startup_errors_semantic_contract() -> None:
     data = _call("get_startup_errors")
 
     if data.get("success") is True:
-        entries = data.get("errors") or data.get("entries") or data.get("startup_errors")
-        assert isinstance(entries, list), "startup result must carry a list"
+        # Structural contract: bounded entry lists plus unbounded totals.
+        for field in ("startup_errors", "startup_warnings", "total_errors", "total_warnings"):
+            assert field in data, f"startup result missing required field: {field}"
+        errors = data["startup_errors"]
+        warnings = data["startup_warnings"]
+        assert isinstance(errors, list) and isinstance(warnings, list)
+        for entry in errors + warnings:
+            assert isinstance(entry, dict), f"malformed startup entry: {entry!r}"
+        for field in ("total_errors", "total_warnings"):
+            assert isinstance(data[field], int), f"{field} must be an integer count"
+        assert data["total_errors"] >= len(errors), (
+            "total_errors must cover every error, including entries beyond the bounded page"
+        )
+        assert data["total_warnings"] >= len(warnings), (
+            "total_warnings must cover every warning, including entries beyond the bounded page"
+        )
+        # Genuinely empty lists are valid: totals agree with the bounded page.
+        if data["total_errors"] == 0:
+            assert errors == []
         return
     detail = str(data.get("error", ""))
     assert "startup marker" in detail, f"unrelated failure surfaced for startup errors: {detail}"

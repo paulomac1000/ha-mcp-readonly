@@ -340,6 +340,22 @@ _LIVE_E2E_AVAILABLE = (
 _TOOL_CASES = _load_tool_cases() if _LIVE_E2E_AVAILABLE else []
 
 
+def _invoke_tool(tool_name: str, body: dict) -> dict:
+    """Invoke one tool through the REST adapter and return the parsed payload."""
+    resp = requests.post(
+        f"{REST_API_URL}/api/tools/{tool_name}",
+        json=body,
+        headers=REST_HEADERS,
+        timeout=120,
+    )
+    if resp.status_code != 200:
+        return {
+            "success": False,
+            "error": {"code": f"HTTP_{resp.status_code}", "message": resp.text[:200]},
+        }
+    return resp.json()
+
+
 @pytest.mark.parametrize("tool_name,params", _TOOL_CASES)
 def test_tool_smoke(tool_name, params):
     """Call every tool and verify success=True."""
@@ -357,5 +373,17 @@ def test_tool_smoke(tool_name, params):
     if not ok:
         recorded = _RECORDED_ENVIRONMENT_FAILURES.get(tool_name)
         if recorded and recorded in reason:
+            if tool_name == "get_recent_state_changes":
+                # Harden the recorded identity: only the strict same-parameters
+                # differential (the only varying variable is the entity filter)
+                # confirms the recorded restriction; anything else fails.
+                from .conftest import discover_live_context
+                from .harness import classify_unfiltered_history_rejection
+
+                entity = discover_live_context().get("entity_id")
+                classified, why = classify_unfiltered_history_rejection(data, _invoke_tool, entity)
+                if classified:
+                    pytest.skip(f"{tool_name}: recorded environment condition holds ({why})")
+                pytest.fail(f"{tool_name}: {reason} ({why})")
             pytest.skip(f"{tool_name}: recorded environment condition holds ({reason})")
     assert ok, reason
