@@ -186,9 +186,10 @@ first failure:
 
 ```bash
 export EXPECTED_SHA=<reviewed squash-merge commit>
+export INTENDED_TAG=vX.Y.Z
 scripts/release_admission.sh \
-  && git tag vX.Y.Z "$EXPECTED_SHA" \
-  && git push origin vX.Y.Z
+  && git tag "$INTENDED_TAG" "$EXPECTED_SHA" \
+  && git push origin "$INTENDED_TAG"
 ```
 
 The `&&` chain is mandatory: when admission fails, the tag and push commands

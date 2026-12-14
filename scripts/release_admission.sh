@@ -2,33 +2,38 @@
 # Fail-closed release admission for one exact reviewed revision.
 #
 # Usage:
-#   EXPECTED_SHA=<sha> scripts/release_admission.sh
+#   EXPECTED_SHA=<sha> [INTENDED_TAG=vX.Y.Z] scripts/release_admission.sh
 #
 # The script performs, in order, and stops at the first failure:
 #   1. git fetch of origin/main and tags (a failed fetch aborts admission)
 #   2. exact comparison of origin/main against EXPECTED_SHA
-#   3. dispatch of the pull-request-only gates against main
-#   4. bounded wait, then verification that every mandatory workflow has a
+#   3. when INTENDED_TAG is provided: source version binding — version.py,
+#      pyproject.toml and every capability manifest at EXPECTED_SHA must
+#      declare exactly the version the intended tag names, and the tag must
+#      not already exist locally or on origin
+#   4. dispatch of the pull-request-only gates against main
+#   5. bounded wait, then verification that every mandatory workflow has a
 #      successful run whose headSha and trigger match this exact revision
 #
 # Only on full success does it print "ADMISSION_OK <sha>". Tag creation is a
 # separate, explicit step that must run after this script exits zero.
 #
-# Conditional local-equivalence fallback (operator-authorized, quota path):
-#   HMR_LOCAL_FALLBACK=brief-2026-12-13
-#   RELEASE_ADMISSION_LOCAL_EVIDENCE=<dir>/local-equivalence.json
-#   RELEASE_ADMISSION_WAIT_SECONDS=900   (bounded hosted wait)
-#
-# The evidence manifest must contain all six lanes mapped to
-# LOCAL_EQUIVALENT_PASS, a quota diagnosis, and the authorizing decision id.
+# Local-equivalent validation is DIAGNOSTIC ONLY: it may be produced and
+# retained when GitHub Actions is unavailable, but this script never admits a
+# release from caller-authored manifests — hosted exact-SHA gate verification
+# is the only admission authority. Missing hosted gates leave the release
+# blocked until they can run.
 set -euo pipefail
 trap 'echo "ADMISSION_FAILED: unexpected error at ${0##*/}:${LINENO}" >&2' ERR
 
 EXPECTED_SHA="${EXPECTED_SHA:?set EXPECTED_SHA to the reviewed squash-merge commit}"
+INTENDED_TAG="${INTENDED_TAG:-}"
 GH_BIN="${HMR_GH:-gh}"
 WAIT_SECONDS="${RELEASE_ADMISSION_WAIT_SECONDS:-900}"
-LOCAL_FALLBACK_AUTH="${HMR_LOCAL_FALLBACK:-}"
-LOCAL_EVIDENCE="${RELEASE_ADMISSION_LOCAL_EVIDENCE:-}"
+if [[ -n "${HMR_LOCAL_FALLBACK:-}" || -n "${RELEASE_ADMISSION_LOCAL_EVIDENCE:-}" ]]; then
+  echo "ADMISSION_FAILED: caller-authored local-equivalence manifests are diagnostic only and cannot substitute hosted exact-SHA gate verification" >&2
+  exit 1
+fi
 
 repo="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$repo"
@@ -48,51 +53,46 @@ if [[ "$MAIN_SHA" != "$EXPECTED_SHA" ]]; then
   exit 1
 fi
 
+# 3) Version binding for version-tagged publication.
+if [[ -n "$INTENDED_TAG" ]]; then
+  [[ "$INTENDED_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] \
+    || { echo "ADMISSION_FAILED: INTENDED_TAG must be vX.Y.Z, got: $INTENDED_TAG" >&2; exit 1; }
+  intended_version="${INTENDED_TAG#v}"
+  if git rev-parse -q --verify "refs/tags/$INTENDED_TAG" >/dev/null; then
+    echo "ADMISSION_FAILED: tag $INTENDED_TAG already exists locally; release tags are immutable" >&2
+    exit 1
+  fi
+  lsremote_status=0
+  git ls-remote --exit-code --tags origin "refs/tags/$INTENDED_TAG" > /tmp/admission-lsremote.$$ 2>&1 || lsremote_status=$?
+  rm -f /tmp/admission-lsremote.$$
+  if [[ $lsremote_status -ne 0 && $lsremote_status -ne 2 ]]; then
+    echo "ADMISSION_FAILED: remote tag lookup failed (exit $lsremote_status); cannot establish tag absence" >&2
+    exit 1
+  fi
+  if [[ $lsremote_status -eq 0 ]]; then
+    echo "ADMISSION_FAILED: tag $INTENDED_TAG already exists on origin; release tags are immutable" >&2
+    exit 1
+  fi
+  declared="$(git show "$EXPECTED_SHA:version.py" \
+    | sed -n 's/^__version__ = "\(.*\)"$/\1/p')"
+  [[ "$declared" == "$intended_version" ]] \
+    || { echo "ADMISSION_FAILED: version.py declares '$declared', intended tag $INTENDED_TAG" >&2; exit 1; }
+  pyproject_declared="$(git show "$EXPECTED_SHA:pyproject.toml" \
+    | sed -n 's/^version = "\(.*\)"$/\1/p')"
+  [[ "$pyproject_declared" == "$intended_version" ]] \
+    || { echo "ADMISSION_FAILED: pyproject.toml declares '$pyproject_declared', intended tag $INTENDED_TAG" >&2; exit 1; }
+  stale_manifests="$(git show "$EXPECTED_SHA:tools/tool_manifests.json" \
+    | grep -ic "\"tool_version\": *\"$intended_version\"" || true)"
+  total_manifests="$(git show "$EXPECTED_SHA:tools/tool_manifests.json" \
+    | grep -ic '"tool_version":' || true)"
+  [[ "$stale_manifests" == "$total_manifests" && "$total_manifests" != "0" ]] \
+    || { echo "ADMISSION_FAILED: capability manifests do not all declare $intended_version" >&2; exit 1; }
+fi
+
 required=(ci.yml ai-skills-policy.yml semgrep.yml official-client.yml precommit.yml migration-evidence.yml)
 dispatch_only=(official-client.yml precommit.yml migration-evidence.yml)
 
-ADMISSION_AUTHORIZATION_ID="brief-2026-12-13"
-if [[ "$LOCAL_FALLBACK_AUTH" == "$ADMISSION_AUTHORIZATION_ID" && -n "$LOCAL_EVIDENCE" ]]; then
-  # Operator-authorized local-equivalence path: hosted gates may be missing
-  # only when a complete evidence manifest covers every lane.
-  evidence="$LOCAL_EVIDENCE"
-  [[ -f "$evidence" ]] || { echo "ADMISSION_FAILED: local evidence manifest not found: $evidence" >&2; exit 1; }
-  manifest_revision="$(python3 -c "import json,sys;print(json.load(open(sys.argv[1])).get('revision',''))" "$evidence")"
-  if [[ "$manifest_revision" != "$MAIN_SHA" ]]; then
-    echo "ADMISSION_FAILED: local evidence revision $manifest_revision does not match $MAIN_SHA" >&2
-    exit 1
-  fi
-  for workflow in "${required[@]}"; do
-    verdict="$(python3 - "$workflow" "$evidence" <<'PY'
-import json, sys
-workflow, path = sys.argv[1], sys.argv[2]
-with open(path, encoding="utf-8") as handle:
-    manifest = json.load(handle)
-lanes = manifest.get("lanes", {})
-verdict = lanes.get(workflow)
-print(verdict if isinstance(verdict, str) else "")
-PY
-)"
-    if [[ "$verdict" != "LOCAL_EQUIVALENT_PASS" ]]; then
-      echo "ADMISSION_FAILED: local lane $workflow is not LOCAL_EQUIVALENT_PASS" >&2
-      exit 1
-    fi
-  done
-  manifest_authorization="$(python3 -c "import json,sys;print(json.load(open(sys.argv[1])).get('authorization',''))" "$evidence")"
-  if [[ "$manifest_authorization" != "$ADMISSION_AUTHORIZATION_ID" ]]; then
-    echo "ADMISSION_FAILED: local evidence authorization '$manifest_authorization' is not the admitted decision id" >&2
-    exit 1
-  fi
-  manifest_quota="$(python3 -c "import json,sys;print('set' if json.load(open(sys.argv[1])).get('quota_diagnosis') else '')" "$evidence")"
-  if [[ -z "$manifest_quota" ]]; then
-    echo "ADMISSION_FAILED: local evidence requires a quota diagnosis" >&2
-    exit 1
-  fi
-  echo "ADMISSION_OK_LOCAL_EQUIVALENT $MAIN_SHA"
-  exit 0
-fi
-
-# 3) Dispatch the pull-request-only gates against main.
+# 4) Dispatch the pull-request-only gates against main.
 for workflow in "${dispatch_only[@]}"; do
   if ! "$GH_BIN" workflow run "$workflow" --ref main; then
     echo "ADMISSION_FAILED: dispatching $workflow failed" >&2
@@ -100,7 +100,7 @@ for workflow in "${dispatch_only[@]}"; do
   fi
 done
 
-# 4) Bounded wait, then fail-closed verification of all six exact-SHA runs.
+# 5) Bounded wait, then fail-closed verification of all six exact-SHA runs.
 deadline=$((SECONDS + WAIT_SECONDS))
 while true; do
   if out="$("$repo/scripts/verify_release_gates.sh" "$MAIN_SHA" 2>&1)"; then
