@@ -14,7 +14,7 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [2.6.7] - 2026-12-14
 ### Fixed
 
 - Release admission is hosted-only: the caller-authored local-equivalence fallback is removed, because a self-authored manifest is diagnostic evidence and cannot substitute hosted exact-SHA gate verification. With a confirmed Actions quota restriction, the six lanes may still be executed and retained locally as diagnostic evidence, but publication admission fails closed until the hosted gates can run.
