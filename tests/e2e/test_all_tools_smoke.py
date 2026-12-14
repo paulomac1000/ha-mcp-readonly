@@ -23,7 +23,6 @@ from .conftest import (
     REST_API_URL,
     REST_AUTH_CONFIGURED,
     REST_HEADERS,
-    _call,
     _missing_required_arguments,
     _server_running,
     discover_live_context,
@@ -52,36 +51,6 @@ def _list_tools():
 # Marked xfail because the tool logic is correct but HA state / logs /
 # history API is not in the expected condition.
 # ---------------------------------------------------------------------------
-def _detect_environment_expected_failures(params_map: dict) -> dict[str, str]:
-    """Probe tools whose failure is environment-conditional, once per session.
-
-    Each probe sends exactly the body the smoke case will send, so schema
-    rejections cannot mask the recorded condition. A strict xfail mark is
-    attached only when the actual response matches the recorded condition;
-    unrelated failures stay failures and a healthy deployment passes.
-    """
-    marks: dict[str, str] = {}
-    probe_body = params_map.get("get_recent_state_changes")
-    body = probe_body if isinstance(probe_body, dict) else {}
-    try:
-        recent = _call("get_recent_state_changes", **body)
-    except Exception:
-        recent = None
-    if isinstance(recent, dict) and recent.get("success") is False:
-        detail = str(recent.get("error", ""))[:200]
-        if "history" in detail and "400" in detail:
-            marks["get_recent_state_changes"] = (
-                f"This Home Assistant instance rejects unfiltered history queries: {detail}"
-            )
-    try:
-        startup = _call("get_startup_errors")
-    except Exception:
-        startup = None
-    if isinstance(startup, dict) and startup.get("success") is False:
-        detail = str(startup.get("error", ""))[:200]
-        if "startup marker" in detail:
-            marks["get_startup_errors"] = f"No startup marker in this environment: {detail}"
-    return marks
 
 
 # ---------------------------------------------------------------------------
@@ -89,6 +58,14 @@ def _detect_environment_expected_failures(params_map: dict) -> dict[str, str]:
 # Tasmota devices or in a specific deployment. Resolved live when possible;
 # otherwise the tool is marked xfail for this environment.
 # ---------------------------------------------------------------------------
+
+
+# Environment-conditional tools: the recorded identity is the only accepted
+# nested-failure shape. Anything else stays a hard failure.
+_RECORDED_ENVIRONMENT_FAILURES: dict[str, str] = {
+    "get_recent_state_changes": "filter_entity_id",
+    "get_startup_errors": "startup marker",
+}
 
 
 def _discover_params(context: dict) -> dict:
@@ -320,7 +297,6 @@ def _load_tool_cases():
     _add_required_drivers(params_map, context)
     _apply_discovered_entity(params_map, context)
     missing_reasons = _missing_prereq_reasons(context)
-    environment_failures = _detect_environment_expected_failures(params_map)
 
     cases = []
     for t in tools:
@@ -339,7 +315,7 @@ def _load_tool_cases():
                     ),
                 )
             )
-        reason = environment_failures.get(name)
+        reason = None
         if reason:
             marks.append(pytest.mark.xfail(strict=True, reason=reason))
         missing_reason = missing_reasons.get(name)
@@ -378,4 +354,8 @@ def test_tool_smoke(tool_name, params):
 
     data = resp.json()
     ok, reason = tool_result_ok(tool_name, data)
+    if not ok:
+        recorded = _RECORDED_ENVIRONMENT_FAILURES.get(tool_name)
+        if recorded and recorded in reason:
+            pytest.skip(f"{tool_name}: recorded environment condition holds ({reason})")
     assert ok, reason

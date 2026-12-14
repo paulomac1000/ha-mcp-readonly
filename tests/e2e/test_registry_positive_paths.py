@@ -90,3 +90,64 @@ def test_empty_required_arguments_are_rejected() -> None:
     payload = response.json()
     assert payload["success"] is False
     assert payload["error"]["code"] == "INVALID_ARGUMENTS"
+
+
+def test_get_recent_state_changes_filtered_positive_path() -> None:
+    """A bounded filtered history read returns a valid semantic result."""
+    if not _CONTEXT.get("entity_id"):
+        pytest.skip("No state-confirmed entity in this environment")
+
+    from .conftest import _call
+
+    data = _call(
+        "get_recent_state_changes",
+        entity_ids=_CONTEXT["entity_id"],
+        minutes=60,
+    )
+
+    assert data["success"] is True
+    assert _CONTEXT["entity_id"] in str(data)[:4000], (
+        "filtered history result must reference the requested entity scope"
+    )
+    changes = data.get("changes") or data.get("state_changes") or []
+    assert isinstance(changes, list)
+
+
+def test_get_recent_state_changes_unfiltered_invocation_classified() -> None:
+    """The default unfiltered invocation is classified by its actual outcome.
+
+    Healthy HA instances that accept unfiltered history return a successful
+    result; instances whose history API requires filter_entity_id fail with
+    exactly that recorded identity. Any other failure is a failure.
+    """
+    from .conftest import _call
+
+    data = _call("get_recent_state_changes")
+
+    if data.get("success") is True:
+        # This deployment's HA accepts unfiltered history: valid outcome.
+        assert isinstance(data.get("changes") or data.get("states") or [], list)
+        return
+    detail = str(data.get("error", ""))
+    assert "filter_entity_id is missing" in detail, (
+        f"unrelated failure surfaced for unfiltered history: {detail}"
+    )
+
+
+def test_get_startup_errors_semantic_contract() -> None:
+    """The startup tool either reports real startup evidence or names the gap.
+
+    The production profile legitimately lacks the startup marker after log
+    rotation; the lab profile with a fresh log has it. Both outcomes assert
+    their exact recorded identity; unrelated failures remain failures.
+    """
+    from .conftest import _call
+
+    data = _call("get_startup_errors")
+
+    if data.get("success") is True:
+        entries = data.get("errors") or data.get("entries") or data.get("startup_errors")
+        assert isinstance(entries, list), "startup result must carry a list"
+        return
+    detail = str(data.get("error", ""))
+    assert "startup marker" in detail, f"unrelated failure surfaced for startup errors: {detail}"

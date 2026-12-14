@@ -130,7 +130,8 @@ class TestCandidateSelection:
             reads.append(name)
             return fake_call(name, **params)
 
-        assert discover_trace_owner(counting_call) is None
+        with pytest.raises(harness.TraceDiscoveryIncomplete, match="budget exhausted"):
+            discover_trace_owner(counting_call)
         evidence_reads = sum(1 for name in reads if name == "get_automation_execution_evidence")
         assert evidence_reads <= _TRACE_DISCOVERY_BUDGET
 

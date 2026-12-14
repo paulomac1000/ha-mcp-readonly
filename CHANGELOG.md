@@ -14,6 +14,16 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+### Fixed
+
+- Release admission is hosted-only: the caller-authored local-equivalence fallback is removed, because a self-authored manifest is diagnostic evidence and cannot substitute hosted exact-SHA gate verification. With a confirmed Actions quota restriction, the six lanes may still be executed and retained locally as diagnostic evidence, but publication admission fails closed until the hosted gates can run.
+- Trace fixture discovery distinguishes outcomes: a null or missing upstream error code is a hard failure (not absence); budget exhaustion raises an explicit incomplete-discovery outcome instead of reporting absence; a failed listing is loud even when another listing supplied candidates.
+- The unfiltered-history semantic test requires the recorded `filter_entity_id is missing` identity instead of a loose `history` prefix, so malformed or unrelated upstream failures remain failures.
+- The startup-errors semantic test requires the recorded missing-startup-marker identity; log-access failures remain failures.
+- Release admission binds `INTENDED_TAG` to the candidate source: version.py, pyproject.toml and every capability manifest must declare the intended version and the tag must not already exist — the v2.6.4 failure mode is rejected by regression.
+- The release-gate dispatch branch and the verification use the configured executable (HMR_GH) consistently, covered by a regression with PATH stripped of real gh.
+
 ## [2.6.5] - 2026-12-13
 ### Fixed
 
