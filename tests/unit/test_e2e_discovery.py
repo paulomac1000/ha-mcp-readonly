@@ -131,13 +131,54 @@ class TestCandidateSelection:
             reads.append(name)
             return fake_call(name, **params)
 
-        # A negative deadline makes the exhaustion check deterministic on the
-        # first read; the retained-owner test above covers the positive path.
-        with pytest.raises(harness.TraceDiscoveryIncomplete, match="deadline exhausted"):
+        # A negative deadline makes the exhaustion check deterministic before
+        # the first listing; no transport call may be initiated at all.
+        with pytest.raises(
+            harness.TraceDiscoveryIncomplete, match="before owner listing list_automations"
+        ):
             discover_trace_owner(counting_call, deadline_s=-1.0)
-        assert reads == ["list_automations", "list_scripts"], (
-            "a negative deadline must exhaust before any evidence read"
+        assert reads == [], "a negative deadline must exhaust before any listing or evidence read"
+
+    def test_budget_exhausted_between_listings(self, monkeypatch) -> None:
+        _reset_cache()
+        clock = iter([0.0, 0.5, 2.0])  # start, first listing ok, second listing exhausted
+        monkeypatch.setattr(harness.time, "monotonic", lambda: next(clock, 99.0))
+        reads: list[str] = []
+
+        def counting_call(name, **params):
+            reads.append(name)
+            if name == "list_automations":
+                return {"success": True, "automations": [{"id": "owner_one"}]}
+            raise AssertionError("the second listing must not be initiated")
+
+        with pytest.raises(
+            harness.TraceDiscoveryIncomplete, match="before owner listing list_scripts"
+        ):
+            discover_trace_owner(counting_call, deadline_s=1.0)
+        assert reads == ["list_automations"], (
+            "budget exhaustion between listings must keep the completed first listing only"
         )
+
+    def test_remaining_budget_is_passed_to_the_request_wrapper(self, monkeypatch) -> None:
+        _reset_cache()
+        budgets: list[float] = []
+        clock_values = iter([0.0, 0.5, 0.6, 2.5])
+        monkeypatch.setattr(harness.time, "monotonic", lambda: next(clock_values, 3.0))
+
+        def fake_call(name, **params):
+            if name == "list_automations":
+                return {"success": True, "automations": [{"id": "owner_one"}]}
+            if name == "list_scripts":
+                return {"success": True, "scripts": []}
+            budgets.append(params["_budget_s"])
+            return _ABSENCE
+
+        discover_trace_owner(fake_call, deadline_s=3.0)
+        assert budgets, "the wrapper must receive the applicable remaining budget"
+        assert budgets == sorted(budgets, reverse=True), (
+            "remaining budget must shrink monotonically across reads"
+        )
+        assert all(0 < value < 3.0 for value in budgets)
 
 
 class TestTraceResultSemantics:
@@ -272,7 +313,8 @@ class TestDiscoveryBudgetSemantics:
     def test_exhausted_budget_stops_initiating_further_reads(self, monkeypatch) -> None:
         _reset_cache()
         automations = [{"id": "owner_one"}]
-        clock = iter([0.0, 2.0])  # budget start, then exhausted at the first check
+        # budget start, two listing checks pass, first evidence read exhausted
+        clock = iter([0.0, 0.5, 0.6, 2.0])
         monkeypatch.setattr(harness.time, "monotonic", lambda: next(clock, 99.0))
 
         def fake_call(name, **params):
@@ -331,13 +373,25 @@ class TestDiscoveryBudgetSemantics:
 
 
 class TestUnfilteredHistoryClassification:
-    """The strict same-parameters differential separates recorded history
-    restrictions from unrelated failures (F17)."""
+    """The recorded missing-filter restriction requires qualified upstream
+    environment evidence plus a structurally valid filtered probe (F17)."""
 
     _RECORDED = {
         "success": False,
         "error": "Failed to fetch history: 400 Client Error: Bad Request",
     }
+
+    @staticmethod
+    def _valid_probe(entity: str = "sun.sun") -> dict:
+        return {
+            "success": True,
+            "changes": [
+                {"entity_id": entity, "state": "on", "last_changed": "2026-01-01T00:00:00+00:00"}
+            ],
+            "total_changes": 1,
+            "period_minutes": 10,
+            "requested_utc_window": {"source": "HA_RECORDER_HISTORY_API"},
+        }
 
     @staticmethod
     def _probe(result):
@@ -348,47 +402,185 @@ class TestUnfilteredHistoryClassification:
 
         return probe_call
 
-    def test_recorded_rejection_with_successful_probe_is_classified(self) -> None:
+    _UPSTREAM = "filter_entity_id is missing"
+
+    def test_genuine_restriction_with_qualified_evidence_is_classified(self) -> None:
         classified, why = harness.classify_unfiltered_history_rejection(
-            self._RECORDED, self._probe({"success": True, "changes": []}), "sun.sun"
+            self._RECORDED,
+            self._probe(self._valid_probe()),
+            "sun.sun",
+            upstream_reason=self._UPSTREAM,
         )
         assert classified is True
         assert "missing-filter restriction confirmed" in why
 
-    def test_unrelated_400_with_failing_probe_is_not_classified(self) -> None:
+    def test_unrelated_400_with_successful_probe_is_not_classified(self) -> None:
+        """Regression for the pre-fix defect: a differential probe alone
+        cannot establish the cause of the preceding 400."""
         classified, why = harness.classify_unfiltered_history_rejection(
-            self._RECORDED, self._probe({"success": False, "error": "boom"}), "sun.sun"
+            self._RECORDED,
+            self._probe(self._valid_probe()),
+            "sun.sun",
+            upstream_reason=None,
         )
         assert classified is False
-        assert "unrelated breakdown" in why
+        assert "cause not established" in why
+
+    def test_probe_with_success_but_missing_payload_is_not_classified(self) -> None:
+        bare_success = {"success": True}
+        classified, why = harness.classify_unfiltered_history_rejection(
+            self._RECORDED,
+            self._probe(bare_success),
+            "sun.sun",
+            upstream_reason=self._UPSTREAM,
+        )
+        assert classified is False
+        assert "structurally valid" in why
+
+    def test_wrong_entity_scope_in_probe_is_not_classified(self) -> None:
+        foreign = self._valid_probe(entity="light.living_room")
+        foreign["changes"] = [{"entity_id": "light.other", "state": "on"}]
+        classified, why = harness.classify_unfiltered_history_rejection(
+            self._RECORDED,
+            self._probe(foreign),
+            "sun.sun",
+            upstream_reason=self._UPSTREAM,
+        )
+        assert classified is False
+        assert "structurally valid" in why
+
+    def test_empty_changes_with_consistent_totals_probe_is_accepted(self) -> None:
+        empty = {
+            "success": True,
+            "changes": [],
+            "total_changes": 0,
+            "period_minutes": 10,
+            "requested_utc_window": {"source": "HA_RECORDER_HISTORY_API"},
+        }
+        classified, _ = harness.classify_unfiltered_history_rejection(
+            self._RECORDED, self._probe(empty), "sun.sun", upstream_reason=self._UPSTREAM
+        )
+        assert classified is True
+
+    def test_filtered_operation_failure_is_not_classified(self) -> None:
+        classified, why = harness.classify_unfiltered_history_rejection(
+            self._RECORDED,
+            self._probe({"success": False, "error": "recorder unavailable"}),
+            "sun.sun",
+            upstream_reason=self._UPSTREAM,
+        )
+        assert classified is False
+        assert "structurally valid" in why
 
     def test_authentication_failure_is_never_classified(self) -> None:
         classified, _ = harness.classify_unfiltered_history_rejection(
             {"success": False, "error": "Failed to fetch history: 401 Unauthorized"},
-            self._probe({"success": True}),
+            self._probe(self._valid_probe()),
             "sun.sun",
+            upstream_reason=self._UPSTREAM,
         )
         assert classified is False
 
     def test_timeout_is_never_classified(self) -> None:
         classified, _ = harness.classify_unfiltered_history_rejection(
             {"success": False, "error": "Failed to fetch history: ReadTimeout"},
-            self._probe({"success": True}),
+            self._probe(self._valid_probe()),
             "sun.sun",
+            upstream_reason=self._UPSTREAM,
         )
         assert classified is False
 
-    def test_malformed_response_is_never_classified(self) -> None:
+    def test_malformed_operation_is_never_classified(self) -> None:
         classified, _ = harness.classify_unfiltered_history_rejection(
             {"success": False, "error": {"code": "MALFORMED"}},
-            self._probe({"success": True}),
+            self._probe(self._valid_probe()),
             "sun.sun",
+            upstream_reason=self._UPSTREAM,
         )
         assert classified is False
 
     def test_missing_entity_blocks_classification(self) -> None:
         classified, why = harness.classify_unfiltered_history_rejection(
-            self._RECORDED, self._probe({"success": True}), None
+            self._RECORDED,
+            self._probe(self._valid_probe()),
+            None,
+            upstream_reason=self._UPSTREAM,
         )
         assert classified is False
         assert "no state-confirmed entity" in why
+
+    def test_non_naming_upstream_reason_is_rejected(self) -> None:
+        classified, why = harness.classify_unfiltered_history_rejection(
+            self._RECORDED,
+            self._probe(self._valid_probe()),
+            "sun.sun",
+            upstream_reason="some unrelated upstream text",
+        )
+        assert classified is False
+        assert "cause not established" in why
+
+
+class TestHistoryEnvironmentQualifier:
+    """The environment capability qualifier is offline-safe and caches."""
+
+    def setup_method(self) -> None:
+        harness.reset_history_environment_cache()
+
+    def teardown_method(self) -> None:
+        # A cached qualification must never leak into later suites in the
+        # same process (e.g. E2E checks executed by make test-all).
+        harness.reset_history_environment_cache()
+
+    def test_no_credentials_short_circuits_without_network(self) -> None:
+        assert harness.qualify_history_environment_contract("", "") is None
+
+    def test_result_is_cached_per_identity(self, monkeypatch) -> None:
+        harness.reset_history_environment_cache()
+        calls: list[str] = []
+
+        class FakeResponse:
+            def __init__(self, status, body=None):
+                self.status_code = status
+                self._body = body or {}
+
+            def json(self):
+                return self._body
+
+        class FakeRequests:
+            RequestException = Exception
+
+            @staticmethod
+            def get(url, **params):
+                calls.append(url)
+                if "filter_entity_id" in url:
+                    return FakeResponse(200)
+                return FakeResponse(400, {"message": "filter_entity_id is missing"})
+
+        monkeypatch.setitem(__import__("sys").modules, "requests", FakeRequests)
+        first = harness.qualify_history_environment_contract("http://ha.local", "token")
+        second = harness.qualify_history_environment_contract("http://ha.local", "token")
+        assert first == second == "filter_entity_id is missing"
+        assert len(calls) == 2, "qualification must be cached after the first run"
+
+    def test_non_naming_body_is_not_qualified(self, monkeypatch) -> None:
+        harness.reset_history_environment_cache()
+
+        class FakeResponse:
+            def __init__(self, status, body=None):
+                self.status_code = status
+                self._body = body or {}
+
+            def json(self):
+                return self._body
+
+        class FakeRequests:
+            RequestException = Exception
+
+            @staticmethod
+            def get(url, **params):
+                if "filter_entity_id" in url:
+                    return FakeResponse(200)
+                return FakeResponse(400, {"message": "unrelated upstream failure"})
+
+        monkeypatch.setitem(__import__("sys").modules, "requests", FakeRequests)
+        assert harness.qualify_history_environment_contract("http://ha.local", "token") is None

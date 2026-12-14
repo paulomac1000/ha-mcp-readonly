@@ -87,12 +87,22 @@ jobs:
       - name: Test exact release source and build wheel
         env:
           RELEASE_SHA: ${{ steps.revision.outputs.sha }}
+          RELEASE_TAG: ${{ steps.revision.outputs.tag }}
         run: |
+          set -euo pipefail
           # Independent version-tag consistency check for versioned releases.
-          # SHA-only artifact publication has no tag to bind and skips this.
-          if [[ -n "${{ steps.revision.outputs.tag }}" ]]; then
-            expected="${{ steps.revision.outputs.tag }}"
-            expected="${expected#v}"
+          # The release tag travels as data through the environment (never
+          # interpolated into this script) and is validated against the strict
+          # vX.Y.Z release shape before any use, so hostile tag names stay
+          # inert. SHA-only artifact publication has no tag to bind and skips
+          # this step entirely.
+          if [[ -z "$RELEASE_TAG" ]]; then
+            echo "SHA-only publication: no release tag to bind"
+          elif [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::release tag does not match the vX.Y.Z release shape; refusing to bind versions" >&2
+            exit 1
+          else
+            expected="${RELEASE_TAG#v}"
             declared="$(python3 -c 'import ast; print(next(n.value.value for n in ast.parse(open("version.py", encoding="utf-8").read()).body if isinstance(n, ast.Assign) and getattr(n.targets[0], "id", None) == "__version__"))')"
             [[ "$declared" == "$expected" ]] \
               || { echo "::error::version.py declares '$declared' but release tag requires '$expected'"; exit 1; }

@@ -14,6 +14,7 @@ observed Home Assistant instance are marked xfail with a clear reason.
 """
 
 import json
+import os
 
 import pytest
 import requests
@@ -64,7 +65,7 @@ def _list_tools():
 # nested-failure shape. Anything else stays a hard failure.
 _RECORDED_ENVIRONMENT_FAILURES: dict[str, str] = {
     "get_recent_state_changes": "Failed to fetch history: 400",
-    "get_startup_errors": "startup marker",
+    "get_startup_errors": "Could not find startup marker in logs",
 }
 
 
@@ -391,8 +392,14 @@ def test_tool_smoke(tool_name, params):
 
                 entity = discover_live_context().get("entity_id")
                 operation = data.get("result", data) if isinstance(data, dict) else data
+                from .harness import qualify_history_environment_contract
+
+                upstream_reason = qualify_history_environment_contract(
+                    os.getenv("HA_URL", "http://localhost:8123"),
+                    os.getenv("HA_TOKEN", ""),
+                )
                 classified, why = classify_unfiltered_history_rejection(
-                    operation, _invoke_tool, entity
+                    operation, _invoke_tool, entity, upstream_reason=upstream_reason
                 )
                 if classified:
                     pytest.skip(f"{tool_name}: recorded environment condition holds ({why})")

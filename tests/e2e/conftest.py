@@ -56,14 +56,21 @@ def _server_running():
 
 
 def _call(name: str, **params):
-    """Call a tool through the authenticated REST adapter."""
+    """Call a tool through the authenticated REST adapter.
+
+    Harness callers may pass ``_budget_s`` (remaining discovery budget in
+    seconds); it is consumed here and shrinks the transport timeout so a
+    request cannot outlive the applicable discovery budget.
+    """
     import requests
 
+    budget_s = params.pop("_budget_s", None)
+    timeout = min(60.0, float(budget_s)) if isinstance(budget_s, (int, float)) else 60
     response = requests.post(
         f"{REST_API_URL}/api/tools/{name}",
         json=params,
         headers=REST_HEADERS,
-        timeout=60,
+        timeout=timeout,
     )
     response.raise_for_status()
     payload = response.json()
