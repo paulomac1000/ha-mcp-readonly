@@ -73,20 +73,58 @@ if [[ -n "$INTENDED_TAG" ]]; then
     echo "ADMISSION_FAILED: tag $INTENDED_TAG already exists on origin; release tags are immutable" >&2
     exit 1
   fi
-  declared="$(git show "$EXPECTED_SHA:version.py" \
-    | sed -n 's/^__version__ = "\(.*\)"$/\1/p')"
+  declared="$(git show "$EXPECTED_SHA:version.py" | python3 -c '
+import ast, sys
+tree = ast.parse(sys.stdin.read())
+print(next(
+    node.value.value
+    for node in tree.body
+    if isinstance(node, ast.Assign)
+    and getattr(node.targets[0], "id", None) == "__version__"
+))')"
   [[ "$declared" == "$intended_version" ]] \
     || { echo "ADMISSION_FAILED: version.py declares '$declared', intended tag $INTENDED_TAG" >&2; exit 1; }
-  pyproject_declared="$(git show "$EXPECTED_SHA:pyproject.toml" \
-    | sed -n 's/^version = "\(.*\)"$/\1/p')"
+  pyproject_declared="$(git show "$EXPECTED_SHA:pyproject.toml" | python3 -c '
+import sys, tomllib
+print(tomllib.load(sys.stdin.buffer)["project"]["version"])')"
   [[ "$pyproject_declared" == "$intended_version" ]] \
     || { echo "ADMISSION_FAILED: pyproject.toml declares '$pyproject_declared', intended tag $INTENDED_TAG" >&2; exit 1; }
-  stale_manifests="$(git show "$EXPECTED_SHA:tools/tool_manifests.json" \
-    | grep -ic "\"tool_version\": *\"$intended_version\"" || true)"
-  total_manifests="$(git show "$EXPECTED_SHA:tools/tool_manifests.json" \
-    | grep -ic '"tool_version":' || true)"
-  [[ "$stale_manifests" == "$total_manifests" && "$total_manifests" != "0" ]] \
-    || { echo "ADMISSION_FAILED: capability manifests do not all declare $intended_version" >&2; exit 1; }
+  # Structural manifest binding: parse the capability manifest JSON and
+  # require every tool_version declaration to equal the intended version.
+  # Compact and pretty encodings are equivalent; missing fields, malformed
+  # JSON and mismatched versions all reject admission.
+  git show "$EXPECTED_SHA:tools/tool_manifests.json" | python3 -c '
+import json
+import sys
+
+intended = sys.argv[1]
+try:
+    data = json.load(sys.stdin)
+except ValueError as exc:
+    sys.exit(f"ADMISSION_FAILED: capability manifest is not valid JSON: {exc}")
+if not isinstance(data, dict) or not data:
+    sys.exit("ADMISSION_FAILED: capability manifest must be a non-empty object of tool entries")
+def declared_version(entry):
+    extensions = entry.get("extensions") if isinstance(entry, dict) else None
+    if isinstance(extensions, dict):
+        return extensions.get("tool_version")
+    return None
+
+missing = sorted(name for name, entry in data.items() if declared_version(entry) is None)
+if missing:
+    sys.exit(
+        "ADMISSION_FAILED: capability manifests missing tool_version declaration: "
+        + ", ".join(missing[:5])
+    )
+mismatched = sorted(
+    {str(v) for v in (declared_version(entry) for entry in data.values()) if v != intended}
+)
+if mismatched:
+    sys.exit(
+        f"ADMISSION_FAILED: capability manifests declare {mismatched}, "
+        f"intended tag requires {intended}"
+    )
+' "$intended_version" || exit 1
 fi
 
 required=(ci.yml ai-skills-policy.yml semgrep.yml official-client.yml precommit.yml migration-evidence.yml)

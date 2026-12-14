@@ -88,6 +88,51 @@ jobs:
         env:
           RELEASE_SHA: ${{ steps.revision.outputs.sha }}
         run: |
+          # Independent version-tag consistency check for versioned releases.
+          # SHA-only artifact publication has no tag to bind and skips this.
+          if [[ -n "${{ steps.revision.outputs.tag }}" ]]; then
+            expected="${{ steps.revision.outputs.tag }}"
+            expected="${expected#v}"
+            declared="$(python3 -c 'import ast; print(next(n.value.value for n in ast.parse(open("version.py", encoding="utf-8").read()).body if isinstance(n, ast.Assign) and getattr(n.targets[0], "id", None) == "__version__"))')"
+            [[ "$declared" == "$expected" ]] \
+              || { echo "::error::version.py declares '$declared' but release tag requires '$expected'"; exit 1; }
+            pyproject_declared="$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')"
+            [[ "$pyproject_declared" == "$expected" ]] \
+              || { echo "::error::pyproject.toml declares '$pyproject_declared' but release tag requires '$expected'"; exit 1; }
+            python3 -c 'import json, sys
+          intended = sys.argv[1]
+          with open("tools/tool_manifests.json", encoding="utf-8") as fh:
+              data = json.load(fh)
+          if not isinstance(data, dict) or not data:
+              sys.exit("::error::capability manifest must be a non-empty object of tool entries")
+          def declared_version(entry):
+              extensions = entry.get("extensions") if isinstance(entry, dict) else None
+              if isinstance(extensions, dict):
+                  return extensions.get("tool_version")
+              return None
+
+          missing = sorted(
+              name for name, entry in data.items() if declared_version(entry) is None
+          )
+          if missing:
+              sys.exit(
+                  "::error::capability manifests missing tool_version declaration: "
+                  + ", ".join(missing[:5])
+              )
+          mismatched = sorted(
+              {
+                  str(v)
+                  for v in (declared_version(entry) for entry in data.values())
+                  if v != intended
+              }
+          )
+          if mismatched:
+              sys.exit(
+                  f"::error::capability manifests declare {mismatched} "
+                  f"but release tag requires {intended}"
+              )
+          ' "$expected"
+          fi
           python -m pip install -c constraints-ci.txt '.[dev]' build setuptools wheel
           ruff check .
           ruff format --check .
