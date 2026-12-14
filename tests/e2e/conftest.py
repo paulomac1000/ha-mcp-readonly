@@ -65,7 +65,7 @@ def _call(name: str, **params):
     import requests
 
     budget_s = params.pop("_budget_s", None)
-    timeout = max(1, min(60, budget_s)) if isinstance(budget_s, (int, float)) else 60
+    timeout = min(60.0, float(budget_s)) if isinstance(budget_s, (int, float)) else 60
     response = requests.post(
         f"{REST_API_URL}/api/tools/{name}",
         json=params,

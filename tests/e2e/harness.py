@@ -180,6 +180,8 @@ def _filtered_probe_is_structurally_valid(data: object, entity: str) -> bool:
     changes = data["changes"]
     if not isinstance(changes, list) or not isinstance(data["total_changes"], int):
         return False
+    if data["total_changes"] < len(changes):
+        return False
     window = data["requested_utc_window"]
     if not isinstance(window, dict) or window.get("source") != "HA_RECORDER_HISTORY_API":
         return False

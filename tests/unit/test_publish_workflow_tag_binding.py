@@ -66,10 +66,12 @@ def _sandbox(root: Path, *, version: str = "2.6.6", manifests: dict | None = Non
 def _run_block(block: str, sandbox: Path, release_tag: str) -> subprocess.CompletedProcess[str]:
     script_path = sandbox / "bind_block.sh"
     script_path.write_text(block, encoding="utf-8")
+    import os
+
     return subprocess.run(
         ["bash", script_path.name],
         cwd=sandbox,
-        env={"RELEASE_TAG": release_tag, "PATH": "/usr/bin:/bin:/usr/local/bin"},
+        env={**os.environ, "RELEASE_TAG": release_tag},
         capture_output=True,
         text=True,
         timeout=60,

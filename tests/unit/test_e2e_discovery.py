@@ -526,6 +526,11 @@ class TestHistoryEnvironmentQualifier:
     def setup_method(self) -> None:
         harness.reset_history_environment_cache()
 
+    def teardown_method(self) -> None:
+        # A cached qualification must never leak into later suites in the
+        # same process (e.g. E2E checks executed by make test-all).
+        harness.reset_history_environment_cache()
+
     def test_no_credentials_short_circuits_without_network(self) -> None:
         assert harness.qualify_history_environment_contract("", "") is None
 

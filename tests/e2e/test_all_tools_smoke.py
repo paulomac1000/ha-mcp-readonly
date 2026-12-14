@@ -395,7 +395,8 @@ def test_tool_smoke(tool_name, params):
                 from .harness import qualify_history_environment_contract
 
                 upstream_reason = qualify_history_environment_contract(
-                    os.getenv("HA_URL", ""), os.getenv("HA_TOKEN", "")
+                    os.getenv("HA_URL", "http://localhost:8123"),
+                    os.getenv("HA_TOKEN", ""),
                 )
                 classified, why = classify_unfiltered_history_rejection(
                     operation, _invoke_tool, entity, upstream_reason=upstream_reason
