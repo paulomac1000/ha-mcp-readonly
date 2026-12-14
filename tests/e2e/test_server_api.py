@@ -113,7 +113,12 @@ class TestContextArtifacts:
         _post("/api/context/generate", json={"mode": "offline"}, timeout=10)
         terminal = {"completed", "error", "deadline_exceeded"}
         status_payload: dict[str, Any] = {}
-        for _ in range(30):
+        # Offline generation of the full context snapshot legitimately takes
+        # minutes on production-sized deployments (tens of MB of output); the
+        # poll window must cover the documented generation deadline instead of
+        # a lab-sized bound, otherwise the terminal branch is guessed from a
+        # still-running task.
+        for _ in range(240):
             status = _get("/api/context/status", timeout=5)
             assert status.status_code == 200
             status_payload = status.json()
