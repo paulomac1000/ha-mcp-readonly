@@ -100,37 +100,37 @@ jobs:
             [[ "$pyproject_declared" == "$expected" ]] \
               || { echo "::error::pyproject.toml declares '$pyproject_declared' but release tag requires '$expected'"; exit 1; }
             python3 -c 'import json, sys
-            intended = sys.argv[1]
-            with open("tools/tool_manifests.json", encoding="utf-8") as fh:
-                data = json.load(fh)
-            if not isinstance(data, dict) or not data:
-                sys.exit("::error::capability manifest must be a non-empty object of tool entries")
-            def declared_version(entry):
-                extensions = entry.get("extensions") if isinstance(entry, dict) else None
-                if isinstance(extensions, dict):
-                    return extensions.get("tool_version")
-                return None
+          intended = sys.argv[1]
+          with open("tools/tool_manifests.json", encoding="utf-8") as fh:
+              data = json.load(fh)
+          if not isinstance(data, dict) or not data:
+              sys.exit("::error::capability manifest must be a non-empty object of tool entries")
+          def declared_version(entry):
+              extensions = entry.get("extensions") if isinstance(entry, dict) else None
+              if isinstance(extensions, dict):
+                  return extensions.get("tool_version")
+              return None
 
-            missing = sorted(
-                name for name, entry in data.items() if declared_version(entry) is None
-            )
-            if missing:
-                sys.exit(
-                    "::error::capability manifests missing tool_version declaration: "
-                    + ", ".join(missing[:5])
-                )
-            mismatched = sorted(
-                {
-                    str(v)
-                    for v in (declared_version(entry) for entry in data.values())
-                    if v != intended
-                }
-            )
-            if mismatched:
-                sys.exit(
-                    f"::error::capability manifests declare {mismatched} "
-                    f"but release tag requires {intended}"
-                )
+          missing = sorted(
+              name for name, entry in data.items() if declared_version(entry) is None
+          )
+          if missing:
+              sys.exit(
+                  "::error::capability manifests missing tool_version declaration: "
+                  + ", ".join(missing[:5])
+              )
+          mismatched = sorted(
+              {
+                  str(v)
+                  for v in (declared_version(entry) for entry in data.values())
+                  if v != intended
+              }
+          )
+          if mismatched:
+              sys.exit(
+                  f"::error::capability manifests declare {mismatched} "
+                  f"but release tag requires {intended}"
+              )
           ' "$expected"
           fi
           python -m pip install -c constraints-ci.txt '.[dev]' build setuptools wheel

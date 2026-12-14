@@ -340,11 +340,17 @@ _LIVE_E2E_AVAILABLE = (
 _TOOL_CASES = _load_tool_cases() if _LIVE_E2E_AVAILABLE else []
 
 
-def _invoke_tool(tool_name: str, body: dict) -> dict:
-    """Invoke one tool through the REST adapter and return the parsed payload."""
+def _invoke_tool(tool_name: str, **params) -> dict:
+    """Invoke one tool through the REST adapter and return the nested
+    operation payload, matching the classifier's calling convention.
+
+    Transport failures keep an explicit ``{"success": False, "error": ...}``
+    shape; a successful envelope with a failed nested operation is unwrapped
+    so the classifier sees the operation result, never the outer envelope.
+    """
     resp = requests.post(
         f"{REST_API_URL}/api/tools/{tool_name}",
-        json=body,
+        json=params,
         headers=REST_HEADERS,
         timeout=120,
     )
@@ -353,7 +359,10 @@ def _invoke_tool(tool_name: str, body: dict) -> dict:
             "success": False,
             "error": {"code": f"HTTP_{resp.status_code}", "message": resp.text[:200]},
         }
-    return resp.json()
+    envelope = resp.json()
+    if isinstance(envelope, dict) and envelope.get("result") is not None:
+        return envelope["result"]
+    return envelope if isinstance(envelope, dict) else {"success": False, "error": "malformed"}
 
 
 @pytest.mark.parametrize("tool_name,params", _TOOL_CASES)
@@ -381,7 +390,10 @@ def test_tool_smoke(tool_name, params):
                 from .harness import classify_unfiltered_history_rejection
 
                 entity = discover_live_context().get("entity_id")
-                classified, why = classify_unfiltered_history_rejection(data, _invoke_tool, entity)
+                operation = data.get("result", data) if isinstance(data, dict) else data
+                classified, why = classify_unfiltered_history_rejection(
+                    operation, _invoke_tool, entity
+                )
                 if classified:
                     pytest.skip(f"{tool_name}: recorded environment condition holds ({why})")
                 pytest.fail(f"{tool_name}: {reason} ({why})")
