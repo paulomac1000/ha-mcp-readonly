@@ -106,7 +106,7 @@ def test_get_recent_state_changes_filtered_positive_path() -> None:
     )
 
     assert data["success"] is True
-    assert _CONTEXT["entity_id"] in json.dumps(data)[:4000], (
+    assert _CONTEXT["entity_id"] in str(data)[:4000], (
         "filtered history result must reference the requested entity scope"
     )
     changes = data.get("changes") or data.get("state_changes") or []
