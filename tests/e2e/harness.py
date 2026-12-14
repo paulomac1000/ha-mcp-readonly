@@ -14,7 +14,11 @@ CallFn = Any
 _TRACE_DISCOVERY_BUDGET = 10
 _TRACE_CACHE: dict[str, Any] = {}
 
-ABSENCE_ERROR_CODES = {None, "TRACE_NOT_RETAINED"}
+ABSENCE_ERROR_CODES = {"TRACE_NOT_RETAINED"}
+
+
+class TraceDiscoveryIncomplete(AssertionError):
+    """Budget exhaustion left candidates unchecked: absence is not proven."""
 
 
 def is_identifier(value: object) -> bool:
@@ -145,6 +149,7 @@ def discover_trace_owner(_call: CallFn) -> dict | None:
             "trace discovery could not list owners: " + "; ".join(listing_failures)
         )
 
+    total_candidates = len(candidates)
     candidates = candidates[:_TRACE_DISCOVERY_BUDGET]
     if not candidates:
         _TRACE_CACHE.clear()
@@ -185,6 +190,14 @@ def discover_trace_owner(_call: CallFn) -> dict | None:
         _TRACE_CACHE.clear()
         _TRACE_CACHE["error"] = message
         raise AssertionError(message)
+    if total_candidates > len(candidates):
+        message = (
+            f"trace discovery budget exhausted with unchecked candidates: "
+            f"{total_candidates} owners exist, checked {len(candidates)}"
+        )
+        _TRACE_CACHE.clear()
+        _TRACE_CACHE["error"] = message
+        raise TraceDiscoveryIncomplete(message)
     _TRACE_CACHE.clear()
     _TRACE_CACHE["owner"] = None
     return None

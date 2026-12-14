@@ -36,7 +36,7 @@ dispatch_only=(official-client.yml precommit.yml migration-evidence.yml)
 
 if [[ "$mode" == "--dispatch" ]]; then
   for workflow in "${dispatch_only[@]}"; do
-    gh workflow run "$workflow" --ref main
+    "$gh_bin" workflow run "$workflow" --ref main
     echo "dispatched $workflow"
   done
   echo "wait for completion, then run: $0 $sha"
