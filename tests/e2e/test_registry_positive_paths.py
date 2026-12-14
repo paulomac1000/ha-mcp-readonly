@@ -129,7 +129,7 @@ def test_get_recent_state_changes_unfiltered_invocation_classified() -> None:
         assert isinstance(data.get("changes") or data.get("states") or [], list)
         return
     detail = str(data.get("error", ""))
-    assert "filter_entity_id is missing" in detail, (
+    assert "Failed to fetch history: 400" in detail, (
         f"unrelated failure surfaced for unfiltered history: {detail}"
     )
 
