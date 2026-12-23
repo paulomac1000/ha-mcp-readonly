@@ -17,7 +17,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 ### Fixed
 
-- History requests now send `end_time`. Without it, Home Assistant returns only the first day after the start, so windows longer than 24 hours (`get_history_stats`, history summaries, batch history, and related tools) silently stopped after one day.
+- MCP history tools now send `end_time` on `/api/history/period` requests: `get_history_stats`, `get_entity_state_history_summary`, `get_history_batch`, `entity_get_context_tree`, `investigate_entity`, and `get_automation_usage_stats`. Without it, Home Assistant returns only the first day after the start, so windows longer than 24 hours in those tools silently stopped after one day. `get_recent_state_changes` already sent `end_time` and now uses the shared URL builder.
 
 ## [2.6.7] - 2026-12-14
 ### Fixed
