@@ -14,6 +14,11 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+### Fixed
+
+- History requests now send `end_time`. Without it, Home Assistant returns only the first day after the start, so windows longer than 24 hours (`get_history_stats`, history summaries, batch history, and related tools) silently stopped after one day.
+
 ## [2.6.7] - 2026-12-14
 ### Fixed
 

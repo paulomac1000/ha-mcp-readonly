@@ -869,10 +869,14 @@ class TestGetHistoryBatch:
 
         assert len(captured_urls) == 1
         url = captured_urls[0]
-        assert "%3A" not in url, f"URL contains encoded colon: {url}"
-        assert "%2B" not in url, f"URL contains encoded plus: {url}"
-        assert "%2E" not in url, f"URL contains encoded dot: {url}"
-        assert "T" in url and ":" in url, f"URL missing raw ISO datetime: {url}"
+        path, query = url.split("?", 1)
+        assert "%3A" not in path, f"History path contains encoded colon: {url}"
+        assert "%2B" not in path, f"History path contains encoded plus: {url}"
+        assert "%2E" not in path, f"History path contains encoded dot: {url}"
+        assert "T" in path and ":" in path, f"URL missing raw ISO datetime: {url}"
+        assert "end_time=" in query
+        assert "%2B00%3A00" in query
+        assert "+00:00" not in query
 
     def test_history_too_many_entities(self, mock_mcp, config_path, ha_url, ha_token):
         register_state_tools(mock_mcp, ha_url, ha_token, config_path)
