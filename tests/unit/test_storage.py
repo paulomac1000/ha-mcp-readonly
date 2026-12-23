@@ -293,6 +293,19 @@ class TestHistoryStats:
         assert data["analysis"]["max"] == 22.0
 
     @pytest.mark.asyncio
+    async def test_history_request_includes_end_time(self, mock_mcp, config_path):
+        history = [[{"state": "21.5", "last_changed": "2025-01-01T00:00:00Z"}]]
+        with patch(
+            "tools.storage.make_ha_request",
+            return_value={"success": True, "data": history},
+        ) as mock_request:
+            register_storage_tools(mock_mcp, config_path, "http://ha", "token")
+            await mock_mcp._tools["get_history_stats"]("sensor.temp", hours_back=48)
+        called_url = mock_request.call_args[0][2]
+        assert "end_time=" in called_url
+        assert "%2B00%3A00" in called_url
+
+    @pytest.mark.asyncio
     async def test_categorical_analysis(self, mock_mcp, config_path):
         history = [
             [

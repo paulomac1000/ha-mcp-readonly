@@ -369,6 +369,7 @@ class TestGetEntityStateHistorySummary:
 
         called_url = mock_request.call_args[0][2]
         assert "minimal_response=false" in called_url
+        assert "end_time=" in called_url
 
     @pytest.mark.asyncio
     async def test_detail_level_summary_uses_minimal_response(self):

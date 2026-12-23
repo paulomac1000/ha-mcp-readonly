@@ -29,7 +29,7 @@ from datetime import datetime
 from email.message import Message
 from pathlib import Path
 from typing import Any, cast
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 import requests
 
@@ -820,6 +820,7 @@ def _build_history_url(
     start_time: datetime,
     entity_id: str | None = None,
     minimal: bool = True,
+    end_time: datetime | None = None,
 ) -> str:
     """
     Build a Home Assistant history API URL path with proper parameters.
@@ -827,12 +828,18 @@ def _build_history_url(
     Centralises the ``/api/history/period/`` URL construction to prevent
     divergence and URL-encoding bugs across tools.
 
+    Home Assistant returns only the first day after ``start_time`` when
+    ``end_time`` is omitted. Callers that request a longer window must pass
+    ``end_time``.
+
     Args:
         start_time: Start time for the history query (uses ``.isoformat()``
             raw — no ``urllib.parse.quote``, so colons and plus signs are
-            sent as-is, which HA accepts).
+            sent as-is, which HA accepts in the path).
         entity_id: Optional entity ID or comma-separated list to filter by.
         minimal: When True, appends ``&minimal_response=true`` (default).
+        end_time: Optional end of the history window. Encoded as a query
+            value so the ``+`` in a UTC offset is not read as a space.
 
     Returns:
         A URL path string ready for use with ``make_ha_request``.
@@ -840,12 +847,16 @@ def _build_history_url(
     minimal_str = "true" if minimal else "false"
     start_str = start_time.isoformat()
     if entity_id:
-        return (
+        url = (
             f"/api/history/period/{start_str}"
             f"?filter_entity_id={entity_id}"
             f"&minimal_response={minimal_str}"
         )
-    return f"/api/history/period/{start_str}?minimal_response={minimal_str}"
+    else:
+        url = f"/api/history/period/{start_str}?minimal_response={minimal_str}"
+    if end_time is not None:
+        url += f"&end_time={quote(end_time.isoformat(), safe='')}"
+    return url
 
 
 # Backward-compatible aliases

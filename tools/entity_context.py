@@ -49,7 +49,7 @@ def _do_entity_get_context_tree(
     history_response = make_ha_request(
         ha_url,
         ha_token,
-        _build_history_url(start_time, entity_id=entity_id, minimal=True),
+        _build_history_url(start_time, entity_id=entity_id, minimal=True, end_time=end_time),
     )
 
     history_entries = []

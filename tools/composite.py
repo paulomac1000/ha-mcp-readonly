@@ -529,8 +529,11 @@ def _do_investigate_entity(
 
         history_success: bool | None = None
         if include_history and primary_entity and ha_url and ha_token:
-            start_time = datetime.now(UTC) - timedelta(hours=min(hours_back, 168))
-            url = _build_history_url(start_time, entity_id=primary_entity, minimal=True)
+            end_time = datetime.now(UTC)
+            start_time = end_time - timedelta(hours=min(hours_back, 168))
+            url = _build_history_url(
+                start_time, entity_id=primary_entity, minimal=True, end_time=end_time
+            )
             hist_res = make_ha_request(ha_url, ha_token, url)
             if hist_res["success"] and hist_res["data"] and hist_res["data"][0]:
                 history_success = True

@@ -853,7 +853,8 @@ def _do_get_history_batch(
     hours_back = min(int(hours_back), 168)
     limit = min(int(limit), 50)
 
-    start_time = datetime.now(UTC) - timedelta(hours=hours_back)
+    end_time = datetime.now(UTC)
+    start_time = end_time - timedelta(hours=hours_back)
 
     ids_list = [e.strip() for e in entity_ids.split(",") if e.strip()]
     if not ids_list:
@@ -868,7 +869,7 @@ def _do_get_history_batch(
 
     ids_param = ",".join(ids_list)
 
-    url = _build_history_url(start_time, entity_id=ids_param, minimal=True)
+    url = _build_history_url(start_time, entity_id=ids_param, minimal=True, end_time=end_time)
 
     result = make_ha_request(ha_url, ha_token, url)
     if not result["success"]:

@@ -1380,12 +1380,13 @@ def _do_get_automation_usage_stats(
                 if eid not in states_dict:
                     missing_entities.append(eid)
 
-    start_dt = datetime.now(UTC) - timedelta(hours=hours_back)
+    end_dt = datetime.now(UTC)
+    start_dt = end_dt - timedelta(hours=hours_back)
     start_time = start_dt.isoformat()
     history_result = make_ha_request(
         ha_url,
         ha_token,
-        _build_history_url(start_dt, entity_id=entity_id, minimal=False),
+        _build_history_url(start_dt, entity_id=entity_id, minimal=False, end_time=end_dt),
     )
 
     last_run = None
@@ -1506,7 +1507,12 @@ def _do_get_automation_usage_stats(
                 entity_hist_result = make_ha_request(
                     ha_url,
                     ha_token,
-                    _build_history_url(start_dt, entity_id=history_filter, minimal=False),
+                    _build_history_url(
+                        start_dt,
+                        entity_id=history_filter,
+                        minimal=False,
+                        end_time=end_dt,
+                    ),
                 )
                 if entity_hist_result.get("success") and isinstance(
                     entity_hist_result.get("data"), list

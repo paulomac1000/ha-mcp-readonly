@@ -521,8 +521,9 @@ def _do_get_history_stats(
 
     hours_back = min(hours_back, 168)
 
-    start_time = datetime.now(UTC) - timedelta(hours=hours_back)
-    url = _build_history_url(start_time, entity_id=entity_id, minimal=True)
+    end_time = datetime.now(UTC)
+    start_time = end_time - timedelta(hours=hours_back)
+    url = _build_history_url(start_time, entity_id=entity_id, minimal=True, end_time=end_time)
 
     res = make_ha_request(ha_url, ha_token, url)
     if not res["success"] or not res["data"] or not res["data"][0]:

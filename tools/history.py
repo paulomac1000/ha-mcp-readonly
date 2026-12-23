@@ -13,7 +13,6 @@ import re
 from collections import Counter, defaultdict
 from datetime import UTC, datetime, timedelta
 from typing import Any
-from urllib.parse import urlencode
 
 from tools.history_cursor import (
     CursorError,
@@ -116,7 +115,10 @@ def _do_get_entity_state_history_summary(
     start_time = end_time - timedelta(hours=hours_back)
 
     url = _build_history_url(
-        start_time, entity_id=entity_id, minimal=(detail_level == "summary" or compact)
+        start_time,
+        entity_id=entity_id,
+        minimal=(detail_level == "summary" or compact),
+        end_time=end_time,
     )
     result = make_ha_request(ha_url, ha_token, url)
 
@@ -1548,8 +1550,7 @@ def _do_get_recent_state_changes(
         else ()
     )
 
-    url = _build_history_url(start_time, entity_id=entity_ids, minimal=True)
-    url += f"&{urlencode({'end_time': end_time.isoformat()})}"
+    url = _build_history_url(start_time, entity_id=entity_ids, minimal=True, end_time=end_time)
     result = make_ha_request(ha_url, ha_token, url)
     if not result["success"]:
         return _error_response(f"Failed to fetch history: {result.get('error')}")

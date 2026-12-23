@@ -903,6 +903,22 @@ class TestBuildHistoryUrl:
         assert "filter_entity_id=light.a,light.b" in url
         assert "%2C" not in url
 
+    def test_end_time_is_encoded_query_value(self):
+        from datetime import UTC, datetime
+
+        from tools.utils import _build_history_url
+
+        start = datetime(2025, 6, 10, 12, 30, 0, tzinfo=UTC)
+        end = datetime(2025, 6, 12, 12, 30, 0, tzinfo=UTC)
+        url = _build_history_url(start, entity_id="sensor.temp", end_time=end)
+        assert url == (
+            "/api/history/period/2025-06-10T12:30:00+00:00"
+            "?filter_entity_id=sensor.temp"
+            "&minimal_response=true"
+            "&end_time=2025-06-12T12%3A30%3A00%2B00%3A00"
+        )
+        assert "+00:00" not in url.split("?", 1)[1]
+
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
