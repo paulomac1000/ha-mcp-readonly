@@ -21,7 +21,13 @@ from typing import Any
 
 import yaml
 
-from tools.automations import _get_automation_by_id_or_alias, _load_automations
+from tools.automation_sources import (
+    SOURCE_ERROR_STATUSES,
+    get_catalog_item,
+    load_automation_catalog,
+    registry_automation_entities,
+    resolve_automation_owner,
+)
 from tools.utils import (
     _error_response,
     _success_response,
@@ -600,9 +606,10 @@ async def _do_get_automation_codes_batch(config_path: str, automation_ids: str) 
     """
     BATCH - Get YAML code for multiple automations in one call.
 
-    Loads automations.yaml once and returns the code (without 'id' field)
-    for each requested automation. Much more efficient than calling
-    get_automation_code N times in sequence.
+    Loads the automation source catalog once and returns the code (without
+    the 'id' field) for each requested automation, with per-item source
+    provenance. Much more efficient than calling get_automation_code N times
+    in sequence.
 
     Args:
         config_path: Path to HA config directory
@@ -626,17 +633,46 @@ async def _do_get_automation_codes_batch(config_path: str, automation_ids: str) 
     if not ids:
         return _error_response("No automation IDs provided")
 
-    try:
-        data = _load_automations(config_path)
-    except Exception as e:
-        return _error_response(f"Failed to load automations.yaml: {e}")
+    catalog = load_automation_catalog(config_path)
+    if catalog["status"] in SOURCE_ERROR_STATUSES:
+        return _error_response(
+            {
+                "code": "SOURCE_UNAVAILABLE",
+                "message": f"Automation sources are {catalog['status']}",
+                "retryable": False,
+                "details": {"source_status": catalog["status"]},
+            }
+        )
 
+    registry_entities = registry_automation_entities(config_path)
     results = {}
     errors = []
     found_count = 0
 
     for automation_id in ids:
-        item = _get_automation_by_id_or_alias(data, automation_id)
+        resolution = resolve_automation_owner(automation_id, catalog, registry_entities)
+        if resolution["identity_status"] == "conflict":
+            conflicts = resolution.get("conflicts", [])
+            errors.append(
+                {
+                    "automation_id": automation_id,
+                    "error": "identity conflict",
+                    "conflicts": conflicts,
+                }
+            )
+            results[automation_id] = {
+                "found": False,
+                "error": "Ambiguous automation identity; see conflicts",
+                "identity_conflict": True,
+            }
+            continue
+
+        item: dict[str, Any] | None = None
+        owner: dict[str, Any] = {}
+        if resolution["identity_status"] == "resolved" and resolution["owner"]:
+            owner = resolution["owner"]
+            item = get_catalog_item(catalog, owner)
+
         if not item:
             errors.append({"automation_id": automation_id, "error": "not found"})
             results[automation_id] = {"found": False, "error": "Automation not found"}
@@ -654,6 +690,9 @@ async def _do_get_automation_codes_batch(config_path: str, automation_ids: str) 
                 "alias": item.get("alias"),
                 "automation_id": auto_id_value,
                 "code": code,
+                "source_type": owner.get("source_type"),
+                "source_path": owner.get("source_path"),
+                "package": owner.get("package"),
             }
             found_count += 1
 

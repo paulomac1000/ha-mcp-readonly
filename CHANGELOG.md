@@ -14,6 +14,23 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+### Added
+
+- Canonical bounded automation-owner resolution (`tools/automation_sources.py`): source discovery across the root `automations.yaml`, the `automation:` configuration key (inline, `!include`, and directory include forms) and `homeassistant.packages`, with typed `absent`/`unreadable`/`malformed`/`unsupported` source outcomes, path containment with symlink protection, cycle/depth/file/byte budgets, and explicit coverage reporting. Incomplete traversal is never reported as verified absence. (#106)
+- Typed source provenance (`source_type`, `source_path`, `package`) and identity fields on `get_automation_code`, `get_automation_codes_batch`, `get_automation_usage_stats`, `get_automation_entity_id`, `get_automation_file_location`, and `resolve_blueprint_automation` responses; tool wrappers preserve typed identity-conflict and source-status fields on failures.
+
+### Changed
+
+- Automation identity resolution is exact-only: full entity_id, registry unique_id, YAML id, or unambiguous alias. Fuzzy partial-name and substring alias matching is removed; duplicate aliases, duplicate YAML ids, and registry/source conflicts return a typed identity-conflict error listing all candidates instead of silently selecting the first match. (#106)
+- `get_automation_usage_stats` derives the runtime entity from the registry unique_id join instead of slugging the YAML id/alias, and reports `history_status`; when the history dependency fails, `run_count` and `is_working` are `null` (typed unavailable) instead of fabricated zero/false values. (#106)
+
+### Fixed
+
+- Package-defined and include-referenced automations are no longer invisible to code, batch, usage, entity-id, file-location, and blueprint-resolution lookups. (#106)
+- Malformed or unreadable `automations.yaml` no longer masquerades as an empty automation set; `list_automations` and owner lookups return typed source errors instead of absence. (#106)
+- `get_automation_file_location` locates automations in their actual source file (root file, include target, or package) instead of always scanning `automations.yaml`. (#106)
+
 ## [2.6.7] - 2026-12-14
 ### Fixed
 
