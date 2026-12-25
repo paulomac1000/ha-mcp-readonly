@@ -292,6 +292,54 @@ def _is_include_tag(value: Any, tags: frozenset[str]) -> bool:
     return isinstance(value, HomeAssistantTag) and value.tag in tags
 
 
+def _walk_yaml_files(
+    real_dir: str,
+    config_root_real: str,
+    budget: DiscoveryBudget,
+    unsupported: list[dict[str, str]],
+) -> tuple[list[str], bool]:
+    """Recursively collect ``.yaml`` files under a directory, bounded.
+
+    Home Assistant directory includes scan recursively and consider only the
+    ``.yaml`` extension (``.yml`` is ignored). Directory traversal is
+    contained to the configuration root (symlinked subtrees that escape are
+    skipped with a typed diagnostic) and bounded by the entry budget.
+    """
+    collected: list[str] = []
+    seen_dirs: set[str] = set()
+    stack = [real_dir]
+    complete = True
+    while stack:
+        current = stack.pop()
+        real_current = os.path.realpath(current)
+        if real_current in seen_dirs:
+            continue
+        seen_dirs.add(real_current)
+        try:
+            entries = sorted(os.listdir(current))
+        except OSError:
+            complete = False
+            continue
+        for entry in entries:
+            path = os.path.join(current, entry)
+            contained = _contained_real_path(config_root_real, path)
+            if contained is None:
+                _note_unsupported(unsupported, "path_escaped_or_cycle", entry)
+                continue
+            if len(collected) >= MAX_DIR_ENTRIES:
+                budget.limits_hit.append(f"max_dir_entries({MAX_DIR_ENTRIES})")
+                return collected, False
+            try:
+                st = os.lstat(contained)
+            except OSError:
+                continue
+            if stat.S_ISDIR(st.st_mode):
+                stack.append(contained)
+            elif entry.endswith(".yaml") and stat.S_ISREG(st.st_mode):
+                collected.append(contained)
+    return sorted(set(collected)), complete
+
+
 def _load_dir_family(
     real_dir: str,
     family: str,
@@ -300,52 +348,43 @@ def _load_dir_family(
     chain: frozenset[str],
     unsupported: list[dict[str, str]],
 ) -> tuple[list[tuple[dict[str, Any], str]], dict[str, tuple[dict[str, Any], str]], bool]:
-    """Load ``*.yaml`` files of one directory per Home Assistant family.
+    """Load one directory per official Home Assistant include semantics.
 
-    ``list`` family: every document must be a list; its items are returned
-    as ``(item, owning_file)`` records. ``named`` family: every document
-    must be a mapping whose top-level keys name the entries; merge variants
-    merge same-key content, plain variants treat duplicate keys as malformed
-    input. For the packages caller, ``package_map`` preserves the document
-    key (the package name) together with the owning file.
+    Documented semantics (splitting_configuration and packages docs):
 
-    Returns ``(records, package_map, complete)``.
+    - ``include_dir_list``: each ``.yaml`` file contributes ONE list entry
+      (in practice a single automation mapping per file); the walk is
+      recursive and ordered alphanumerically.
+    - ``include_dir_merge_list``: every file must contain a list; all lists
+      are concatenated in file order.
+    - ``include_dir_named``: each file contributes one mapping entry keyed by
+      its filename (without extension) — the package name for packages.
+    - ``include_dir_merge_named``: every file must contain a mapping; the
+      documents are merged by their top-level keys.
+
+    Record-level provenance always points at the exact originating file and
+    is assigned before any merge, so merged content never adopts the last
+    contributing file's path.
     """
     records: list[tuple[dict[str, Any], str]] = []
     package_map: dict[str, tuple[dict[str, Any], str]] = {}
-    merge = "merge" in family
-    named = family.endswith("named")
-    merged: dict[str, tuple[dict[str, Any], str]] = {}
+    files, complete = _walk_yaml_files(real_dir, config_root_real, budget, unsupported)
+    named = family in ("include_dir_named", "include_dir_merge_named")
+    merge = family == "include_dir_merge_named"
+    merged_named: dict[str, tuple[list[Any], list[str]]] = {}
     duplicate_keys = False
 
-    try:
-        entries = sorted(os.listdir(real_dir))[:MAX_DIR_ENTRIES]
-    except OSError as exc:
-        unsupported.append({"reason": "unreadable_directory", "detail": str(exc)})
-        return records, package_map, False
-
-    try:
-        total_entries = len(os.listdir(real_dir))
-    except OSError:
-        total_entries = len(entries)
-    complete = total_entries <= MAX_DIR_ENTRIES
-    if not complete:
-        budget.limits_hit.append(f"max_dir_entries({MAX_DIR_ENTRIES})")
-
-    for entry in entries:
-        if not entry.endswith((".yaml", ".yml")):
-            continue
-        real_file = _contained_real_path(config_root_real, os.path.join(real_dir, entry))
-        if real_file is None or real_file in chain:
-            unsupported.append({"reason": "path_escaped_or_cycle", "detail": entry})
+    for real_file in files:
+        if real_file in chain:
+            _note_unsupported(unsupported, "path_escaped_or_cycle", real_file)
             continue
         data, status, _detail = _read_yaml_source(real_file, config_root_real, budget)
         rel = _relative_to_config(config_root_real, real_file)
+        stem = os.path.splitext(os.path.basename(rel))[0]
         if status == STATUS_ABSENT:
             continue
         if status != STATUS_OK:
-            unsupported.append({"reason": f"dir_entry_{status}", "detail": entry})
-            # A present-but-unreadable entry may have held automations.
+            _note_unsupported(unsupported, f"dir_entry_{status}", entry_name(rel))
             complete = False
             continue
         if budget.exhausted():
@@ -354,48 +393,64 @@ def _load_dir_family(
             break
         if named:
             if not isinstance(data, dict):
-                unsupported.append({"reason": "dir_entry_not_mapping", "detail": entry})
+                _note_unsupported(unsupported, "dir_entry_not_mapping", entry_name(rel))
+                complete = False
+                continue
+            if family == "include_dir_named":
+                if stem in package_map:
+                    _note_unsupported(unsupported, "duplicate_named_filename", entry_name(rel))
+                records.append((data, rel))
+                package_map[stem] = (data, rel)
                 continue
             for key, value in data.items():
-                existing = merged.get(key)
-                if (
-                    merge
-                    and existing is not None
-                    and isinstance(existing[0], dict)
-                    and isinstance(value, dict)
-                ):
-                    merged[key] = ({**existing[0], **value}, rel)
-                elif (
-                    merge
-                    and existing is not None
-                    and isinstance(existing[0], list)
-                    and isinstance(value, list)
-                ):
-                    merged[key] = (existing[0] + value, rel)
-                else:
-                    if key in merged and not merge:
-                        duplicate_keys = True
-                    merged[key] = (value, rel)
-        else:
-            if not isinstance(data, list):
-                unsupported.append({"reason": "dir_entry_not_sequence", "detail": entry})
-                continue
-            for entry_item in data:
-                if isinstance(entry_item, dict):
-                    records.append((entry_item, rel))
+                bucket = merged_named.setdefault(key, ([], []))
+                bucket[0].append(value)
+                bucket[1].append(rel)
+            continue
+        if family == "include_dir_list":
+            if isinstance(data, dict):
+                records.append((data, rel))
+            else:
+                _note_unsupported(unsupported, "dir_entry_not_single_mapping", entry_name(rel))
+            continue
+        # include_dir_merge_list
+        if not isinstance(data, list):
+            _note_unsupported(unsupported, "dir_entry_not_sequence", entry_name(rel))
+            complete = False
+            continue
+        for entry_item in data:
+            if isinstance(entry_item, dict):
+                records.append((entry_item, rel))
 
-    if named:
-        for key, (value, rel) in merged.items():
-            if isinstance(value, list):
-                for entry_item in value:
-                    if isinstance(entry_item, dict):
-                        records.append((entry_item, rel))
-            if isinstance(value, dict):
-                records.append((value, rel))
-                package_map[key] = (value, rel)
-    if duplicate_keys and not merge:
-        unsupported.append({"reason": "duplicate_keys_non_merge_include", "detail": real_dir})
+    if family == "include_dir_merge_named":
+        for key, (values, rels) in merged_named.items():
+            if not merge and len(values) > 1:
+                duplicate_keys = True
+            combined: Any
+            if all(isinstance(v, dict) for v in values):
+                combined = {}
+                for value in values:
+                    combined = {**combined, **value}
+            else:
+                combined = [
+                    item
+                    for value in values
+                    for item in (value if isinstance(value, list) else [value])
+                ]
+            for value, rel in zip(values, rels):
+                for item in value if isinstance(value, list) else [value]:
+                    if isinstance(item, dict):
+                        records.append((item, rel))
+            if isinstance(combined, dict) and combined:
+                package_map[key] = (combined, rels[0])
+    if duplicate_keys:
+        _note_unsupported(unsupported, "duplicate_keys_non_merge_include", str(real_dir))
     return records, package_map, complete
+
+
+def entry_name(rel_path: str) -> str:
+    """Compact diagnostic label for a config-relative path."""
+    return rel_path
 
 
 def _resolve_automation_value(
@@ -476,7 +531,7 @@ def _resolve_automation_value(
             if real_dir is None or real_dir in chain:
                 unsupported.append({"reason": "path_escaped_or_cycle", "detail": value.value})
                 return records, sources, False
-            family = value.tag.removeprefix("include_dir_")
+            family = value.tag
             dir_records, _package_map, dir_complete = _load_dir_family(
                 real_dir, family, config_root_real, budget, chain, unsupported
             )
@@ -604,35 +659,50 @@ def load_automation_catalog(config_path: str | None) -> dict[str, Any]:
         if status == STATUS_OK:
             configuration_data = data
             config_complete = True
-            if isinstance(data, dict) and "automation" in data:
-                records, sources, complete = _resolve_automation_value(
-                    data["automation"],
-                    config_root_real,
-                    budget,
-                    frozenset({config_real}),
-                    1,
-                    unsupported,
-                    required_missing,
-                    "configuration.yaml",
+            automation_keys: list[str] = []
+            if isinstance(data, dict):
+                # Home Assistant supports labeled automation sections such as
+                # "automation ui:" and "automation manual:" alongside the
+                # plain "automation:" key (splitting_configuration docs).
+                automation_keys = sorted(
+                    str(key)
+                    for key in data
+                    if str(key) == "automation" or str(key).startswith("automation ")
                 )
-                for item, file_path in records:
-                    catalog["items"].append(
-                        {
-                            "item": item,
-                            "source_type": "automation_key",
-                            "source_path": file_path or "configuration.yaml",
-                            "package": None,
-                        }
-                    )
-                catalog["sources"].extend(sources)
-                for source in sources:
-                    real_source = _contained_real_path(
+                catalog["coverage"]["keys_considered"] = [
+                    "automation* (labeled keys included)",
+                    "homeassistant.packages",
+                ]
+                for automation_key in automation_keys:
+                    config_value: Any = data[automation_key]
+                    records, sources, key_complete = _resolve_automation_value(
+                        config_value,
                         config_root_real,
-                        os.path.join(config_root_real, str(source["path"])),
+                        budget,
+                        frozenset({config_real}),
+                        1,
+                        unsupported,
+                        required_missing,
+                        "configuration.yaml",
                     )
-                    if real_source is not None:
-                        covered_real_paths.add(real_source)
-                config_complete = complete
+                    for item, file_path in records:
+                        catalog["items"].append(
+                            {
+                                "item": item,
+                                "source_type": "automation_key",
+                                "source_path": file_path or "configuration.yaml",
+                                "package": None,
+                            }
+                        )
+                    catalog["sources"].extend(sources)
+                    for source in sources:
+                        real_source = _contained_real_path(
+                            config_root_real,
+                            os.path.join(config_root_real, str(source["path"])),
+                        )
+                        if real_source is not None:
+                            covered_real_paths.add(real_source)
+                    config_complete = config_complete and key_complete
 
             if not config_complete:
                 catalog["coverage"]["traversal_complete"] = False
@@ -696,10 +766,9 @@ def load_automation_catalog(config_path: str | None) -> dict[str, Any]:
                     )
                     catalog["coverage"]["traversal_complete"] = False
                 else:
-                    merge = "merge" in str(getattr(packages_value, "tag", ""))
                     _pkg_records, pkg_map, pkg_complete = _load_dir_family(
                         real_dir,
-                        "named" if not merge else "merge_named",
+                        str(getattr(packages_value, "tag", "include_dir_named")),
                         config_root_real,
                         budget,
                         frozenset({config_real}) if config_real else frozenset(),

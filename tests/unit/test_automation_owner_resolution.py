@@ -537,20 +537,18 @@ class TestReviewRemediationMatrix:
     def test_include_dir_list_documents_are_collected(self, mock_mcp, tmp_path):
         """F04: include_dir_list collects list documents with file provenance."""
         config, autos = self._dir_config(tmp_path, "include_dir_list")
-        (autos / "lights.yaml").write_text(
-            '- id: "aa1"\n  alias: "Dir List One"\n', encoding="utf-8"
-        )
-        (autos / "misc.yaml").write_text('- id: "aa2"\n  alias: "Dir List Two"\n', encoding="utf-8")
+        (autos / "lights.yaml").write_text('id: "aa1"\nalias: "Dir List One"\n', encoding="utf-8")
+        (autos / "misc.yaml").write_text('id: "aa2"\nalias: "Dir List Two"\n', encoding="utf-8")
         register_automation_tools(mock_mcp, config)
         data = json.loads(mock_mcp._tools["get_automation_code"]("Dir List Two"))
         assert data["success"] is True, data
         assert data["source_path"] == "autos/misc.yaml", data
 
     def test_include_dir_named_keeps_file_provenance(self, mock_mcp, tmp_path):
-        """F04: include_dir_named flattens mapping values with per-file provenance."""
+        """HA semantics: include_dir_named keys content by FILENAME."""
         config, autos = self._dir_config(tmp_path, "include_dir_named")
         (autos / "door.yaml").write_text(
-            'door_alert:\n  id: "dd1"\n  alias: "Dir Named One"\n',
+            'id: "dd1"\nalias: "Dir Named One"\n',
             encoding="utf-8",
         )
         register_automation_tools(mock_mcp, str(config))
@@ -616,9 +614,7 @@ class TestReviewRemediationMatrix:
         if os.name != "posix":
             pytest.skip("requires posix fifos")
         config, autos = self._dir_config(tmp_path, "include_dir_list")
-        (autos / "good.yaml").write_text(
-            '- id: "gg1"\n  alias: "Fifo Survivor"\n', encoding="utf-8"
-        )
+        (autos / "good.yaml").write_text('id: "gg1"\nalias: "Fifo Survivor"\n', encoding="utf-8")
         fifo_path = autos / "trap.yaml"
         os.mkfifo(fifo_path)
         try:

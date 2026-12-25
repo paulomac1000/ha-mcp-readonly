@@ -140,12 +140,13 @@ def test_load_dir_family_merge_named_merges_same_key(tmp_path):
     (pkg_dir / "a.yaml").write_text("pump:\n  id: '1'\n  extra_a: 1\n", encoding="utf-8")
     (pkg_dir / "b.yaml").write_text("pump:\n  id: '1'\n  extra_b: 2\n", encoding="utf-8")
     records, package_map, complete = _load_dir_family(
-        str(pkg_dir), "merge_named", str(root), DiscoveryBudget(), frozenset(), []
+        str(pkg_dir), "include_dir_merge_named", str(root), DiscoveryBudget(), frozenset(), []
     )
     assert complete is True
     assert "pump" in package_map
     payload = package_map["pump"][0]
     assert payload.get("extra_a") == 1 and payload.get("extra_b") == 2
+    assert package_map["pump"][1] == "pkgs/a.yaml"
 
 
 def test_load_dir_family_merge_named_list_ids(tmp_path):
@@ -154,11 +155,13 @@ def test_load_dir_family_merge_named_list_ids(tmp_path):
     pkg_dir.mkdir()
     (pkg_dir / "a.yaml").write_text("pump:\n  - id: '9'\n", encoding="utf-8")
     (pkg_dir / "b.yaml").write_text("pump:\n  - id: '8'\n", encoding="utf-8")
-    records, _package_map, complete = _load_dir_family(
-        str(pkg_dir), "merge_named", str(root), DiscoveryBudget(), frozenset(), []
+    records, package_map, complete = _load_dir_family(
+        str(pkg_dir), "include_dir_merge_named", str(root), DiscoveryBudget(), frozenset(), []
     )
     assert complete is True
     assert sorted(r[0].get("id") for r in records) == ["8", "9"]
+    # List-valued documents do not form a package payload mapping.
+    assert "pump" not in package_map
 
 
 def test_load_dir_family_merge_named_merges_lists(tmp_path):
@@ -168,23 +171,40 @@ def test_load_dir_family_merge_named_merges_lists(tmp_path):
     (pkg_dir / "a.yaml").write_text("pump:\n  - id: '1'\n", encoding="utf-8")
     (pkg_dir / "b.yaml").write_text("pump:\n  - id: '2'\n", encoding="utf-8")
     records, _package_map, complete = _load_dir_family(
-        str(pkg_dir), "merge_named", str(root), DiscoveryBudget(), frozenset(), []
+        str(pkg_dir), "include_dir_merge_named", str(root), DiscoveryBudget(), frozenset(), []
     )
     assert complete is True
     assert sorted(r[0].get("id") for r in records) == ["1", "2"]
 
 
-def test_load_dir_family_non_merge_duplicate_key_is_flagged(tmp_path):
+def test_load_dir_named_duplicate_filename_across_subdirs(tmp_path):
+    """HA requires globally unique filenames for named dir includes; collide typed."""
     root = tmp_path.resolve()
-    pkg_dir = tmp_path / "pkgs"
-    pkg_dir.mkdir()
-    (pkg_dir / "a.yaml").write_text("pump:\n  id: '1'\n", encoding="utf-8")
-    (pkg_dir / "b.yaml").write_text("pump:\n  id: '2'\n", encoding="utf-8")
+    autos = tmp_path / "autos"
+    (autos / "sub").mkdir(parents=True)
+    (autos / "door.yaml").write_text('id: "d1"\nalias: "Door A"\n', encoding="utf-8")
+    (autos / "sub" / "door.yaml").write_text('id: "d2"\nalias: "Door B"\n', encoding="utf-8")
     unsupported: list[dict[str, str]] = []
-    _records, _package_map, _complete = _load_dir_family(
-        str(pkg_dir), "named", str(root), DiscoveryBudget(), frozenset(), unsupported
+    records, package_map, _complete = _load_dir_family(
+        str(autos), "include_dir_named", str(root), DiscoveryBudget(), frozenset(), unsupported
     )
-    assert any(e["reason"] == "duplicate_keys_non_merge_include" for e in unsupported)
+    assert len(records) == 2
+    assert "door" in package_map
+    assert any(e["reason"] == "duplicate_named_filename" for e in unsupported)
+
+
+def test_load_dir_named_filename_is_identity(tmp_path):
+    """include_dir_named: the FILENAME keys the entry (HA docs), one doc per file."""
+    root = tmp_path.resolve()
+    autos = tmp_path / "autos"
+    autos.mkdir()
+    (autos / "door_alert.yaml").write_text('id: "n1"\nalias: "Named One"\n', encoding="utf-8")
+    records, package_map, _complete = _load_dir_family(
+        str(autos), "include_dir_named", str(root), DiscoveryBudget(), frozenset(), []
+    )
+    assert [r[0].get("id") for r in records] == ["n1"]
+    assert records[0][1] == "autos/door_alert.yaml"
+    assert "door_alert" in package_map
 
 
 def test_load_dir_family_entry_kinds(tmp_path):
@@ -204,7 +224,8 @@ def test_load_dir_family_entry_kinds(tmp_path):
     assert any(e["reason"] == "dir_entry_malformed" for e in unsupported)
 
 
-def test_load_dir_family_named_with_list_value(tmp_path):
+def test_load_dir_named_list_documents_are_one_entry(tmp_path):
+    """include_dir_named treats each document as the entry keyed by filename."""
     root = tmp_path.resolve()
     autos = tmp_path / "autos"
     autos.mkdir()
@@ -212,10 +233,11 @@ def test_load_dir_family_named_with_list_value(tmp_path):
         'labeled:\n  - id: "n1"\n    alias: "Named List"\n',
         encoding="utf-8",
     )
-    records, _package_map, _complete = _load_dir_family(
-        str(autos), "named", str(root), DiscoveryBudget(), frozenset(), []
+    records, package_map, _complete = _load_dir_family(
+        str(autos), "include_dir_named", str(root), DiscoveryBudget(), frozenset(), []
     )
-    assert [r[0].get("id") for r in records] == ["n1"]
+    assert "group" in package_map
+    assert package_map["group"][1] == "autos/group.yaml"
 
 
 def test_load_dir_family_max_dir_entries(tmp_path, monkeypatch):
@@ -462,6 +484,8 @@ def test_catalog_packages_include_escape(tmp_path):
 
 
 def test_catalog_packages_dir_named(tmp_path):
+    from tools.automation_sources import STATUS_OK
+
     (tmp_path / "automations.yaml").write_text("- []\n", encoding="utf-8")
     (tmp_path / "configuration.yaml").write_text(
         "homeassistant:\n  packages: !include_dir_named pkgs\n", encoding="utf-8"
@@ -469,7 +493,7 @@ def test_catalog_packages_dir_named(tmp_path):
     pkg_dir = tmp_path / "pkgs"
     pkg_dir.mkdir()
     (pkg_dir / "pump.yaml").write_text(
-        'pump_pack:\n  automation:\n    - id: "pp9"\n      alias: "Dir Pack Pump"\n',
+        'automation:\n  - id: "pp9"\n    alias: "Dir Pack Pump"\n',
         encoding="utf-8",
     )
     catalog = load_automation_catalog(str(tmp_path))
@@ -477,6 +501,7 @@ def test_catalog_packages_dir_named(tmp_path):
     assert len(catalog["items"]) == 1
     assert catalog["items"][0]["item"]["id"] == "pp9"
     assert catalog["items"][0]["source_path"] == "pkgs/pump.yaml"
+    assert catalog["items"][0]["package"] == "pump"
 
 
 def test_catalog_packages_dir_include_escape(tmp_path):
