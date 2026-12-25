@@ -19,6 +19,7 @@ identities, no network access.
 import asyncio
 import json
 import os
+import pathlib
 from unittest.mock import patch
 
 import pytest
@@ -507,3 +508,306 @@ class TestMixedBatch:
         assert missing["found"] is False
         assert data["found_count"] == 1
         assert data["error_count"] == 1
+
+
+class TestReviewRemediationMatrix:
+    """Discriminating regressions for the F01-F11 review findings."""
+
+    def test_required_missing_include_yields_typed_partial(self, mock_mcp, tmp_path):
+        """F01: a missing required include is partial, never verified absence."""
+        (tmp_path / "automations.yaml").write_text("- []\n", encoding="utf-8")
+        (tmp_path / "configuration.yaml").write_text(
+            "automation: !include missing_extra.yaml\n", encoding="utf-8"
+        )
+        register_automation_tools(mock_mcp, str(tmp_path))
+        data = json.loads(mock_mcp._tools["get_automation_code"]("Whatever"))
+        assert data["success"] is False, data
+        assert data["source_status"] == "partial", data
+        assert "missing_extra.yaml" in json.dumps(data["coverage"]), data
+
+    def _dir_config(self, tmp_path, tag: str) -> str:
+        (tmp_path / "automations.yaml").write_text("- []\n", encoding="utf-8")
+        (tmp_path / "configuration.yaml").write_text(
+            f"automation: !{tag} autos\n", encoding="utf-8"
+        )
+        autos = tmp_path / "autos"
+        autos.mkdir()
+        return str(tmp_path), autos
+
+    def test_include_dir_list_documents_are_collected(self, mock_mcp, tmp_path):
+        """F04: include_dir_list collects list documents with file provenance."""
+        config, autos = self._dir_config(tmp_path, "include_dir_list")
+        (autos / "lights.yaml").write_text(
+            '- id: "aa1"\n  alias: "Dir List One"\n', encoding="utf-8"
+        )
+        (autos / "misc.yaml").write_text('- id: "aa2"\n  alias: "Dir List Two"\n', encoding="utf-8")
+        register_automation_tools(mock_mcp, config)
+        data = json.loads(mock_mcp._tools["get_automation_code"]("Dir List Two"))
+        assert data["success"] is True, data
+        assert data["source_path"] == "autos/misc.yaml", data
+
+    def test_include_dir_named_keeps_file_provenance(self, mock_mcp, tmp_path):
+        """F04: include_dir_named flattens mapping values with per-file provenance."""
+        config, autos = self._dir_config(tmp_path, "include_dir_named")
+        (autos / "door.yaml").write_text(
+            'door_alert:\n  id: "dd1"\n  alias: "Dir Named One"\n',
+            encoding="utf-8",
+        )
+        register_automation_tools(mock_mcp, str(config))
+        data = json.loads(mock_mcp._tools["get_automation_code"]("Dir Named One"))
+        assert data["success"] is True, data
+        assert data["source_path"] == "autos/door.yaml", data
+
+    def test_package_file_nested_include_provenance(self, mock_mcp, tmp_path):
+        """F04: package nested include attributes records to the exact file."""
+        (tmp_path / "automations.yaml").write_text("- []\n", encoding="utf-8")
+        (tmp_path / "configuration.yaml").write_text(
+            "homeassistant:\n  packages:\n    pump_pack:\n      automation: !include pump_autos.yaml\n",
+            encoding="utf-8",
+        )
+        (tmp_path / "pump_autos.yaml").write_text(
+            '- id: "pp1"\n  alias: "Pump Nested"\n', encoding="utf-8"
+        )
+        register_automation_tools(mock_mcp, str(tmp_path))
+        data = json.loads(mock_mcp._tools["get_automation_code"]("Pump Nested"))
+        assert data["success"] is True, data
+        assert data["source_type"] == "package", data
+        assert data["source_path"] == "pump_autos.yaml", data
+
+    def test_self_including_package_file_is_bounded(self, mock_mcp, tmp_path):
+        """F07: a self-including package file terminates with a typed outcome."""
+        (tmp_path / "automations.yaml").write_text("- []\n", encoding="utf-8")
+        (tmp_path / "configuration.yaml").write_text(
+            "homeassistant:\n  packages: !include looppack.yaml\n",
+            encoding="utf-8",
+        )
+        (tmp_path / "looppack.yaml").write_text(
+            "loop_pack:\n  automation: !include looppack.yaml\n",
+            encoding="utf-8",
+        )
+        register_automation_tools(mock_mcp, str(tmp_path))
+        data = json.loads(mock_mcp._tools["list_automations"]())
+        assert data["success"] is False, data
+        assert data["source_status"] in ("unsupported", "partial"), data
+
+    def test_sensitive_include_targets_are_never_opened(self, mock_mcp, tmp_path):
+        """F02: .storage and log files are rejected even when included."""
+        (tmp_path / "automations.yaml").write_text("- []\n", encoding="utf-8")
+        storage = tmp_path / ".storage"
+        storage.mkdir()
+        marker = "SECRET_MARKER_SHOULD_NEVER_APPEAR"
+        (storage / "core.entity_registry").write_text(
+            json.dumps({"data": {"entities": [REGISTRY_ENTRY_NUMERIC_ID]}}) + marker,
+            encoding="utf-8",
+        )
+        (tmp_path / "configuration.yaml").write_text(
+            "automation: !include .storage/core.entity_registry\n",
+            encoding="utf-8",
+        )
+        register_automation_tools(mock_mcp, str(tmp_path))
+        output = mock_mcp._tools["list_automations"]()
+        data = json.loads(output)
+        assert data["success"] is False, data
+        assert marker not in output
+        assert data["source_status"] == "unsupported", data
+
+    def test_non_regular_include_entry_is_rejected(self, mock_mcp, tmp_path):
+        """F07: a FIFO with a yaml name is rejected before reading."""
+        if os.name != "posix":
+            pytest.skip("requires posix fifos")
+        config, autos = self._dir_config(tmp_path, "include_dir_list")
+        (autos / "good.yaml").write_text(
+            '- id: "gg1"\n  alias: "Fifo Survivor"\n', encoding="utf-8"
+        )
+        fifo_path = autos / "trap.yaml"
+        os.mkfifo(fifo_path)
+        try:
+            register_automation_tools(mock_mcp, str(config))
+            data = json.loads(mock_mcp._tools["get_automation_code"]("Fifo Survivor"))
+            assert data["success"] is True, data
+        finally:
+            fifo_path.unlink()
+
+    def test_sensitive_text_in_conflicts_is_sanitized(self, mock_mcp, duplicate_config):
+        """F03: typed conflict payloads pass through the redaction boundary."""
+        secret_alias = "Evening Lights token=ghp_AAAABBBBCCCCDDDD0000"
+        pathlib.Path(duplicate_config).joinpath("automations.yaml").write_text(
+            f'- id: "7001"\n  alias: "{secret_alias}"\n- id: "7002"\n  alias: "{secret_alias}"\n',
+            encoding="utf-8",
+        )
+        register_automation_tools(mock_mcp, duplicate_config)
+        output = mock_mcp._tools["get_automation_code"](
+            "Evening Lights token=ghp_AAAABBBBCCCCDDDD0000"
+        )
+        assert "ghp_AAAABBBBCCCCDDDD0000" not in output
+
+    def test_duplicate_registry_unique_id_conflicts(self, mock_mcp, tmp_path):
+        """F05: two registry bindings for one unique_id are a typed conflict."""
+        (tmp_path / "automations.yaml").write_text(
+            '- id: "9001"\n  alias: "Kitchen Pump Watchdog"\n', encoding="utf-8"
+        )
+        storage_dir = tmp_path / ".storage"
+        storage_dir.mkdir(parents=True, exist_ok=True)
+        entry_two = {
+            "entity_id": "automation.pump_area_watchdog_two",
+            "unique_id": "9001",
+            "platform": "automation",
+            "name": "Kitchen Pump Watchdog Two",
+            "original_name": "Kitchen Pump Watchdog Two",
+        }
+        (storage_dir / "core.entity_registry").write_text(
+            json.dumps({"data": {"entities": [REGISTRY_ENTRY_NUMERIC_ID, entry_two]}}),
+            encoding="utf-8",
+        )
+        register_automation_tools(mock_mcp, str(tmp_path))
+        data = json.loads(mock_mcp._tools["get_automation_code"]("9001"))
+        assert data["success"] is False, data
+        assert data.get("identity_conflict") is True, data
+
+    def test_duplicate_yaml_id_selected_by_alias_returns_right_record(self, mock_mcp, tmp_path):
+        """F05: alias resolution returns the exact record, never a sibling."""
+        (tmp_path / "automations.yaml").write_text(
+            '- id: "8001"\n'
+            '  alias: "Alpha Watchdog"\n'
+            '  description: "alpha"\n'
+            '- id: "8001"\n'
+            '  alias: "Beta Watchdog"\n'
+            '  description: "beta"\n',
+            encoding="utf-8",
+        )
+        register_automation_tools(mock_mcp, str(tmp_path))
+        data = json.loads(mock_mcp._tools["get_automation_code"]("Beta Watchdog"))
+        assert data["success"] is True, data
+        assert "beta" in data.get("code", ""), data
+        assert "alpha" not in data.get("code", ""), data
+
+    def test_alias_only_automation_resolves_by_record_identity(self, mock_mcp, tmp_path):
+        """F05: an automation without a YAML id still resolves exactly."""
+        (tmp_path / "automations.yaml").write_text(
+            '- alias: "No Id Automation"\n  description: "alias only"\n',
+            encoding="utf-8",
+        )
+        register_automation_tools(mock_mcp, str(tmp_path))
+        data = json.loads(mock_mcp._tools["get_automation_code"]("No Id Automation"))
+        assert data["success"] is True, data
+        assert data["automation_id"] is None
+        assert data["source_path"] == "automations.yaml"
+
+    def test_registry_only_owner_is_never_replaced_by_alias(self, mock_mcp, tmp_path):
+        """F06: a runtime entity with the same friendly name cannot hijack the owner."""
+        (tmp_path / "automations.yaml").write_text("- []\n", encoding="utf-8")
+        _write_registry(
+            tmp_path,
+            {
+                "entity_id": "automation.authority_alpha",
+                "unique_id": "alpha-uid",
+                "platform": "automation",
+                "name": "Usurped Name",
+                "original_name": "Usurped Name",
+            },
+        )
+        ha_url, ha_token = "http://test-ha", "test-token"
+
+        def side_effect(url, token, endpoint, method="GET", data=None, **kwargs):
+            if endpoint == "/api/states/automation.authority_alpha":
+                return {
+                    "success": True,
+                    "data": {
+                        "entity_id": "automation.authority_alpha",
+                        "state": "on",
+                        "attributes": {"friendly_name": "Usurped Name"},
+                    },
+                }
+            if endpoint == "/api/states":
+                return {
+                    "success": True,
+                    "data": [
+                        {
+                            "entity_id": "automation.impostor",
+                            "state": "on",
+                            "attributes": {"friendly_name": "Usurped Name"},
+                        }
+                    ],
+                }
+            return {"success": False, "error": f"unexpected {endpoint}"}
+
+        register_automation_tools(mock_mcp, str(tmp_path), ha_url, ha_token)
+        with patch("tools.automations.make_ha_request", side_effect=side_effect):
+            tool = mock_mcp._tools["get_automation_usage_stats"]
+            result = json.loads(tool("Usurped Name", hours_back=24))
+        assert result["success"] is True, result
+        assert result["automation"]["entity_id"] == "automation.authority_alpha", result
+        assert result["automation"]["identity_source"] == "runtime_registry", result
+
+    def test_malformed_successful_history_is_unavailable(
+        self, mock_mcp, history_config, ha_url, ha_token
+    ):
+        """F08: a malformed successful history body is not an empty window."""
+
+        def side_effect(url, token, endpoint, method="GET", data=None, **kwargs):
+            if endpoint == "/api/states":
+                return {"success": True, "data": [GARAGE_AUTOMATION_STATE]}
+            if endpoint == "/api/states/automation.garage_door_alert":
+                return {"success": True, "data": GARAGE_AUTOMATION_STATE}
+            if endpoint.startswith("/api/history/period/"):
+                return {"success": True, "data": None}
+            return {"success": False, "error": f"unexpected {endpoint}"}
+
+        register_automation_tools(mock_mcp, history_config, ha_url, ha_token)
+        with patch("tools.automations.make_ha_request", side_effect=side_effect):
+            tool = mock_mcp._tools["get_automation_usage_stats"]
+            result = json.loads(tool("Garage Door Alert", hours_back=24))
+        assert result["success"] is True, result
+        assert result["stats"]["history_status"] == "unavailable", result
+        assert result["stats"]["run_count"] is None, result
+
+    def test_file_location_id_prefix_collision_exact_span(self, mock_mcp, tmp_path):
+        """F09: locating id 42 must not return the span of id 420."""
+        (tmp_path / "automations.yaml").write_text(
+            '- id: "420"\n'
+            '  alias: "Wide Watchdog"\n'
+            "  trigger:\n"
+            "    - platform: state\n"
+            '      entity_id: "binary_sensor.wide"\n'
+            '- id: "42"\n'
+            '  alias: "Exact Watchdog"\n'
+            "  trigger:\n"
+            "    - platform: state\n"
+            '      entity_id: "binary_sensor.exact"\n',
+            encoding="utf-8",
+        )
+        register_automation_tools(mock_mcp, str(tmp_path))
+        data = json.loads(mock_mcp._tools["get_automation_file_location"]("42"))
+        assert data["success"] is True, data
+        serialized = json.dumps(data)
+        assert '"Exact Watchdog"' in serialized, data
+        assert "Wide Watchdog" not in data.get("surrounding_yaml", ""), data
+
+    def test_batch_source_error_keeps_string_error_type(self, mock_mcp, tmp_path):
+        """F11: batch source-unavailable keeps a string error with typed extras."""
+        (tmp_path / "automations.yaml").write_text(MALFORMED_AUTOMATIONS_YAML, encoding="utf-8")
+        register_batch_operations_tools(mock_mcp, str(tmp_path), None, None)
+        tool = mock_mcp._tools["get_automation_codes_batch"]
+        data = json.loads(asyncio.run(tool("Anything")))
+        assert data["success"] is False, data
+        assert isinstance(data["error"], str), data
+        assert data["source_status"] == "malformed", data
+
+    def test_usage_with_source_error_returns_typed_source_outcome(self, mock_mcp, tmp_path):
+        """Usage surfaces a typed source error instead of fabricated stats."""
+        (tmp_path / "automations.yaml").write_text(MALFORMED_AUTOMATIONS_YAML, encoding="utf-8")
+        register_automation_tools(mock_mcp, str(tmp_path), "http://test-ha", "test-token")
+        tool = mock_mcp._tools["get_automation_usage_stats"]
+        data = json.loads(tool("Anything", hours_back=24))
+        assert data["success"] is False, data
+        assert data["source_status"] == "malformed", data
+
+    def test_batch_conflict_is_reported_per_item(self, mock_mcp, duplicate_config):
+        """F05: ambiguous identities in a batch are per-item typed conflicts."""
+        register_batch_operations_tools(mock_mcp, duplicate_config, None, None)
+        tool = mock_mcp._tools["get_automation_codes_batch"]
+        data = json.loads(asyncio.run(tool("Evening Lights")))
+        item = data["results"]["Evening Lights"]
+        assert item["found"] is False, data
+        assert item.get("identity_conflict") is True, data
+        assert data["error_count"] == 1, data

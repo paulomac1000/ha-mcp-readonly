@@ -5,19 +5,24 @@ One canonical mechanism shared by automation code, batch, usage, entity
 lookup, file-location and blueprint-resolution tools. It distinguishes:
 
 - source discovery status (ok / absent / unreadable / malformed / unsupported)
-- source provenance (root file, ``automation:`` key, package, include chain)
+- source provenance (root file, ``automation:`` key, package, include chain,
+  down to the exact contributing file per record)
 - identity evidence (YAML id, registry unique_id, entity_id, alias)
-- coverage (what was traversed and what was skipped)
+- coverage (what was traversed, what was skipped, and which missing include
+  was required rather than optional)
 
 It never resolves ``!secret`` / ``!env_var`` / ``!file`` values, never
 derives entity ids by slugging, never picks the first match among ambiguous
-candidates, and never turns incomplete traversal into verified absence.
+candidates, never reads restricted configuration paths (``.storage``, logs,
+databases, hidden files) even when an include names them, and never turns
+incomplete traversal into verified absence.
 """
 
 from __future__ import annotations
 
 import logging
 import os
+import stat
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -34,6 +39,25 @@ STATUS_ABSENT = "absent"
 STATUS_UNREADABLE = "unreadable"
 STATUS_MALFORMED = "malformed"
 STATUS_UNSUPPORTED = "unsupported"
+STATUS_PARTIAL = "partial"
+
+# Catalog-level statuses that must surface as typed errors instead of being
+# treated as an empty automation set.
+SOURCE_ERROR_STATUSES = (STATUS_MALFORMED, STATUS_UNREADABLE, STATUS_UNSUPPORTED)
+
+
+def registry_automation_entities(config_path: str | None) -> list[dict[str, Any]]:
+    """Load automation-domain entities from the local entity registry."""
+    if not config_path:
+        return []
+    payload = load_registry("core.entity_registry", config_path)
+    entities = payload.get("data", {}).get("entities", []) if payload else []
+    return [
+        entry
+        for entry in entities
+        if isinstance(entry, dict) and str(entry.get("entity_id", "")).startswith("automation.")
+    ]
+
 
 # Supported Home Assistant include tag names for automation-bearing keys.
 _INCLUDE_FILE_TAGS = frozenset({"include"})
@@ -41,16 +65,47 @@ _INCLUDE_DIR_LIST_TAGS = frozenset({"include_dir_list", "include_dir_merge_list"
 _INCLUDE_DIR_NAMED_TAGS = frozenset({"include_dir_named", "include_dir_merge_named"})
 _NEVER_RESOLVE_TAGS = frozenset({"secret", "env_var", "file", "input"})
 
-# Catalog-level statuses that must surface as typed errors instead of being
-# treated as an empty automation set.
-SOURCE_ERROR_STATUSES = (STATUS_MALFORMED, STATUS_UNREADABLE, STATUS_UNSUPPORTED)
-
 # Traversal budgets. Deterministic by construction: directory entries are
 # visited in sorted order and budgets are checked in document order.
 MAX_INCLUDE_DEPTH = 8
 MAX_SOURCE_FILES = 64
 MAX_TOTAL_BYTES = 2 * 1024 * 1024
 MAX_FILE_BYTES = 1 * 1024 * 1024
+MAX_DIR_ENTRIES = 256
+MAX_YAML_NODES = 50_000
+MAX_YAML_ALIASES = 1_000
+MAX_UNSUPPORTED_ENTRIES = 200
+
+# File suffixes and name fragments that must never be opened as automation
+# sources even when an include names them explicitly.
+_SENSITIVE_SUFFIXES = (".db", ".db-wal", ".db-shm", ".sqlite", ".sqlite3", ".log")
+_SENSITIVE_NAMES = ("home-assistant.log", "secrets")
+
+
+class BoundedYamlLoader(HomeAssistantLoader):
+    """SafeLoader variant with compose-time node and alias budgets.
+
+    Untrusted YAML must not be able to exhaust memory through alias bombs or
+    deeply nested documents. The budget counters live on the instance that
+    PyYAML constructs for every load, so they are per-parse.
+    """
+
+    def __init__(self, stream: Any) -> None:
+        super().__init__(stream)
+        self._nodes_composed = 0
+        self._aliases_used = 0
+
+    def compose_node(self, parent: yaml.Node, index: int) -> yaml.Node:
+        self._nodes_composed += 1
+        if self._nodes_composed > MAX_YAML_NODES:
+            raise yaml.YAMLError(f"yaml document exceeds {MAX_YAML_NODES} nodes")
+        return super().compose_node(parent, index)
+
+    def compose_alias(self) -> yaml.Node:
+        self._aliases_used += 1
+        if self._aliases_used > MAX_YAML_ALIASES:
+            raise yaml.YAMLError(f"yaml document exceeds {MAX_YAML_ALIASES} aliases")
+        return super().compose_alias()
 
 
 @dataclass
@@ -73,6 +128,10 @@ class DiscoveryBudget:
             self.limits_hit.append(f"max_total_bytes({MAX_TOTAL_BYTES})")
             return False
         return True
+
+    def exhausted(self) -> bool:
+        """Whether the file budget is spent (traversal must stop early)."""
+        return self.files_used >= MAX_SOURCE_FILES or self.bytes_used >= MAX_TOTAL_BYTES
 
 
 def _contained_real_path(config_root_real: str, target: str) -> str | None:
@@ -99,52 +158,133 @@ def _relative_to_config(config_root_real: str, real_path: str) -> str:
         return real_path
 
 
-def _read_yaml_source(
-    real_path: str,
-    budget: DiscoveryBudget,
-) -> tuple[Any | None, str, str | None]:
-    """Read one YAML file with bounded budgets and typed outcomes.
+def _is_sensitive_source_path(real_path: str) -> bool:
+    """Whether a resolved path must never be opened as an automation source.
 
-    Returns ``(data, status, detail)``. ``data`` is ``None`` unless the file
-    parsed as a mapping or sequence.
+    Restricted classes: any hidden path component (``.storage``, ``.cloud``,
+    ``.venv``, ...), credential databases, Home Assistant logs, secret
+    stores, and backup trees. Legitimate automation sources never live in
+    these locations.
     """
+    parts = os.path.normpath(real_path).split(os.sep)
+    for part in parts:
+        if part.startswith("."):
+            return True
+        lowered = part.lower()
+        if lowered.endswith(_SENSITIVE_SUFFIXES):
+            return True
+        if lowered in _SENSITIVE_NAMES or lowered.startswith("home-assistant.log"):
+            return True
+        if lowered.split(".", 1)[0] == "secrets":
+            return True
+    return False
+
+
+def _open_bounded(
+    real_path: str,
+    config_root_real: str,
+    budget: DiscoveryBudget,
+) -> tuple[str | None, str, str | None]:
+    """Open and read one candidate source file under hard bounds.
+
+    Returns ``(text, status, detail)``. The status is one of the typed
+    discovery statuses. Non-regular files, sensitive paths, symlink escapes
+    (verified again on the opened file descriptor) and budget overruns are
+    all explicit typed outcomes; no path silently degrades.
+    """
+    if _is_sensitive_source_path(real_path):
+        return None, STATUS_UNSUPPORTED, "restricted configuration path"
+
     try:
-        size = os.path.getsize(real_path)
+        st = os.lstat(real_path)
     except FileNotFoundError:
         return None, STATUS_ABSENT, None
     except OSError as exc:
         return None, STATUS_UNREADABLE, str(exc)
 
+    if not stat.S_ISREG(st.st_mode):
+        return None, STATUS_UNSUPPORTED, "non-regular file"
+
+    size = st.st_size
     if not budget.can_read_file(size):
         return None, STATUS_UNSUPPORTED, "source exceeds discovery budget"
 
     try:
-        with open(real_path, encoding="utf-8") as fh:
-            data = yaml.load(fh, Loader=HomeAssistantLoader)  # nosec B506
+        fd = os.open(real_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
     except FileNotFoundError:
         return None, STATUS_ABSENT, None
-    except PermissionError as exc:
-        budget.bytes_used += size
-        budget.files_used += 1
+    except OSError as exc:
         return None, STATUS_UNREADABLE, str(exc)
-    except (OSError, UnicodeError, yaml.YAMLError) as exc:
-        budget.bytes_used += size
+
+    fd_open = True
+    try:
+        # Re-verify containment on the opened descriptor so a symlink swap
+        # between realpath resolution and open cannot escape the root.
+        try:
+            fd_path = os.path.realpath(f"/proc/self/fd/{fd}")
+            if os.path.commonpath([config_root_real, fd_path]) != config_root_real:
+                return None, STATUS_UNSUPPORTED, "opened file escaped the config root"
+            if _is_sensitive_source_path(fd_path):
+                return None, STATUS_UNSUPPORTED, "restricted configuration path"
+        except (OSError, ValueError):
+            # Platform without procfs: rely on O_NOFOLLOW and the pre-open
+            # realpath check already performed by the caller.
+            pass
+
+        allowed = min(size, MAX_FILE_BYTES) + 1
+        chunks: list[bytes] = []
+        remaining = allowed
+        with os.fdopen(fd, "rb", closefd=True) as fh:
+            fd_open = False
+            while remaining > 0:
+                chunk = fh.read(min(remaining, 65536))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                remaining -= len(chunk)
+        data = b"".join(chunks)
+        if len(data) > MAX_FILE_BYTES:
+            return None, STATUS_UNSUPPORTED, "source exceeds max file bytes"
         budget.files_used += 1
-        status = (
-            STATUS_MALFORMED
-            if isinstance(exc, (yaml.YAMLError, UnicodeError))
-            else STATUS_UNREADABLE
-        )
-        return None, status, str(exc)
+        budget.bytes_used += len(data)
+        try:
+            return data.decode("utf-8"), STATUS_OK, None
+        except UnicodeError as exc:
+            return None, STATUS_MALFORMED, str(exc)
+    finally:
+        if fd_open:
+            os.close(fd)
 
-    budget.bytes_used += size
-    budget.files_used += 1
 
+def _read_yaml_source(
+    real_path: str,
+    config_root_real: str,
+    budget: DiscoveryBudget,
+) -> tuple[Any | None, str, str | None]:
+    """Read and parse one candidate YAML source with typed outcomes."""
+    text, status, detail = _open_bounded(real_path, config_root_real, budget)
+    if status != STATUS_OK:
+        return None, status, detail
+    assert text is not None  # nosec B101 - status contract above
+    try:
+        data = yaml.load(text, Loader=BoundedYamlLoader)  # nosec B506
+    except yaml.YAMLError as exc:
+        return None, STATUS_MALFORMED, str(exc)
     if data is None:
-        return {}, STATUS_OK, None
+        return [], STATUS_OK, None
     if not isinstance(data, (dict, list)):
         return None, STATUS_MALFORMED, "top-level document is not a mapping or sequence"
     return data, STATUS_OK, None
+
+
+def _note_unsupported(
+    unsupported: list[dict[str, str]],
+    reason: str,
+    detail: str,
+) -> None:
+    """Append a diagnostic entry, capped so traversal noise stays bounded."""
+    if len(unsupported) < MAX_UNSUPPORTED_ENTRIES:
+        unsupported.append({"reason": reason, "detail": detail})
 
 
 def _is_include_tag(value: Any, tags: frozenset[str]) -> bool:
@@ -152,31 +292,46 @@ def _is_include_tag(value: Any, tags: frozenset[str]) -> bool:
     return isinstance(value, HomeAssistantTag) and value.tag in tags
 
 
-def _load_dir_includes(
+def _load_dir_family(
     real_dir: str,
-    named: bool,
-    merge: bool,
+    family: str,
     config_root_real: str,
     budget: DiscoveryBudget,
     chain: frozenset[str],
-    depth: int,
     unsupported: list[dict[str, str]],
-) -> dict[str, Any]:
-    """Load ``*.yaml`` files of one directory in sorted order.
+) -> tuple[list[tuple[dict[str, Any], str]], dict[str, tuple[dict[str, Any], str]], bool]:
+    """Load ``*.yaml`` files of one directory per Home Assistant family.
 
-    ``named`` selects the named/merge-named family where each document is a
-    mapping merged by its top-level keys. ``merge`` keeps merge semantics
-    (duplicates merge instead of erroring); plain list/named variants treat a
-    duplicate key as malformed input for that source.
+    ``list`` family: every document must be a list; its items are returned
+    as ``(item, owning_file)`` records. ``named`` family: every document
+    must be a mapping whose top-level keys name the entries; merge variants
+    merge same-key content, plain variants treat duplicate keys as malformed
+    input. For the packages caller, ``package_map`` preserves the document
+    key (the package name) together with the owning file.
+
+    Returns ``(records, package_map, complete)``.
     """
-    merged: dict[str, Any] = {}
+    records: list[tuple[dict[str, Any], str]] = []
+    package_map: dict[str, tuple[dict[str, Any], str]] = {}
+    merge = "merge" in family
+    named = family.endswith("named")
+    merged: dict[str, tuple[dict[str, Any], str]] = {}
+    duplicate_keys = False
+
     try:
-        entries = sorted(os.listdir(real_dir))
+        entries = sorted(os.listdir(real_dir))[:MAX_DIR_ENTRIES]
     except OSError as exc:
         unsupported.append({"reason": "unreadable_directory", "detail": str(exc)})
-        return merged
+        return records, package_map, False
 
-    duplicate_keys = False
+    try:
+        total_entries = len(os.listdir(real_dir))
+    except OSError:
+        total_entries = len(entries)
+    complete = total_entries <= MAX_DIR_ENTRIES
+    if not complete:
+        budget.limits_hit.append(f"max_dir_entries({MAX_DIR_ENTRIES})")
+
     for entry in entries:
         if not entry.endswith((".yaml", ".yml")):
             continue
@@ -184,26 +339,63 @@ def _load_dir_includes(
         if real_file is None or real_file in chain:
             unsupported.append({"reason": "path_escaped_or_cycle", "detail": entry})
             continue
-        data, status, _detail = _read_yaml_source(real_file, budget)
-        if status != STATUS_OK or not isinstance(data, dict):
-            unsupported.append({"reason": f"dir_entry_{status}", "detail": entry})
+        data, status, _detail = _read_yaml_source(real_file, config_root_real, budget)
+        rel = _relative_to_config(config_root_real, real_file)
+        if status == STATUS_ABSENT:
             continue
-        for key, value in data.items():
-            if key in merged:
-                duplicate_keys = True
-            if merge:
+        if status != STATUS_OK:
+            unsupported.append({"reason": f"dir_entry_{status}", "detail": entry})
+            # A present-but-unreadable entry may have held automations.
+            complete = False
+            continue
+        if budget.exhausted():
+            budget.limits_hit.append(f"max_source_files({MAX_SOURCE_FILES})")
+            complete = False
+            break
+        if named:
+            if not isinstance(data, dict):
+                unsupported.append({"reason": "dir_entry_not_mapping", "detail": entry})
+                continue
+            for key, value in data.items():
                 existing = merged.get(key)
-                if isinstance(existing, list) and isinstance(value, list):
-                    merged[key] = existing + value
-                elif isinstance(existing, dict) and isinstance(value, dict):
-                    merged[key] = {**existing, **value}
+                if (
+                    merge
+                    and existing is not None
+                    and isinstance(existing[0], dict)
+                    and isinstance(value, dict)
+                ):
+                    merged[key] = ({**existing[0], **value}, rel)
+                elif (
+                    merge
+                    and existing is not None
+                    and isinstance(existing[0], list)
+                    and isinstance(value, list)
+                ):
+                    merged[key] = (existing[0] + value, rel)
                 else:
-                    merged[key] = value
-            else:
-                merged[key] = value
+                    if key in merged and not merge:
+                        duplicate_keys = True
+                    merged[key] = (value, rel)
+        else:
+            if not isinstance(data, list):
+                unsupported.append({"reason": "dir_entry_not_sequence", "detail": entry})
+                continue
+            for entry_item in data:
+                if isinstance(entry_item, dict):
+                    records.append((entry_item, rel))
+
+    if named:
+        for key, (value, rel) in merged.items():
+            if isinstance(value, list):
+                for entry_item in value:
+                    if isinstance(entry_item, dict):
+                        records.append((entry_item, rel))
+            if isinstance(value, dict):
+                records.append((value, rel))
+                package_map[key] = (value, rel)
     if duplicate_keys and not merge:
         unsupported.append({"reason": "duplicate_keys_non_merge_include", "detail": real_dir})
-    return merged
+    return records, package_map, complete
 
 
 def _resolve_automation_value(
@@ -213,71 +405,80 @@ def _resolve_automation_value(
     chain: frozenset[str],
     depth: int,
     unsupported: list[dict[str, str]],
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Resolve one ``automation`` key value into normalized automation items.
+    required_missing: list[str],
+    inline_label: str,
+) -> tuple[list[tuple[dict[str, Any], str]], list[dict[str, Any]], bool]:
+    """Resolve one ``automation`` key value into per-file records.
 
-    Returns ``(items, sources)`` where ``sources`` records the provenance of
-    every contributing file (config-relative path and status). Inline list and
-    inline dict forms carry the containing file as provenance (passed via
-    ``chain``'s origin file by the caller context).
+    Returns ``(records, sources, complete)``. Each record pairs an automation
+    mapping with the exact config-relative file that contributed it
+    (``inline_label`` for values written directly in the containing file).
+    ``complete`` is False when a required include was missing, unreadable,
+    malformed, or escaped the root — such a source may have contained
+    owners, so its absence is never verifiable absence.
     """
-    items: list[dict[str, Any]] = []
+    records: list[tuple[dict[str, Any], str]] = []
     sources: list[dict[str, Any]] = []
+    complete = True
 
-    def _collect(raw: Any) -> None:
+    def _collect(raw: Any, file_path: str) -> None:
         if isinstance(raw, list):
             for entry in raw:
                 if isinstance(entry, dict):
-                    items.append(entry)
+                    records.append((entry, file_path))
         elif isinstance(raw, dict):
             for entry in raw.values():
                 if isinstance(entry, dict):
-                    items.append(entry)
+                    if _automation_id(entry) is None and _automation_alias(entry) is None:
+                        _note_unsupported(
+                            unsupported,
+                            "automation_record_without_identity",
+                            file_path,
+                        )
+                        continue
+                    records.append((entry, file_path))
 
     if isinstance(value, (list, dict)):
-        _collect(value)
-        return items, sources
+        _collect(value, inline_label)
+        return records, sources, complete
 
     if isinstance(value, HomeAssistantTag):
         if value.tag in _NEVER_RESOLVE_TAGS:
             unsupported.append(
                 {"reason": "unresolvable_tag_in_automation_key", "detail": value.tag}
             )
-            return items, sources
+            return records, sources, complete
+        if depth >= MAX_INCLUDE_DEPTH:
+            budget.limits_hit.append(f"max_include_depth({MAX_INCLUDE_DEPTH})")
+            unsupported.append({"reason": "max_include_depth", "detail": value.value})
+            return records, sources, False
         if value.tag in _INCLUDE_FILE_TAGS:
-            if depth >= MAX_INCLUDE_DEPTH:
-                budget.limits_hit.append(f"max_include_depth({MAX_INCLUDE_DEPTH})")
-                unsupported.append({"reason": "max_include_depth", "detail": value.value})
-                return items, sources
             real_file = _contained_real_path(
                 config_root_real, os.path.join(config_root_real, value.value)
             )
             if real_file is None or real_file in chain:
                 unsupported.append({"reason": "path_escaped_or_cycle", "detail": value.value})
-                return items, sources
-            data, status, _detail = _read_yaml_source(real_file, budget)
-            sources.append(
-                {"path": _relative_to_config(config_root_real, real_file), "status": status}
-            )
+                return records, sources, False
+            data, status, _detail = _read_yaml_source(real_file, config_root_real, budget)
+            rel = _relative_to_config(config_root_real, real_file)
+            sources.append({"path": rel, "status": status})
+            if status == STATUS_ABSENT:
+                required_missing.append(rel)
+                return records, sources, False
             if status != STATUS_OK:
-                return items, sources
-            _collect(data)
-            return items, sources
+                return records, sources, False
+            _collect(data, rel)
+            return records, sources, complete
         if value.tag in _INCLUDE_DIR_LIST_TAGS or value.tag in _INCLUDE_DIR_NAMED_TAGS:
-            if depth >= MAX_INCLUDE_DEPTH:
-                budget.limits_hit.append(f"max_include_depth({MAX_INCLUDE_DEPTH})")
-                unsupported.append({"reason": "max_include_depth", "detail": value.value})
-                return items, sources
             real_dir = _contained_real_path(
                 config_root_real, os.path.join(config_root_real, value.value)
             )
             if real_dir is None or real_dir in chain:
                 unsupported.append({"reason": "path_escaped_or_cycle", "detail": value.value})
-                return items, sources
-            named = value.tag in _INCLUDE_DIR_NAMED_TAGS
-            merge = "merge" in value.tag
-            merged = _load_dir_includes(
-                real_dir, named, merge, config_root_real, budget, chain, depth, unsupported
+                return records, sources, False
+            family = value.tag.removeprefix("include_dir_")
+            dir_records, _package_map, dir_complete = _load_dir_family(
+                real_dir, family, config_root_real, budget, chain, unsupported
             )
             sources.append(
                 {
@@ -285,47 +486,65 @@ def _resolve_automation_value(
                     "status": STATUS_OK,
                 }
             )
-            _collect(merged)
-            return items, sources
+            records.extend(dir_records)
+            return records, sources, complete and dir_complete
         unsupported.append({"reason": "unsupported_include_tag", "detail": value.tag})
-        return items, sources
+        return records, sources, False
 
     unsupported.append(
         {"reason": "unsupported_automation_value_type", "detail": type(value).__name__}
     )
-    return items, sources
+    return records, sources, False
 
 
 def _collect_package_automations(
     package_name: str,
     package: Any,
+    package_file_real: str | None,
+    package_file_rel: str,
     config_root_real: str,
     budget: DiscoveryBudget,
     chain: frozenset[str],
     depth: int,
     unsupported: list[dict[str, str]],
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Extract automation items from one package payload."""
+    required_missing: list[str],
+) -> tuple[list[tuple[dict[str, Any], str]], list[dict[str, Any]], bool]:
+    """Extract automation records from one package payload.
+
+    ``package_file_real`` joins the include chain so a nested
+    ``automation: !include`` cannot re-read the package's own file;
+    ``package_file_rel`` is the provenance label for values written inline
+    in that file.
+    """
     if not isinstance(package, dict):
         unsupported.append({"reason": "package_not_a_mapping", "detail": package_name})
-        return [], []
+        return [], [], True
     if "automation" not in package:
-        return [], []
-    items, sources = _resolve_automation_value(
-        package["automation"], config_root_real, budget, chain, depth, unsupported
+        return [], [], True
+    nested_chain = frozenset(set(chain) | {package_file_real}) if package_file_real else chain
+    records, sources, complete = _resolve_automation_value(
+        package["automation"],
+        config_root_real,
+        budget,
+        nested_chain,
+        depth + 1,
+        unsupported,
+        required_missing,
+        package_file_rel,
     )
     for source in sources:
         source["package"] = package_name
-    return items, sources
+    return records, sources, complete
 
 
 def load_automation_catalog(config_path: str | None) -> dict[str, Any]:
     """Build the bounded automation source catalog for a config directory.
 
     The catalog records every contributing source with its status and
-    provenance, all discovered automation items, and explicit coverage
-    information. Missing or unreadable pieces are typed outcomes, never
-    silent absence.
+    provenance, all discovered automation records with per-record file
+    provenance, and explicit coverage information including required
+    missing includes. Missing or unreadable pieces are typed outcomes and
+    are never silent absence.
     """
     catalog: dict[str, Any] = {
         "status": STATUS_OK,
@@ -335,6 +554,7 @@ def load_automation_catalog(config_path: str | None) -> dict[str, Any]:
         "coverage": {
             "traversal_complete": True,
             "limits_hit": [],
+            "required_missing": [],
             "keys_considered": ["automation", "homeassistant.packages"],
         },
         "errors": [],
@@ -348,14 +568,16 @@ def load_automation_catalog(config_path: str | None) -> dict[str, Any]:
     config_root_real = os.path.realpath(config_path)
     budget = DiscoveryBudget()
     unsupported: list[dict[str, str]] = catalog["unsupported"]
+    required_missing: list[str] = catalog["coverage"]["required_missing"]
     covered_real_paths: set[str] = set()
 
     def _status_rank() -> str:
-        # Aggregate worst status across contributing sources.
         statuses = [str(s.get("status", STATUS_OK)) for s in catalog["sources"]]
         for candidate in (STATUS_MALFORMED, STATUS_UNREADABLE, STATUS_UNSUPPORTED):
             if candidate in statuses:
                 return candidate
+        if required_missing:
+            return STATUS_PARTIAL
         if all(s == STATUS_ABSENT for s in statuses) and statuses:
             return STATUS_ABSENT
         return STATUS_OK
@@ -375,41 +597,52 @@ def load_automation_catalog(config_path: str | None) -> dict[str, Any]:
         )
         unsupported.append({"reason": "path_escaped_or_cycle", "detail": "configuration.yaml"})
     else:
-        data, status, _detail = _read_yaml_source(config_real, budget)
+        data, status, _detail = _read_yaml_source(config_real, config_root_real, budget)
         catalog["sources"].append(
             {"type": "configuration", "path": "configuration.yaml", "status": status}
         )
         if status == STATUS_OK:
             configuration_data = data
+            config_complete = True
             if isinstance(data, dict) and "automation" in data:
-                items, sources = _resolve_automation_value(
+                records, sources, complete = _resolve_automation_value(
                     data["automation"],
                     config_root_real,
                     budget,
                     frozenset({config_real}),
                     1,
                     unsupported,
+                    required_missing,
+                    "configuration.yaml",
                 )
-                for item in items:
+                for item, file_path in records:
                     catalog["items"].append(
                         {
                             "item": item,
                             "source_type": "automation_key",
-                            "source_path": sources[0]["path"] if sources else "configuration.yaml",
+                            "source_path": file_path or "configuration.yaml",
                             "package": None,
                         }
                     )
                 catalog["sources"].extend(sources)
                 for source in sources:
                     real_source = _contained_real_path(
-                        config_root_real, os.path.join(config_root_real, str(source["path"]))
+                        config_root_real,
+                        os.path.join(config_root_real, str(source["path"])),
                     )
                     if real_source is not None:
                         covered_real_paths.add(real_source)
+                config_complete = complete
+
+            if not config_complete:
+                catalog["coverage"]["traversal_complete"] = False
 
     if isinstance(configuration_data, dict):
         homeassistant = configuration_data.get("homeassistant")
         packages: dict[str, Any] = {}
+        # Per-package contributing file: name -> (real path or None, rel label).
+        package_sources: dict[str, tuple[str | None, str]] = {}
+        default_source: tuple[str | None, str] = (None, "configuration.yaml")
         if isinstance(homeassistant, dict) and "packages" in homeassistant:
             packages_value = homeassistant["packages"]
             if isinstance(packages_value, dict):
@@ -423,17 +656,26 @@ def load_automation_catalog(config_path: str | None) -> dict[str, Any]:
                     unsupported.append(
                         {"reason": "path_escaped_or_cycle", "detail": str(packages_value)}
                     )
-                else:
-                    data, status, _detail = _read_yaml_source(real_file, budget)
                     catalog["sources"].append(
                         {
                             "type": "packages_include",
-                            "path": _relative_to_config(config_root_real, real_file),
-                            "status": status,
+                            "path": str(getattr(packages_value, "value", "")),
+                            "status": STATUS_UNSUPPORTED,
                         }
                     )
-                    if status == STATUS_OK and isinstance(data, dict):
+                    catalog["coverage"]["traversal_complete"] = False
+                else:
+                    data, status, _detail = _read_yaml_source(real_file, config_root_real, budget)
+                    rel = _relative_to_config(config_root_real, real_file)
+                    catalog["sources"].append(
+                        {"type": "packages_include", "path": rel, "status": status}
+                    )
+                    if status == STATUS_ABSENT:
+                        required_missing.append(rel)
+                        catalog["coverage"]["traversal_complete"] = False
+                    elif status == STATUS_OK and isinstance(data, dict):
                         packages = data
+                        default_source = (real_file, rel)
                     elif status != STATUS_OK:
                         catalog["coverage"]["traversal_complete"] = False
             elif _is_include_tag(packages_value, _INCLUDE_DIR_NAMED_TAGS):
@@ -445,18 +687,30 @@ def load_automation_catalog(config_path: str | None) -> dict[str, Any]:
                     unsupported.append(
                         {"reason": "path_escaped_or_cycle", "detail": str(packages_value)}
                     )
+                    catalog["sources"].append(
+                        {
+                            "type": "packages_dir_include",
+                            "path": str(getattr(packages_value, "value", "")),
+                            "status": STATUS_UNSUPPORTED,
+                        }
+                    )
+                    catalog["coverage"]["traversal_complete"] = False
                 else:
                     merge = "merge" in str(getattr(packages_value, "tag", ""))
-                    packages = _load_dir_includes(
+                    _pkg_records, pkg_map, pkg_complete = _load_dir_family(
                         real_dir,
-                        named=True,
-                        merge=merge,
-                        config_root_real=config_root_real,
-                        budget=budget,
-                        chain=frozenset({config_real}) if config_real else frozenset(),
-                        depth=1,
-                        unsupported=unsupported,
+                        "named" if not merge else "merge_named",
+                        config_root_real,
+                        budget,
+                        frozenset({config_real}) if config_real else frozenset(),
+                        unsupported,
                     )
+                    for pkg_key, (pkg_payload, pkg_rel) in pkg_map.items():
+                        packages[pkg_key] = pkg_payload
+                        pkg_real = _contained_real_path(
+                            config_root_real, os.path.join(config_root_real, pkg_rel)
+                        )
+                        package_sources[pkg_key] = (pkg_real, pkg_rel)
                     catalog["sources"].append(
                         {
                             "type": "packages_dir_include",
@@ -464,6 +718,8 @@ def load_automation_catalog(config_path: str | None) -> dict[str, Any]:
                             "status": STATUS_OK,
                         }
                     )
+                    if not pkg_complete:
+                        catalog["coverage"]["traversal_complete"] = False
             else:
                 unsupported.append(
                     {
@@ -483,32 +739,39 @@ def load_automation_catalog(config_path: str | None) -> dict[str, Any]:
                 catalog["coverage"]["traversal_complete"] = False
 
         for package_name in sorted(packages):
-            items, sources = _collect_package_automations(
+            payload = packages[package_name]
+            source_real, source_rel = package_sources.get(package_name, default_source)
+            records, sources, complete = _collect_package_automations(
                 package_name,
-                packages[package_name],
+                payload,
+                source_real,
+                source_rel,
                 config_root_real,
                 budget,
                 frozenset({config_real}) if config_real else frozenset(),
                 1,
                 unsupported,
+                required_missing,
             )
-            for item in items:
+            for item, file_path in records:
                 catalog["items"].append(
                     {
                         "item": item,
                         "source_type": "package",
-                        "source_path": sources[0]["path"] if sources else "configuration.yaml",
+                        "source_path": file_path or source_rel,
                         "package": package_name,
                     }
                 )
             catalog["sources"].extend(sources)
+            if not complete:
+                catalog["coverage"]["traversal_complete"] = False
 
     # --- root automations.yaml (default location) ---------------------------
     root_real = _contained_real_path(
         config_root_real, os.path.join(config_root_real, "automations.yaml")
     )
     if root_real is not None and root_real not in covered_real_paths:
-        data, status, _detail = _read_yaml_source(root_real, budget)
+        data, status, _detail = _read_yaml_source(root_real, config_root_real, budget)
         catalog["sources"].append(
             {"type": "root_file", "path": "automations.yaml", "status": status}
         )
@@ -536,7 +799,7 @@ def load_automation_catalog(config_path: str | None) -> dict[str, Any]:
         unsupported.append({"reason": "path_escaped_or_cycle", "detail": "automations.yaml"})
 
     catalog["coverage"]["limits_hit"] = sorted(set(budget.limits_hit))
-    if budget.limits_hit or unsupported:
+    if budget.limits_hit or unsupported or required_missing:
         catalog["coverage"]["traversal_complete"] = False
     catalog["status"] = _status_rank()
     return catalog
@@ -556,59 +819,85 @@ def _automation_alias(item: dict[str, Any]) -> str | None:
     return str(value)
 
 
-def registry_automation_entities(config_path: str | None) -> list[dict[str, Any]]:
-    """Load automation-domain entities from the local entity registry."""
-    if not config_path:
-        return []
-    payload = load_registry("core.entity_registry", config_path)
-    entities = payload.get("data", {}).get("entities", []) if payload else []
+def _match_entries(catalog: dict[str, Any], predicate: Any) -> list[int]:
+    """Return catalog record indexes whose item satisfies ``predicate``."""
     return [
-        entry
-        for entry in entities
-        if isinstance(entry, dict) and str(entry.get("entity_id", "")).startswith("automation.")
+        index for index, entry in enumerate(catalog.get("items", [])) if predicate(entry["item"])
     ]
 
 
-def _match_items(
-    catalog: dict[str, Any],
-    predicate: Any,
-) -> list[dict[str, Any]]:
-    """Return catalog entries whose item satisfies ``predicate``."""
-    return [entry for entry in catalog.get("items", []) if predicate(entry["item"])]
-
-
 def _owner_entry(
-    catalog_entry: dict[str, Any],
+    catalog: dict[str, Any],
+    record_index: int,
     registry_entities: list[dict[str, Any]],
 ) -> dict[str, Any]:
-    """Build the typed owner payload for one catalog entry."""
-    item = catalog_entry["item"]
+    """Build the typed owner payload for one catalog record.
+
+    Registry bindings are cardinality-checked: a YAML id matching several
+    registry unique_id bindings is a conflict the caller must report, never
+    a silent first-match.
+    """
+    entry = catalog["items"][record_index]
+    item = entry["item"]
     yaml_id = _automation_id(item)
     alias = _automation_alias(item)
     unique_id = None
     entity_id = None
+    registry_matches = 0
     registry_status = "registry_absent"
-    for entity in registry_entities:
-        candidate_id = entity.get("entity_id", "")
-        if not candidate_id.startswith("automation."):
-            continue
-        if yaml_id is not None and str(entity.get("unique_id", "")) == yaml_id:
-            unique_id = str(entity.get("unique_id", ""))
-            entity_id = candidate_id
+    if registry_entities:
+        for entity in registry_entities:
+            candidate_id = entity.get("entity_id", "")
+            if not candidate_id.startswith("automation."):
+                continue
+            if yaml_id is not None and str(entity.get("unique_id", "")) == yaml_id:
+                registry_matches += 1
+                if registry_matches == 1:
+                    unique_id = str(entity.get("unique_id", ""))
+                    entity_id = candidate_id
+        if registry_matches == 1:
             registry_status = "matched"
-            break
-    if registry_status == "registry_absent" and registry_entities:
-        registry_status = "no_matching_registry_entry"
+        elif registry_matches > 1:
+            registry_status = "ambiguous"
+        else:
+            registry_status = "no_matching_registry_entry"
     return {
         "yaml_id": yaml_id,
         "unique_id": unique_id,
         "entity_id": entity_id,
-        "alias": alias,
+        "registry_entity_count": registry_matches,
         "registry_status": registry_status,
-        "source_type": catalog_entry.get("source_type"),
-        "source_path": catalog_entry.get("source_path"),
-        "package": catalog_entry.get("package"),
+        "alias": alias,
+        "source_type": entry.get("source_type"),
+        "source_path": entry.get("source_path"),
+        "package": entry.get("package"),
+        "record_index": record_index,
     }
+
+
+def _registry_conflicts_for_alias(
+    alias: str,
+    yaml_id: str | None,
+    registry_entities: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Registry automation entities whose friendly name equals ``alias``.
+
+    Returned as compact conflict candidates; an empty list means no
+    contradiction between the YAML alias and registry names.
+    """
+    matches = []
+    alias_lower = alias.lower()
+    for entity in registry_entities:
+        entity_id = entity.get("entity_id", "")
+        if not entity_id.startswith("automation."):
+            continue
+        name = str(entity.get("name") or entity.get("original_name") or "")
+        if name.lower() != alias_lower:
+            continue
+        if yaml_id is not None and str(entity.get("unique_id", "")) == yaml_id:
+            continue
+        matches.append({"entity_id": entity_id, "unique_id": str(entity.get("unique_id", ""))})
+    return matches
 
 
 def resolve_automation_owner(
@@ -616,12 +905,13 @@ def resolve_automation_owner(
     catalog: dict[str, Any],
     registry_entities: list[dict[str, Any]],
 ) -> dict[str, Any]:
-    """Resolve one identifier to its exact automation owner.
+    """Resolve one identifier to its exact automation owner record.
 
     Accepted selectors, in precedence order: full ``automation.<id>`` entity
-    id, registry unique_id, YAML ``id``, unambiguous ``alias``. Ambiguous or
-    conflicting evidence yields a typed conflict with all candidates; no
-    first-match selection and no slugging ever happens.
+    id, registry unique_id, YAML ``id``, unambiguous ``alias``. Ambiguous,
+    conflicting, or cross-source-contradicting evidence yields a typed
+    conflict with all candidates; no first-match selection and no slugging
+    ever happens.
     """
     result: dict[str, Any] = {
         "identity_status": "unresolved",
@@ -642,41 +932,52 @@ def resolve_automation_owner(
             return result
         result["selector_kind"] = "entity_id"
         for entity in registry_entities:
-            if entity.get("entity_id", "") == identifier:
-                unique_id = str(entity.get("unique_id", ""))
-                by_yaml_id = _match_items(
-                    catalog, lambda item: _automation_id(item) == unique_id and unique_id != ""
+            if entity.get("entity_id", "") != identifier:
+                continue
+            unique_id = str(entity.get("unique_id", ""))
+            matching_indexes = (
+                _match_entries(
+                    catalog,
+                    lambda item: _automation_id(item) == unique_id and unique_id != "",
                 )
-                if len(by_yaml_id) > 1:
-                    result["identity_status"] = "conflict"
-                    result["conflicts"].append(
-                        {
-                            "reason": "multiple_yaml_sources_share_registry_unique_id",
-                            "unique_id": unique_id,
-                            "candidates": [_owner_entry(e, registry_entities) for e in by_yaml_id],
-                        }
-                    )
-                    return result
-                if len(by_yaml_id) == 1:
-                    result["identity_status"] = "resolved"
-                    result["owner"] = _owner_entry(by_yaml_id[0], registry_entities)
-                    return result
-                result["identity_status"] = "resolved"
-                result["owner"] = {
-                    "yaml_id": None,
-                    "unique_id": unique_id,
-                    "entity_id": identifier,
-                    "alias": entity.get("name") or entity.get("original_name"),
-                    "registry_status": "matched",
-                    "source_type": "registry_only",
-                    "source_path": None,
-                    "package": None,
-                }
+                if unique_id
+                else []
+            )
+            if len(matching_indexes) > 1:
+                result["identity_status"] = "conflict"
+                result["conflicts"].append(
+                    {
+                        "reason": "multiple_yaml_sources_share_registry_unique_id",
+                        "unique_id": unique_id,
+                        "candidates": [
+                            _owner_entry(catalog, index, registry_entities)
+                            for index in matching_indexes
+                        ],
+                    }
+                )
                 return result
+            if len(matching_indexes) == 1:
+                result["identity_status"] = "resolved"
+                result["owner"] = _owner_entry(catalog, matching_indexes[0], registry_entities)
+                return result
+            result["identity_status"] = "resolved"
+            result["owner"] = {
+                "yaml_id": None,
+                "unique_id": unique_id or None,
+                "entity_id": identifier,
+                "registry_entity_count": 1,
+                "registry_status": "matched",
+                "alias": entity.get("name") or entity.get("original_name"),
+                "source_type": "registry_only",
+                "source_path": None,
+                "package": None,
+                "record_index": None,
+            }
+            return result
         result["identity_status"] = "unresolved"
         return result
 
-    by_yaml_id = _match_items(catalog, lambda item: _automation_id(item) == identifier)
+    by_yaml_id = _match_entries(catalog, lambda item: _automation_id(item) == identifier)
     if len(by_yaml_id) > 1:
         result["selector_kind"] = "yaml_id"
         result["identity_status"] = "conflict"
@@ -684,62 +985,84 @@ def resolve_automation_owner(
             {
                 "reason": "duplicate_yaml_id",
                 "identifier": identifier,
-                "candidates": [_owner_entry(e, registry_entities) for e in by_yaml_id],
+                "candidates": [
+                    _owner_entry(catalog, index, registry_entities) for index in by_yaml_id
+                ],
             }
         )
         return result
     if len(by_yaml_id) == 1:
         result["selector_kind"] = "yaml_id"
-        result["owner"] = _owner_entry(by_yaml_id[0], registry_entities)
+        result["owner"] = _owner_entry(catalog, by_yaml_id[0], registry_entities)
+        if result["owner"].get("registry_status") == "ambiguous":
+            result["identity_status"] = "conflict"
+            result["conflicts"].append(
+                {
+                    "reason": "duplicate_registry_unique_id_binding",
+                    "identifier": identifier,
+                    "owner": result["owner"],
+                }
+            )
+            result["owner"] = None
+            return result
         result["identity_status"] = "resolved"
         return result
 
-    for entity in registry_entities:
-        if (
-            entity.get("entity_id", "").startswith("automation.")
-            and str(entity.get("unique_id", "")) == identifier
-        ):
-            result["selector_kind"] = "registry_unique_id"
+    registry_unique_matches = [
+        entity
+        for entity in registry_entities
+        if entity.get("entity_id", "").startswith("automation.")
+        and str(entity.get("unique_id", "")) == identifier
+    ]
+    if len(registry_unique_matches) > 1:
+        result["selector_kind"] = "registry_unique_id"
+        result["identity_status"] = "conflict"
+        result["conflicts"].append(
+            {
+                "reason": "duplicate_registry_unique_id",
+                "identifier": identifier,
+                "candidates": [
+                    {
+                        "entity_id": entity.get("entity_id", ""),
+                        "unique_id": str(entity.get("unique_id", "")),
+                    }
+                    for entity in registry_unique_matches
+                ],
+            }
+        )
+        return result
+    if len(registry_unique_matches) == 1:
+        entity = registry_unique_matches[0]
+        yaml_owner_indexes = _match_entries(
+            catalog, lambda item: _automation_id(item) == identifier
+        )
+        result["selector_kind"] = "registry_unique_id"
+        if len(yaml_owner_indexes) == 1:
+            result["owner"] = _owner_entry(catalog, yaml_owner_indexes[0], registry_entities)
+        else:
             result["owner"] = {
-                "yaml_id": identifier
-                if _match_items(catalog, lambda item: _automation_id(item) == identifier)
-                else None,
+                "yaml_id": identifier,
                 "unique_id": identifier,
                 "entity_id": entity.get("entity_id", ""),
-                "alias": entity.get("name") or entity.get("original_name"),
+                "registry_entity_count": 1,
                 "registry_status": "matched",
+                "alias": entity.get("name") or entity.get("original_name"),
                 "source_type": "registry_only",
                 "source_path": None,
                 "package": None,
+                "record_index": None,
             }
-            result["identity_status"] = "resolved"
-            return result
+        result["identity_status"] = "resolved"
+        return result
 
     identifier_lower = identifier.lower()
-    by_alias = _match_items(
+    by_alias = _match_entries(
         catalog,
         lambda item: (
             (_automation_alias(item) or "").lower() == identifier_lower
             and _automation_alias(item) is not None
         ),
     )
-    if len(by_alias) > 1:
-        result["selector_kind"] = "alias"
-        result["identity_status"] = "conflict"
-        result["conflicts"].append(
-            {
-                "reason": "duplicate_alias",
-                "identifier": identifier,
-                "candidates": [_owner_entry(e, registry_entities) for e in by_alias],
-            }
-        )
-        return result
-    if len(by_alias) == 1:
-        result["selector_kind"] = "alias"
-        result["owner"] = _owner_entry(by_alias[0], registry_entities)
-        result["identity_status"] = "resolved"
-        return result
-
     registry_alias_matches = [
         entity
         for entity in registry_entities
@@ -749,6 +1072,53 @@ def resolve_automation_owner(
             or str(entity.get("original_name") or "").lower() == identifier_lower
         )
     ]
+
+    if len(by_alias) > 1:
+        result["selector_kind"] = "alias"
+        result["identity_status"] = "conflict"
+        result["conflicts"].append(
+            {
+                "reason": "duplicate_alias",
+                "identifier": identifier,
+                "candidates": [
+                    _owner_entry(catalog, index, registry_entities) for index in by_alias
+                ],
+            }
+        )
+        return result
+    if len(by_alias) == 1:
+        entry = catalog["items"][by_alias[0]]
+        contradictions = _registry_conflicts_for_alias(
+            identifier, _automation_id(entry["item"]), registry_entities
+        )
+        if contradictions:
+            result["selector_kind"] = "alias"
+            result["identity_status"] = "conflict"
+            result["conflicts"].append(
+                {
+                    "reason": "registry_alias_contradiction",
+                    "identifier": identifier,
+                    "yaml_owner": _owner_entry(catalog, by_alias[0], registry_entities),
+                    "candidates": contradictions,
+                }
+            )
+            return result
+        result["selector_kind"] = "alias"
+        result["owner"] = _owner_entry(catalog, by_alias[0], registry_entities)
+        if result["owner"].get("registry_status") == "ambiguous":
+            result["identity_status"] = "conflict"
+            result["conflicts"].append(
+                {
+                    "reason": "duplicate_registry_unique_id_binding",
+                    "identifier": identifier,
+                    "owner": result["owner"],
+                }
+            )
+            result["owner"] = None
+            return result
+        result["identity_status"] = "resolved"
+        return result
+
     if len(registry_alias_matches) > 1:
         result["selector_kind"] = "registry_alias"
         result["identity_status"] = "conflict"
@@ -771,13 +1141,15 @@ def resolve_automation_owner(
         result["selector_kind"] = "registry_alias"
         result["owner"] = {
             "yaml_id": None,
-            "unique_id": str(entity.get("unique_id", "")),
+            "unique_id": str(entity.get("unique_id", "")) or None,
             "entity_id": entity.get("entity_id", ""),
-            "alias": entity.get("name") or entity.get("original_name"),
+            "registry_entity_count": 1,
             "registry_status": "matched",
+            "alias": entity.get("name") or entity.get("original_name"),
             "source_type": "registry_only",
             "source_path": None,
             "package": None,
+            "record_index": None,
         }
         result["identity_status"] = "resolved"
         return result
@@ -791,16 +1163,114 @@ def get_catalog_item(
 ) -> dict[str, Any] | None:
     """Return the raw YAML item for a resolved owner, or ``None``.
 
-    A registry-only owner (no local source) yields ``None`` by definition.
+    Resolution is by exact record identity: the record index recorded at
+    resolution time, with structured fallbacks. A registry-only owner (no
+    local source) yields ``None`` by definition.
     """
     if not owner:
         return None
-    yaml_id = owner.get("yaml_id")
+    items = catalog.get("items", [])
+    record_index = owner.get("record_index")
+    if isinstance(record_index, int) and 0 <= record_index < len(items):
+        indexed: dict[str, Any] = items[record_index]["item"]
+        return indexed
+
     source_path = owner.get("source_path")
-    if yaml_id is None or source_path is None:
+    if source_path is None:
         return None
-    for entry in catalog.get("items", []):
+    yaml_id = owner.get("yaml_id")
+    alias = owner.get("alias")
+    for entry in items:
+        if entry.get("source_path") != source_path:
+            continue
         item: dict[str, Any] = entry["item"]
-        if _automation_id(item) == yaml_id and entry.get("source_path") == source_path:
+        if yaml_id is not None and _automation_id(item) == yaml_id:
             return item
+        if yaml_id is None and alias is not None and _automation_alias(item) == alias:
+            return item
+    return None
+
+
+def locate_item_span(
+    config_path: str,
+    source_path: str,
+    yaml_id: str | None,
+    alias: str | None,
+) -> tuple[int, int] | None:
+    """Locate the exact 1-based inclusive line span of one automation record.
+
+    Uses parser node marks (``yaml.compose``) instead of textual scanning,
+    so id prefix collisions (``42`` vs ``420``) and nested block boundaries
+    cannot truncate or widen the span. Returns ``None`` when the record
+    cannot be located in the parsed document.
+    """
+    full_path = os.path.join(os.path.realpath(config_path), source_path)
+    try:
+        with open(full_path, encoding="utf-8") as fh:
+            document = yaml.compose(fh, Loader=BoundedYamlLoader)
+    except (OSError, UnicodeError, yaml.YAMLError):
+        return None
+
+    sequences: list[yaml.SequenceNode] = []
+
+    def _collect_sequences(node: yaml.Node, depth: int) -> None:
+        """Gather automation sequences at the documented YAML locations."""
+        if depth > 6:
+            return
+        if isinstance(node, yaml.SequenceNode):
+            sequences.append(node)
+            return
+        if not isinstance(node, yaml.MappingNode):
+            return
+        for key_node, value_node in node.value:
+            try:
+                key_text = key_node.value
+            except AttributeError:
+                continue
+            if key_text == "automation" and isinstance(value_node, yaml.SequenceNode):
+                sequences.append(value_node)
+            elif key_text == "homeassistant" and isinstance(value_node, yaml.MappingNode):
+                for ha_key, ha_value in value_node.value:
+                    try:
+                        ha_key_text = ha_key.value
+                    except AttributeError:
+                        continue
+                    if ha_key_text != "packages" or not isinstance(
+                        ha_value, yaml.MappingNode
+                    ):
+                        continue
+                    for pkg_key_node, pkg_value in ha_value.value:
+                        if isinstance(pkg_value, yaml.MappingNode):
+                            _collect_sequences(pkg_value, depth + 1)
+
+    _collect_sequences(document, 0)
+
+    def _child_key(child: yaml.Node) -> str | None:
+        if not isinstance(child, yaml.MappingNode):
+            return None
+        for key_node, value_node in child.value:
+            try:
+                key_text = key_node.value
+            except AttributeError:
+                continue
+            if key_text in ("id", "alias") and isinstance(value_node, yaml.ScalarNode):
+                return f"{key_text}={value_node.value}"
+        return None
+
+    wanted = set()
+    if yaml_id is not None:
+        wanted.add(f"id={yaml_id}")
+    if alias is not None:
+        wanted.add(f"alias={alias}")
+
+    for sequence in sequences:
+        for child in sequence.value:
+            child_key = _child_key(child)
+            if child_key is None or child_key not in wanted:
+                continue
+            start = child.start_mark.line + 1
+            end = child.end_mark.line
+            if end < start:
+                end = start
+            return start, end
     return None

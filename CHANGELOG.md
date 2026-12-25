@@ -17,12 +17,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 ### Added
 
-- Canonical bounded automation-owner resolution (`tools/automation_sources.py`): source discovery across the root `automations.yaml`, the `automation:` configuration key (inline, `!include`, and directory include forms) and `homeassistant.packages`, with typed `absent`/`unreadable`/`malformed`/`unsupported` source outcomes, path containment with symlink protection, cycle/depth/file/byte budgets, and explicit coverage reporting. Incomplete traversal is never reported as verified absence. (#106)
+- Canonical bounded automation-owner resolution (`tools/automation_sources.py`): source discovery across the root `automations.yaml`, the `automation:` configuration key (inline, `!include`, and directory include forms) and `homeassistant.packages`, with typed `absent`/`unreadable`/`malformed`/`unsupported`/`partial` source outcomes, path containment with symlink and opened-descriptor verification, restricted-path exclusion (dot-directories, databases, logs, secret stores are never opened even when an include names them), hard cycle/depth/file/byte/entry budgets including a bounded YAML node/alias parser, and explicit coverage reporting with `required_missing` includes. Incomplete traversal is never reported as verified absence. (#106)
 - Typed source provenance (`source_type`, `source_path`, `package`) and identity fields on `get_automation_code`, `get_automation_codes_batch`, `get_automation_usage_stats`, `get_automation_entity_id`, `get_automation_file_location`, and `resolve_blueprint_automation` responses; tool wrappers preserve typed identity-conflict and source-status fields on failures.
 
 ### Changed
 
-- Automation identity resolution is exact-only: full entity_id, registry unique_id, YAML id, or unambiguous alias. Fuzzy partial-name and substring alias matching is removed; duplicate aliases, duplicate YAML ids, and registry/source conflicts return a typed identity-conflict error listing all candidates instead of silently selecting the first match. (#106)
+- Automation identity resolution is exact-only: full entity_id, registry unique_id, YAML id, or unambiguous alias. Fuzzy partial-name and substring alias matching is removed; duplicate aliases, duplicate YAML ids, duplicate registry bindings, and registry/source contradictions return a typed identity-conflict error listing all candidates instead of silently selecting the first match; record-level identity (record index) prevents sibling-record leaks when ids are shared. (#106)
 - `get_automation_usage_stats` derives the runtime entity from the registry unique_id join instead of slugging the YAML id/alias, and reports `history_status`; when the history dependency fails, `run_count` and `is_working` are `null` (typed unavailable) instead of fabricated zero/false values. (#106)
 
 ### Fixed

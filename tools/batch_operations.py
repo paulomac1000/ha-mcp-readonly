@@ -34,6 +34,7 @@ from tools.utils import (
     get_registry_entities,
     load_registry,
     make_ha_request,
+    sanitize_response_data,
 )
 from tools.yaml_utils import load_yaml_file
 
@@ -635,13 +636,19 @@ async def _do_get_automation_codes_batch(config_path: str, automation_ids: str) 
 
     catalog = load_automation_catalog(config_path)
     if catalog["status"] in SOURCE_ERROR_STATUSES:
-        return _error_response(
-            {
-                "code": "SOURCE_UNAVAILABLE",
-                "message": f"Automation sources are {catalog['status']}",
-                "retryable": False,
-                "details": {"source_status": catalog["status"]},
-            }
+        # Keep the error field a plain string (existing contract) and expose
+        # machine-readable source status additively (issue #106 finding F11).
+        return json.dumps(
+            sanitize_response_data(
+                {
+                    "success": False,
+                    "error": f"Automation sources are {catalog['status']}",
+                    "source_status": catalog["status"],
+                    "unsupported_sources": catalog["unsupported"],
+                }
+            ),
+            indent=2,
+            ensure_ascii=False,
         )
 
     registry_entities = registry_automation_entities(config_path)
@@ -674,8 +681,19 @@ async def _do_get_automation_codes_batch(config_path: str, automation_ids: str) 
             item = get_catalog_item(catalog, owner)
 
         if not item:
-            errors.append({"automation_id": automation_id, "error": "not found"})
-            results[automation_id] = {"found": False, "error": "Automation not found"}
+            if owner.get("source_path") is None and owner.get("entity_id"):
+                errors.append({"automation_id": automation_id, "error": "no local source"})
+                results[automation_id] = {
+                    "found": False,
+                    "error": "Registry-only owner; no accessible local source",
+                    "owner": owner,
+                }
+            else:
+                errors.append({"automation_id": automation_id, "error": "not found"})
+                results[automation_id] = {
+                    "found": False,
+                    "error": "Automation not found",
+                }
         else:
             clean_item = item.copy()
             auto_id_value = clean_item.pop("id", None)
@@ -705,6 +723,10 @@ async def _do_get_automation_codes_batch(config_path: str, automation_ids: str) 
             "error_count": len(errors),
             "results": results,
             "errors": errors,
+            "coverage": {
+                "traversal_complete": bool(catalog["coverage"]["traversal_complete"]),
+                "required_missing": list(catalog["coverage"]["required_missing"]),
+            },
             "metadata": {
                 "execution_time_ms": round(execution_time, 2),
                 "token_savings_vs_individual": f"~{min(70, 40 + len(ids) * 10)}%",
