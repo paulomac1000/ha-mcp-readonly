@@ -1235,9 +1235,7 @@ def locate_item_span(
                         ha_key_text = ha_key.value
                     except AttributeError:
                         continue
-                    if ha_key_text != "packages" or not isinstance(
-                        ha_value, yaml.MappingNode
-                    ):
+                    if ha_key_text != "packages" or not isinstance(ha_value, yaml.MappingNode):
                         continue
                     for pkg_key_node, pkg_value in ha_value.value:
                         if isinstance(pkg_value, yaml.MappingNode):
