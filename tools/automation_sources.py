@@ -74,6 +74,7 @@ MAX_FILE_BYTES = 1 * 1024 * 1024
 MAX_DIR_ENTRIES = 256
 MAX_YAML_NODES = 50_000
 MAX_YAML_ALIASES = 1_000
+MAX_YAML_DEPTH = 200
 MAX_UNSUPPORTED_ENTRIES = 200
 
 # File suffixes and name fragments that must never be opened as automation
@@ -94,18 +95,25 @@ class BoundedYamlLoader(HomeAssistantLoader):
         super().__init__(stream)
         self._nodes_composed = 0
         self._aliases_used = 0
+        self._compose_depth = 0
 
     def compose_node(self, parent: yaml.Node, index: int) -> yaml.Node:
+        # PyYAML's Composer resolves aliases inside compose_node; it does not
+        # dispatch to a compose_alias hook (verified against PyYAML 6.0.3).
+        if self.check_event(yaml.AliasEvent):
+            self._aliases_used += 1
+            if self._aliases_used > MAX_YAML_ALIASES:
+                raise yaml.YAMLError(f"yaml document exceeds {MAX_YAML_ALIASES} aliases")
         self._nodes_composed += 1
         if self._nodes_composed > MAX_YAML_NODES:
             raise yaml.YAMLError(f"yaml document exceeds {MAX_YAML_NODES} nodes")
-        return super().compose_node(parent, index)
-
-    def compose_alias(self) -> yaml.Node:
-        self._aliases_used += 1
-        if self._aliases_used > MAX_YAML_ALIASES:
-            raise yaml.YAMLError(f"yaml document exceeds {MAX_YAML_ALIASES} aliases")
-        return super().compose_alias()
+        if self._compose_depth > MAX_YAML_DEPTH:
+            raise yaml.YAMLError(f"yaml document nesting exceeds {MAX_YAML_DEPTH} levels")
+        self._compose_depth += 1
+        try:
+            return super().compose_node(parent, index)
+        finally:
+            self._compose_depth -= 1
 
 
 @dataclass
@@ -218,8 +226,12 @@ def _open_bounded(
 
     fd_open = True
     try:
-        # Re-verify containment on the opened descriptor so a symlink swap
+        # Validate the acquired descriptor itself (TOCTOU swap defense) and
+        # re-verify containment on the opened descriptor so a symlink swap
         # between realpath resolution and open cannot escape the root.
+        fd_stat = os.fstat(fd)
+        if not stat.S_ISREG(fd_stat.st_mode):
+            return None, STATUS_UNSUPPORTED, "non-regular file"
         try:
             fd_path = os.path.realpath(f"/proc/self/fd/{fd}")
             if os.path.commonpath([config_root_real, fd_path]) != config_root_real:
@@ -243,6 +255,8 @@ def _open_bounded(
                 chunks.append(chunk)
                 remaining -= len(chunk)
         data = b"".join(chunks)
+        if len(data) > size:
+            return None, STATUS_UNSUPPORTED, "source changed during read"
         if len(data) > MAX_FILE_BYTES:
             return None, STATUS_UNSUPPORTED, "source exceeds max file bytes"
         budget.files_used += 1

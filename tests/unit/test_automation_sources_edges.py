@@ -2,6 +2,7 @@
 
 import os
 import pathlib
+import tempfile
 
 import pytest
 
@@ -106,13 +107,27 @@ def test_read_yaml_source_scalar_document_is_malformed(tmp_path):
     assert status == STATUS_MALFORMED
 
 
-def test_yaml_alias_bomb_is_bounded(tmp_path):
-    bomb = tmp_path / "bomb.yaml"
-    lines = ["a0: &x0 value"] + [f"a{i}: &x{i} [*x{i - 1}, *x{i - 1}]" for i in range(1, 400)]
-    lines += ["z: " + ", ".join(f"[*x{i}]" for i in range(0, 400)) * 3]
+def test_yaml_alias_bomb_is_bounded():
+    """A valid YAML alias bomb must hit the alias budget (PyYAML compose_node)."""
+    lines = ["a0: &x0 v"] + [f"a{i}: &x{i} [*x{i - 1}, *x{i - 1}]" for i in range(1, 400)]
+    inner = ",".join(f"[*x{i}]" for i in range(0, 400))
+    lines.append("z: [" + inner + "," + inner + "," + inner + "]")
+    tmp = pathlib.Path(tempfile.mkdtemp())
+    bomb = tmp / "bomb.yaml"
     bomb.write_text("\n".join(lines), encoding="utf-8")
-    data, status, _detail = _read_yaml_source(str(bomb), str(tmp_path.resolve()), DiscoveryBudget())
+    _data, status, detail = _read_yaml_source(str(bomb), str(tmp.resolve()), DiscoveryBudget())
     assert status == STATUS_MALFORMED
+    assert "aliases" in str(detail)
+
+
+def test_yaml_depth_bomb_is_bounded():
+    """Deeply nested documents hit the parser depth budget."""
+    tmp = pathlib.Path(tempfile.mkdtemp())
+    deep = tmp / "deep.yaml"
+    deep.write_text("[" * 300 + "]" * 300, encoding="utf-8")
+    _data, status, detail = _read_yaml_source(str(deep), str(tmp.resolve()), DiscoveryBudget())
+    assert status == STATUS_MALFORMED
+    assert "nesting" in str(detail)
 
 
 def test_note_unsupported_cap():
