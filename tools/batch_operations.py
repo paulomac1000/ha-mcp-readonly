@@ -25,8 +25,10 @@ from tools.automation_sources import (
     SOURCE_ERROR_STATUSES,
     get_catalog_item,
     load_automation_catalog,
-    registry_automation_entities,
     resolve_automation_owner,
+)
+from tools.automation_sources import (
+    registry_snapshot as _registry_snapshot,
 )
 from tools.utils import (
     _error_response,
@@ -645,13 +647,18 @@ async def _do_get_automation_codes_batch(config_path: str, automation_ids: str) 
                     "error": f"Automation sources are {catalog['status']}",
                     "source_status": catalog["status"],
                     "unsupported_sources": catalog["unsupported"],
+                    "coverage": {
+                        "traversal_complete": bool(catalog["coverage"]["traversal_complete"]),
+                        "required_missing": list(catalog["coverage"]["required_missing"]),
+                        "limits_hit": list(catalog["coverage"]["limits_hit"]),
+                    },
                 }
             ),
             indent=2,
             ensure_ascii=False,
         )
 
-    registry_entities = registry_automation_entities(config_path)
+    registry_entities, registry_status = _registry_snapshot(config_path)
     results = {}
     errors = []
     found_count = 0
@@ -723,6 +730,7 @@ async def _do_get_automation_codes_batch(config_path: str, automation_ids: str) 
             "error_count": len(errors),
             "results": results,
             "errors": errors,
+            "registry_status": registry_status,
             "coverage": {
                 "traversal_complete": bool(catalog["coverage"]["traversal_complete"]),
                 "required_missing": list(catalog["coverage"]["required_missing"]),

@@ -647,9 +647,13 @@ class TestAutomationUsageStats:
 
         assert data["success"] is True
         stats = data["stats"]
-        assert stats["run_count"] == 1
+        # State transitions are enablement evidence, not executions (review
+        # G2-F08): without qualified logbook evidence run_count is null.
+        assert stats["run_count"] is None
+        assert stats["run_count_basis"] == "logbook_not_queried_summary"
         assert stats["is_enabled"] is True
-        assert stats["is_working"] is True
+        # last_triggered attr is stale relative to the window -> not working.
+        assert stats["is_working"] is False
 
     def test_get_automation_usage_stats_not_found(self, mock_mcp, config_path, ha_url, ha_token):
         def make_ha_request_side_effect(

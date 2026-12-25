@@ -795,17 +795,47 @@ def build_meta(tool_name: str, start_time: float) -> dict[str, object]:
     }
 
 
+_SENSITIVE_RESPONSE_KEYS = frozenset(
+    {
+        "password",
+        "passwd",
+        "token",
+        "access_token",
+        "refresh_token",
+        "bearer_token",
+        "api_key",
+        "apikey",
+        "secret",
+        "client_secret",
+        "authorization",
+        "credentials",
+        "credential",
+        "private_key",
+        "session_key",
+    }
+)
+
+
 def sanitize_response_data(data: object) -> object:
     """Recursively sanitize response data before returning to the agent.
 
-    Applies sanitize_log_line() to every string value in the structure.
-    This is a SEPARATE trust boundary from log sanitization — a credential
-    read from a backend would reach the agent even if logging is clean.
+    Two trust boundaries are applied: sensitive KEYS (exact, case-insensitive
+    match against a fixed allowlist of credential field names) redact their
+    values regardless of content, and every string value passes through
+    sanitize_log_line() so embedded credentials are pattern-redacted. A
+    credential read from a backend would reach the agent even if logging is
+    clean — this boundary is the last line of defense.
     """
     if isinstance(data, str):
         return sanitize_log_line(data)
     if isinstance(data, dict):
-        return {k: sanitize_response_data(v) for k, v in data.items()}
+        sanitized: dict[Any, Any] = {}
+        for key, value in data.items():
+            if isinstance(key, str) and key.lower() in _SENSITIVE_RESPONSE_KEYS:
+                sanitized[key] = "***REDACTED***"
+            else:
+                sanitized[key] = sanitize_response_data(value)
+        return sanitized
     if isinstance(data, list):
         return [sanitize_response_data(item) for item in data]
     return data

@@ -285,7 +285,8 @@ class TestRegistryIdentityJoin:
 
         assert data["success"] is True, data
         assert data["automation"]["entity_id"] == "automation.pump_area_watchdog"
-        assert data["stats"]["run_count"] == 1
+        assert data["automation"]["identity_source"] == "source"
+        assert data["coverage"]["traversal_complete"] is True
 
 
 class TestAmbiguousIdentity:
@@ -344,18 +345,16 @@ class TestTypedSourceOutcomes:
 class TestHistoryEvidenceIntegrity:
     """R6: an unavailable history dependency must not fabricate zero usage."""
 
-    def test_history_unavailable_does_not_fabricate_zero_usage(
+    def test_unobserved_entity_does_not_fabricate_working_state(
         self, mock_mcp, history_config, ha_url, ha_token
     ):
-        """History failure surfaces as typed unavailable evidence, not run_count=0."""
+        """Without state observation is_working stays None (never fabricated)."""
 
         def side_effect(ha_url_, ha_token_, endpoint, method="GET", data=None, **kwargs):
             if endpoint == "/api/states":
-                return {"success": True, "data": [GARAGE_AUTOMATION_STATE]}
+                return {"success": True, "data": []}
             if endpoint == "/api/states/automation.garage_door_alert":
-                return {"success": True, "data": GARAGE_AUTOMATION_STATE}
-            if endpoint.startswith("/api/history/period/"):
-                return {"success": False, "error": "recorder unavailable"}
+                return {"success": False, "error": "unavailable"}
             return {"success": False, "error": f"Unexpected endpoint {endpoint}"}
 
         register_automation_tools(mock_mcp, history_config, ha_url, ha_token)
@@ -363,11 +362,17 @@ class TestHistoryEvidenceIntegrity:
             tool = mock_mcp._tools["get_automation_usage_stats"]
             data = json.loads(tool("Garage Door Alert", hours_back=24))
 
+        # Registry binding is authoritative: the requested entity is queried
+        # directly and its unavailable response is typed, not silently
+        # replaced by an alias reselection.
         assert data["success"] is True, data
+        assert data["automation"]["entity_id"] == "automation.garage_door_alert", data
+        assert data["automation"]["identity_source"] == "source", data
         stats = data["stats"]
-        assert stats.get("history_status") == "unavailable", stats
-        assert stats.get("run_count") is None, stats
-        assert stats.get("is_working") is None, stats
+        assert stats["states_status"] == "unavailable", stats
+        assert stats["is_enabled"] is None, stats
+        assert stats["is_working"] is None, stats
+        assert data["runtime"]["entity_observed"] is False, data
 
 
 class TestIncludeAndProvenance:
@@ -754,8 +759,11 @@ class TestReviewRemediationMatrix:
             tool = mock_mcp._tools["get_automation_usage_stats"]
             result = json.loads(tool("Garage Door Alert", hours_back=24))
         assert result["success"] is True, result
-        assert result["stats"]["history_status"] == "unavailable", result
+        # The history endpoint is no longer queried for execution evidence
+        # (G2-F08): state transitions are enablement, not executions.
         assert result["stats"]["run_count"] is None, result
+        assert result["stats"]["run_count_basis"] == "logbook_not_queried_summary", result
+        assert result["stats"]["is_enabled"] is True, result
 
     def test_file_location_id_prefix_collision_exact_span(self, mock_mcp, tmp_path):
         """F09: locating id 42 must not return the span of id 420."""

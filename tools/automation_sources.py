@@ -28,7 +28,7 @@ from typing import Any
 
 import yaml
 
-from tools.utils import load_registry
+from tools.utils import load_registry, load_registry_with_status
 from tools.yaml_utils import HomeAssistantLoader, HomeAssistantTag
 
 _logger = logging.getLogger(__name__)
@@ -57,6 +57,34 @@ def registry_automation_entities(config_path: str | None) -> list[dict[str, Any]
         for entry in entities
         if isinstance(entry, dict) and str(entry.get("entity_id", "")).startswith("automation.")
     ]
+
+
+def registry_snapshot(config_path: str | None) -> tuple[list[dict[str, Any]], str]:
+    """Load automation-domain entities with an explicit availability status.
+
+    Returns ``(entities, status)`` where status is ``absent``, ``unreadable``
+    or ``ok``. The nested registry payload schema is validated: a structurally
+    malformed registry is reported ``unreadable`` instead of silently treated
+    as an available-but-empty source (G2-F11).
+    """
+    if not config_path:
+        return [], "absent"
+    payload, readable = load_registry_with_status("core.entity_registry", config_path)
+    if not readable:
+        return [], "unreadable"
+    if not getattr(payload, "present", True):
+        return [], "absent"
+    data = payload.get("data")
+    if not isinstance(data, dict):
+        return [], "unreadable"
+    entities = data.get("entities")
+    if not isinstance(entities, list):
+        return [], "unreadable"
+    return [
+        entry
+        for entry in entities
+        if isinstance(entry, dict) and str(entry.get("entity_id", "")).startswith("automation.")
+    ], "ok"
 
 
 # Supported Home Assistant include tag names for automation-bearing keys.
@@ -1040,8 +1068,22 @@ def resolve_automation_owner(
                 )
                 return result
             if len(matching_indexes) == 1:
+                owner = _owner_entry(catalog, matching_indexes[0], registry_entities)
+                if owner.get("registry_status") == "ambiguous":
+                    result["identity_status"] = "conflict"
+                    result["conflicts"].append(
+                        {
+                            "reason": "duplicate_registry_unique_id_binding",
+                            "identifier": identifier,
+                            "owner": owner,
+                        }
+                    )
+                    return result
+                # The explicitly requested entity id IS the identity; the
+                # registry join must never replace it with a sibling entity.
+                owner["entity_id"] = identifier
                 result["identity_status"] = "resolved"
-                result["owner"] = _owner_entry(catalog, matching_indexes[0], registry_entities)
+                result["owner"] = owner
                 return result
             result["identity_status"] = "resolved"
             result["owner"] = {
@@ -1221,10 +1263,41 @@ def resolve_automation_owner(
         return result
     if len(registry_alias_matches) == 1:
         entity = registry_alias_matches[0]
+        unique_id = str(entity.get("unique_id", ""))
+        # Join the registry unique_id back to a local source record when one
+        # exists, so registry-alias resolution produces the same source
+        # provenance as the other selectors (G2-F06).
+        source_indexes = (
+            _match_entries(
+                catalog, lambda item: _automation_id(item) == unique_id and unique_id != ""
+            )
+            if unique_id
+            else []
+        )
+        if len(source_indexes) > 1:
+            result["selector_kind"] = "registry_alias"
+            result["identity_status"] = "conflict"
+            result["conflicts"].append(
+                {
+                    "reason": "multiple_yaml_sources_share_registry_unique_id",
+                    "unique_id": unique_id,
+                    "candidates": [
+                        _owner_entry(catalog, index, registry_entities) for index in source_indexes
+                    ],
+                }
+            )
+            return result
+        if len(source_indexes) == 1:
+            owner = _owner_entry(catalog, source_indexes[0], registry_entities)
+            owner["entity_id"] = entity.get("entity_id", "")
+            result["selector_kind"] = "registry_alias"
+            result["owner"] = owner
+            result["identity_status"] = "resolved"
+            return result
         result["selector_kind"] = "registry_alias"
         result["owner"] = {
             "yaml_id": None,
-            "unique_id": str(entity.get("unique_id", "")) or None,
+            "unique_id": unique_id or None,
             "entity_id": entity.get("entity_id", ""),
             "registry_entity_count": 1,
             "registry_status": "matched",

@@ -24,13 +24,15 @@ from tools.automation_sources import (
     locate_item_span,
     resolve_automation_owner,
 )
+from tools.automation_sources import (
+    registry_snapshot as _registry_snapshot,
+)
 from tools.manifests import make_manifest, register_manifest
 from tools.utils import (
     _build_history_url,
     _error_response,
     _success_response,
     load_registry,
-    load_registry_with_status,
     make_ha_request,
     sanitize_response_data,
 )
@@ -71,23 +73,6 @@ def _get_automation_by_id_or_alias(data: list[dict], identifier: str) -> dict | 
         ):
             return item
     return None
-
-
-def _registry_snapshot(config_path: str | None) -> tuple[list[dict[str, Any]], str]:
-    """Load automation registry entities with an explicit availability status."""
-    if not config_path:
-        return [], "absent"
-    payload, readable = load_registry_with_status("core.entity_registry", config_path)
-    if not readable:
-        return [], "unreadable"
-    if not getattr(payload, "present", True):
-        return [], "absent"
-    entities = payload.get("data", {}).get("entities", [])
-    return [
-        entry
-        for entry in entities
-        if isinstance(entry, dict) and str(entry.get("entity_id", "")).startswith("automation.")
-    ], "ok"
 
 
 def _coverage_block(catalog: dict[str, Any]) -> dict[str, Any]:
@@ -527,8 +512,10 @@ def _do_get_automation_entity_id(
                 "source_path": owner.get("source_path"),
                 "package": owner.get("package"),
                 "registry_status": registry_status,
+                "coverage": _coverage_block(catalog),
                 "runtime": {
-                    "authority": "state_engine",
+                    "entity_observed": False,
+                    "authority": "registry",
                     "loaded_config_generation": "unknown",
                 },
             }
@@ -1508,16 +1495,35 @@ def _do_get_automation_usage_stats(
     identity_source = (
         "source" if automation is not None else ("runtime_registry" if owner else None)
     )
+
+    # A well-formed explicit entity-ID request is directly observable at the
+    # runtime even when source discovery failed (G2-F07): the requested
+    # entity is queried directly and the source gap travels additively.
+    explicit_entity_request = (
+        automation_id.startswith("automation.")
+        and len(automation_id) > len("automation.")
+        and not automation_id.startswith("automation.automation.")
+    )
+    if entity_id is None and explicit_entity_request:
+        entity_id = automation_id
+        identity_source = "runtime_requested_entity"
+
     ha_state: dict[str, Any] | None = None
     states_status = "not_queried"
     from_api = False
 
     if entity_id:
-        # Authoritative registry binding: query that entity directly. The
-        # resolved owner is never re-selected by alias afterwards.
+        # Authoritative binding: query that entity directly. The resolved
+        # owner is never re-selected by alias afterwards, and a state
+        # response attributed to a different entity is rejected.
         state_result = make_ha_request(ha_url, ha_token, f"/api/states/{entity_id}")
-        if state_result.get("success") and isinstance(state_result.get("data"), dict):
-            ha_state = state_result["data"]
+        state_data = state_result.get("data")
+        if (
+            state_result.get("success")
+            and isinstance(state_data, dict)
+            and state_data.get("entity_id") == entity_id
+        ):
+            ha_state = state_data
             states_status = "ok"
         else:
             states_status = "unavailable"
@@ -1585,6 +1591,19 @@ def _do_get_automation_usage_stats(
                 "registry_status": registry_status,
             }
     else:
+        if explicit_entity_request:
+            return {
+                "success": False,
+                "error": f"Entity '{automation_id}' is not present at the runtime",
+                "runtime": {
+                    "entity_observed": False,
+                    "authority": "state_engine",
+                    "loaded_config_generation": "unknown",
+                },
+                "source_status": source_error["source_status"] if source_error else "ok",
+                "coverage": _coverage_block(catalog),
+                "registry_status": registry_status,
+            }
         if source_error is not None:
             return {**source_error, "registry_status": registry_status}
         if source_partial:
@@ -1599,66 +1618,58 @@ def _do_get_automation_usage_stats(
     if automation is not None:
         _extract_entities_recursive(automation, entities)
 
-    missing_entities = []
+    missing_entities: list[str] = []
+    missing_entities_evidence = "not_evaluated"
     if entities:
         all_states_result = make_ha_request(ha_url, ha_token, "/api/states")
-        if all_states_result["success"]:
+        if all_states_result.get("success") and isinstance(all_states_result.get("data"), list):
+            missing_entities_evidence = "states_available"
             states_dict = {s["entity_id"]: s for s in all_states_result["data"]}
             for eid in sorted(entities):
                 if eid not in states_dict:
                     missing_entities.append(eid)
+        else:
+            # A failed states fetch must not be reported as a confirmed empty
+            # dependency set (issue #106 evidence integrity).
+            missing_entities_evidence = "states_unavailable"
 
     start_dt = datetime.now(UTC) - timedelta(hours=hours_back)
     start_time = start_dt.isoformat()
-    history_result = make_ha_request(
-        ha_url,
-        ha_token,
-        _build_history_url(start_dt, entity_id=entity_id, minimal=False),
-    )
 
+    # Execution counting uses qualified execution evidence only. Automation
+    # entity state transitions reflect enablement, not executions (review
+    # G2-F08): off->on history counting was an unsupported metric and was
+    # removed. Full-detail responses qualify logbook "triggered" entries;
+    # summary responses report no count with an explicit limitation.
     last_run = None
     run_count: int | None = None
-    history_status = "unavailable"
-    history_basis: str | None = None
+    run_count_basis: str | None = None
+    logbook_raw: list[dict[str, Any]] = []
+    logbook_fetch_ok = False
 
-    if history_result["success"]:
-        history_payload = history_result.get("data")
-        series: list[dict[str, Any]] | None = None
-        if isinstance(history_payload, list):
-            if not history_payload:
-                series = []
-            elif isinstance(history_payload[0], list):
-                series = history_payload[0]
-        if series is None:
-            # A successful transport response with a malformed body is not
-            # evidence of an empty window (issue #106 evidence integrity).
-            history_status = "unavailable"
-        elif not series:
-            # The recorder answered and reported no events in the window.
-            history_status = "empty"
-            run_count = 0
+    if detail_level == "full" and entity_id:
+        logbook_result = make_ha_request(
+            ha_url, ha_token, f"/api/logbook/{start_time}?entity={entity_id}"
+        )
+        if logbook_result.get("success") and isinstance(logbook_result.get("data"), list):
+            logbook_fetch_ok = True
+            logbook_raw = [entry for entry in logbook_result["data"] if isinstance(entry, dict)]
+            triggered = [
+                entry
+                for entry in logbook_raw
+                if str(entry.get("domain", "")) == "automation"
+                and "triggered" in str(entry.get("message", "")).lower()
+            ]
+            run_count = len(triggered)
+            run_count_basis = "logbook_triggered_entries"
+            for entry in triggered:
+                when = entry.get("when")
+                if when and (not last_run or when > last_run):
+                    last_run = when
         else:
-            history_status = "ok"
-            run_count = 0
-            prev_state = None
-            for point in series:
-                state_val = point.get("state")
-                last_changed = point.get("last_changed")
-                if (
-                    prev_state is not None
-                    and prev_state in ("off", "idle")
-                    and state_val in ("on", "triggered")
-                ):
-                    run_count += 1
-                    last_run = last_changed or last_run
-                prev_state = state_val
-
-            if run_count == 0:
-                for point in reversed(series):
-                    if point.get("state") in ("on", "triggered"):
-                        last_run = point.get("last_changed") or point.get("last_updated")
-                        break
-            history_basis = "state_transition_approximation"
+            run_count_basis = "logbook_unavailable"
+    else:
+        run_count_basis = "logbook_not_queried_summary"
 
     last_triggered_attr = None
     is_enabled = None
@@ -1668,33 +1679,28 @@ def _do_get_automation_usage_stats(
         current_state = ha_state.get("state")
         last_triggered_attr = attrs.get("last_triggered")
         is_enabled = current_state != "off"
-
-        def _parse_dt(v):  # type: ignore[no-untyped-def]
-            if not v:
-                return None
-            try:
-                return datetime.fromisoformat(str(v).replace("Z", "+00:00"))
-            except Exception:
-                return None
-
-        dt_hist = _parse_dt(last_run)  # type: ignore[no-untyped-call]
-        dt_attr = _parse_dt(last_triggered_attr)  # type: ignore[no-untyped-call]
-
-        if dt_attr and (not dt_hist or dt_attr > dt_hist):
+        if last_triggered_attr and (not last_run or last_triggered_attr > last_run):
             last_run = last_triggered_attr
 
+    # is_working is a qualified conclusion: enabled AND observed execution
+    # evidence inside the window (logbook count or last_triggered attribute).
+    # A missing state observation yields None, never a fabricated False.
     is_working: bool | None = None
-    if ha_state and history_status in ("ok", "empty"):
+    if ha_state is not None:
         recently_triggered = False
-        if last_run:
+        if last_triggered_attr:
             try:
-                lr_dt = datetime.fromisoformat(str(last_run).replace("Z", "+00:00"))
+                lr_dt = datetime.fromisoformat(str(last_triggered_attr).replace("Z", "+00:00"))
                 if lr_dt >= datetime.now(lr_dt.tzinfo) - timedelta(hours=hours_back):
                     recently_triggered = True
             except Exception:
                 pass
-
-        is_working = bool(is_enabled and ((run_count or 0) > 0 or recently_triggered))
+        if is_enabled and ((run_count or 0) > 0 or recently_triggered):
+            is_working = True
+        elif run_count is not None or last_triggered_attr is not None:
+            is_working = False
+        else:
+            is_working = None
 
     response: dict[str, Any] = {
         "success": True,
@@ -1716,42 +1722,39 @@ def _do_get_automation_usage_stats(
         "stats": {
             "hours_back": hours_back,
             "run_count": run_count,
-            "run_count_basis": history_basis,
+            "run_count_basis": run_count_basis,
             "last_run": last_run,
             "last_triggered_attr": last_triggered_attr,
             "current_state": current_state,
             "is_enabled": is_enabled,
             "is_working": is_working,
-            "history_status": history_status,
             "states_status": states_status,
         },
         "registry_status": registry_status,
+        "missing_entities": missing_entities,
+        "missing_entities_evidence": missing_entities_evidence,
+        "coverage": _coverage_block(catalog),
         "runtime": {
             "entity_observed": ha_state is not None,
             "state": current_state,
-            "authority": "state_engine",
+            "authority": "state_engine" if ha_state is not None else "registry",
             "loaded_config_generation": "unknown",
             "trace_access": "not_admitted",
         },
-        "missing_entities": missing_entities,
     }
 
     if detail_level == "full":
         try:
-            logbook_result = make_ha_request(
-                ha_url, ha_token, f"/api/logbook/{start_time}?entity={entity_id}"
-            )
             recent_activity: list[dict[str, Any]] = []
-            if logbook_result.get("success") and isinstance(logbook_result.get("data"), list):
-                for entry in logbook_result["data"][-10:]:
-                    recent_activity.append(
-                        {
-                            "when": entry.get("when"),
-                            "message": entry.get("message"),
-                            "context_id": entry.get("context_id"),
-                            "domain": entry.get("domain"),
-                        }
-                    )
+            for entry in logbook_raw[-10:]:
+                recent_activity.append(
+                    {
+                        "when": entry.get("when"),
+                        "message": entry.get("message"),
+                        "context_id": entry.get("context_id"),
+                        "domain": entry.get("domain"),
+                    }
+                )
             response["recent_activity"] = recent_activity
 
             state_changes: list[dict[str, Any]] = []
@@ -1792,9 +1795,9 @@ def _do_get_automation_usage_stats(
             response["state_changes"] = state_changes
 
             context_chain: list[dict[str, Any]] = []
-            if logbook_result.get("success") and isinstance(logbook_result.get("data"), list):
+            if logbook_fetch_ok:
                 context_ids_seen: dict[str, dict[str, Any]] = {}
-                for entry in logbook_result["data"]:
+                for entry in logbook_raw:
                     ctx_id = entry.get("context_id")
                     if ctx_id and ctx_id not in context_ids_seen:
                         context_ids_seen[ctx_id] = {
