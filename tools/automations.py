@@ -13,6 +13,20 @@ from typing import Any, cast
 
 import yaml
 
+from tools.automation_sources import (
+    SOURCE_ERROR_STATUSES,
+    STATUS_OK,
+    STATUS_PARTIAL,
+    DiscoveryBudget,
+    _open_bounded,
+    get_catalog_item,
+    load_automation_catalog,
+    locate_item_span,
+    resolve_automation_owner,
+)
+from tools.automation_sources import (
+    registry_snapshot as _registry_snapshot,
+)
 from tools.manifests import make_manifest, register_manifest
 from tools.utils import (
     _build_history_url,
@@ -20,6 +34,7 @@ from tools.utils import (
     _success_response,
     load_registry,
     make_ha_request,
+    sanitize_response_data,
 )
 from tools.yaml_utils import HomeAssistantLoader
 
@@ -58,6 +73,95 @@ def _get_automation_by_id_or_alias(data: list[dict], identifier: str) -> dict | 
         ):
             return item
     return None
+
+
+def _coverage_block(catalog: dict[str, Any]) -> dict[str, Any]:
+    """Compact additive coverage projection for public responses."""
+    coverage = catalog.get("coverage", {})
+    return {
+        "traversal_complete": bool(coverage.get("traversal_complete", False)),
+        "required_missing": list(coverage.get("required_missing", [])),
+        "limits_hit": list(coverage.get("limits_hit", [])),
+    }
+
+
+def _partial_source_error(catalog: dict[str, Any]) -> dict[str, Any]:
+    """Typed outcome when discovery is incomplete: absence is not verified."""
+    return {
+        "success": False,
+        "error": (
+            "Automation sources were only partially discovered; a not-found "
+            "result cannot be trusted as verified absence"
+        ),
+        "source_status": STATUS_PARTIAL,
+        "coverage": _coverage_block(catalog),
+    }
+
+
+def _read_source_lines(config_path: str, source_path: str) -> list[str] | None:
+    """Read a resolved source file through the bounded discovery reader."""
+    root_real = os.path.realpath(config_path)
+    real_file = os.path.realpath(os.path.join(root_real, source_path))
+    text, status, _detail = _open_bounded(real_file, root_real, DiscoveryBudget())
+    if status != STATUS_OK or text is None:
+        return None
+    return text.splitlines(keepends=True)
+
+
+def _source_error(catalog: dict[str, Any]) -> dict[str, Any]:
+    """Typed error payload for a catalog whose sources are not readable."""
+    return {
+        "success": False,
+        "error": f"Automation sources are {catalog['status']} and cannot be trusted as empty",
+        "source_status": catalog["status"],
+        "unsupported_sources": catalog["unsupported"],
+    }
+
+
+def _conflict_error(resolution: dict[str, Any]) -> dict[str, Any]:
+    """Typed error payload for an ambiguous automation identity."""
+    return {
+        "success": False,
+        "error": (
+            "Automation identity is ambiguous; multiple candidates qualify "
+            "and no first-match selection is performed"
+        ),
+        "identity_conflict": True,
+        "selector_kind": resolution.get("selector_kind"),
+        "conflicts": resolution.get("conflicts", []),
+    }
+
+
+_TYPED_ERROR_FIELDS = (
+    "identity_conflict",
+    "selector_kind",
+    "conflicts",
+    "source_status",
+    "unsupported_sources",
+    "owner",
+    "candidates",
+    "coverage",
+    "registry_status",
+)
+
+
+def _tool_result_response(result: dict[str, Any]) -> str:
+    """Serialize a ``_do_*`` result, preserving typed fields on failure.
+
+    The ``error`` field stays a plain string (backward-compatible) while
+    structured identity, provenance and source-status fields are surfaced at
+    the top level instead of being discarded by the wrapper.
+    """
+    if result.get("success"):
+        return _success_response(result)
+    payload: dict[str, Any] = {
+        "success": False,
+        "error": result.get("error", "Unknown error"),
+    }
+    for key in _TYPED_ERROR_FIELDS:
+        if key in result:
+            payload[key] = result[key]
+    return json.dumps(sanitize_response_data(payload), indent=2, ensure_ascii=False)
 
 
 def _extract_entities_recursive(data: Any, found: set[str], _visited: set[int] | None = None):  # type: ignore[no-untyped-def]
@@ -301,14 +405,21 @@ def _do_search_automations(
 
 
 def _do_list_automations(config_path: str, detail_level: str = "full") -> dict[str, Any]:
-    data = _load_automations(config_path)
     if detail_level not in ("summary", "full"):
         return {
             "success": False,
             "error": f"Invalid detail_level '{detail_level}'. Must be 'summary' or 'full'.",
         }
-    summary = [
-        {
+    catalog = load_automation_catalog(config_path)
+    if catalog["status"] in SOURCE_ERROR_STATUSES:
+        return _source_error(catalog)
+    if catalog["coverage"]["traversal_complete"] is False:
+        return _partial_source_error(catalog)
+    items = catalog["items"]
+    summary = []
+    for entry in items:
+        item = entry["item"]
+        row: dict[str, Any] = {
             "id": item.get("id"),
             "alias": item.get("alias", "No Name"),
             "mode": item.get("mode", "single"),
@@ -316,28 +427,35 @@ def _do_list_automations(config_path: str, detail_level: str = "full") -> dict[s
             "blueprint_path": item.get("use_blueprint", {}).get("path")
             if "use_blueprint" in item
             else None,
-            **(
-                {}
-                if detail_level == "summary"
-                else {
-                    "description": item.get("description", ""),
-                    "trigger_count": len(item.get("trigger", []))
-                    if isinstance(item.get("trigger"), list)
-                    else 1
-                    if item.get("trigger")
-                    else 0,
-                    "action_count": len(item.get("action", []))
-                    if isinstance(item.get("action"), list)
-                    else 1
-                    if item.get("action")
-                    else 0,
-                }
-            ),
         }
-        for item in data
-    ]
+        if detail_level == "full":
+            row["description"] = item.get("description", "")
+            row["trigger_count"] = (
+                len(item.get("trigger", []))
+                if isinstance(item.get("trigger"), list)
+                else 1
+                if item.get("trigger")
+                else 0
+            )
+            row["action_count"] = (
+                len(item.get("action", []))
+                if isinstance(item.get("action"), list)
+                else 1
+                if item.get("action")
+                else 0
+            )
+            row["source_type"] = entry.get("source_type")
+            row["source_path"] = entry.get("source_path")
+            row["package"] = entry.get("package")
+        summary.append(row)
 
-    return {"success": True, "total_count": len(summary), "automations": summary}
+    return {
+        "success": True,
+        "total_count": len(summary),
+        "automations": summary,
+        "source_status": catalog["status"],
+        "coverage": _coverage_block(catalog),
+    }
 
 
 def _do_get_automation_entity_id(
@@ -346,19 +464,22 @@ def _do_get_automation_entity_id(
     ha_url: str | None = None,
     ha_token: str | None = None,
 ) -> dict[str, Any]:
-    """Resolve automation alias to entity_id via entity registry.
+    """Resolve an automation identifier to its exact entity_id.
 
-    Searches the HA entity registry for automation.* entities matching by
-    alias (friendly_name). Finds BOTH YAML and UI-created automations.
+    Resolution accepts a full automation entity_id, a YAML id, a registry
+    unique_id, or an unambiguous alias (exact match, case-insensitive).
+    Substring and first-match resolution are intentionally not performed;
+    ambiguous identifiers yield a typed identity conflict instead.
 
     Args:
-        identifier: Automation alias or partial name to search for.
+        identifier: Exact automation entity_id, YAML id, unique_id, or alias.
         config_path: Path to HA config directory.
-        ha_url: Optional HA URL (for future use).
-        ha_token: Optional HA token (for future use).
+        ha_url: Optional HA URL (unused; the registry source is local).
+        ha_token: Optional HA token (unused; the registry source is local).
 
     Returns:
-        Dict with alias, entity_id, unique_id on match, or error on no match.
+        Dict with alias, entity_id, unique_id and source provenance on match,
+        or a typed error on ambiguity, missing source, or no match.
     """
     if not identifier or not isinstance(identifier, str) or not identifier.strip():
         return {
@@ -368,56 +489,50 @@ def _do_get_automation_entity_id(
 
     identifier = identifier.strip()
 
-    entity_entries = load_registry("core.entity_registry", config_path)
-    entities = entity_entries.get("data", {}).get("entities", []) if entity_entries else []
+    catalog = load_automation_catalog(config_path)
+    if catalog["status"] in SOURCE_ERROR_STATUSES:
+        return _source_error(catalog)
 
-    exact_match: dict[str, Any] | None = None
-    partial_matches: list[dict[str, Any]] = []
+    registry_entities, registry_status = _registry_snapshot(config_path)
+    resolution = resolve_automation_owner(identifier, catalog, registry_entities)
 
-    for entity in entities:
-        entity_id: str = entity.get("entity_id", "")
-        if not entity_id.startswith("automation."):
-            continue
+    if resolution["identity_status"] == "conflict":
+        return _conflict_error(resolution)
 
-        alias: str = entity.get("name") or entity.get("original_name", entity_id)
-        unique_id: str = entity.get("unique_id", "")
-
-        if alias and identifier.lower() == alias.lower():
-            exact_match = {
-                "alias": alias,
-                "entity_id": entity_id,
-                "unique_id": unique_id,
+    if resolution["identity_status"] == "resolved" and resolution["owner"]:
+        owner = resolution["owner"]
+        if owner.get("entity_id"):
+            return {
+                "success": True,
+                "alias": owner.get("alias"),
+                "entity_id": owner["entity_id"],
+                "unique_id": owner.get("unique_id") or "",
+                "selector_kind": resolution.get("selector_kind"),
+                "source_type": owner.get("source_type"),
+                "source_path": owner.get("source_path"),
+                "package": owner.get("package"),
+                "registry_status": registry_status,
+                "coverage": _coverage_block(catalog),
+                "runtime": {
+                    "entity_observed": False,
+                    "authority": "registry",
+                    "loaded_config_generation": "unknown",
+                },
             }
-            break
-
-        if alias and identifier.lower() in alias.lower():
-            partial_matches.append(
-                {
-                    "alias": alias,
-                    "entity_id": entity_id,
-                    "unique_id": unique_id,
-                }
-            )
-
-    if exact_match:
         return {
-            "success": True,
-            **exact_match,
+            "success": False,
+            "error": f"Automation '{identifier}' has no registered entity_id",
+            "owner": owner,
+            "registry_status": registry_status,
         }
 
-    if partial_matches:
-        first = partial_matches[0]
-        return {
-            "success": True,
-            "alias": first["alias"],
-            "entity_id": first["entity_id"],
-            "unique_id": first["unique_id"],
-            "matches_count": len(partial_matches),
-        }
+    if catalog["coverage"]["traversal_complete"] is False:
+        return _partial_source_error(catalog)
 
     return {
         "success": False,
         "error": f"No automation found matching '{identifier}'",
+        "registry_status": registry_status,
     }
 
 
@@ -428,19 +543,49 @@ def _do_get_automation_code(automation_id: str, config_path: str) -> dict[str, A
             "error": "automation_id is required and must be a non-empty string",
         }
 
-    data = _load_automations(config_path)
-    item = _get_automation_by_id_or_alias(data, automation_id)
+    catalog = load_automation_catalog(config_path)
+    if catalog["status"] in SOURCE_ERROR_STATUSES:
+        return _source_error(catalog)
+
+    registry_entities, registry_status = _registry_snapshot(config_path)
+    resolution = resolve_automation_owner(automation_id, catalog, registry_entities)
+
+    if resolution["identity_status"] == "conflict":
+        return _conflict_error(resolution)
+
+    item: dict[str, Any] | None = None
+    if resolution["identity_status"] == "resolved" and resolution["owner"]:
+        item = get_catalog_item(catalog, resolution["owner"])
 
     if not item:
+        owner = resolution.get("owner") or {}
+        if owner.get("source_path") is None and owner.get("entity_id"):
+            return {
+                "success": False,
+                "error": (
+                    f"Automation '{automation_id}' has no accessible local source "
+                    "(registry-only owner)"
+                ),
+                "owner": owner,
+                "registry_status": registry_status,
+            }
+        if catalog["coverage"]["traversal_complete"] is False:
+            return _partial_source_error(catalog)
         return {"success": False, "error": f"Automation '{automation_id}' not found"}
 
     clean_item = item.copy()
     automation_id_value = clean_item.pop("id", None)
+    owner = resolution["owner"] or {}
 
     return {
         "success": True,
         "alias": item.get("alias"),
         "automation_id": automation_id_value,
+        "source_type": owner.get("source_type"),
+        "source_path": owner.get("source_path"),
+        "package": owner.get("package"),
+        "registry_status": registry_status,
+        "coverage": _coverage_block(catalog),
         "code": yaml.dump(
             clean_item,
             allow_unicode=True,
@@ -1331,90 +1476,200 @@ def _do_get_automation_usage_stats(
             "error": f"Invalid detail_level '{detail_level}'. Must be 'summary' or 'full'.",
         }
 
-    data = _load_automations(config_path)  # type: ignore[arg-type]
-    automation = _get_automation_by_id_or_alias(data, automation_id)
+    catalog = load_automation_catalog(config_path)
+    source_error: dict[str, Any] | None = None
+    if catalog["status"] in SOURCE_ERROR_STATUSES:
+        source_error = _source_error(catalog)
+    source_partial = catalog["coverage"]["traversal_complete"] is False and source_error is None
+
+    registry_entities, registry_status = _registry_snapshot(config_path)
+    resolution: dict[str, Any] = {"identity_status": "unresolved", "owner": None}
+    if source_error is None:
+        resolution = resolve_automation_owner(automation_id, catalog, registry_entities)
+        if resolution["identity_status"] == "conflict":
+            return _conflict_error(resolution)
+
+    owner = resolution.get("owner")
+    automation: dict[str, Any] | None = get_catalog_item(catalog, owner) if owner else None
+    entity_id: str | None = (owner or {}).get("entity_id")
+    identity_source = (
+        "source" if automation is not None else ("runtime_registry" if owner else None)
+    )
+
+    # A well-formed explicit entity-ID request is directly observable at the
+    # runtime even when source discovery failed (G2-F07): the requested
+    # entity is queried directly and the source gap travels additively.
+    explicit_entity_request = (
+        automation_id.startswith("automation.")
+        and len(automation_id) > len("automation.")
+        and not automation_id.startswith("automation.automation.")
+    )
+    if entity_id is None and explicit_entity_request:
+        entity_id = automation_id
+        identity_source = "runtime_requested_entity"
+
+    ha_state: dict[str, Any] | None = None
+    states_status = "not_queried"
     from_api = False
 
-    if not automation:
+    if entity_id:
+        # Authoritative binding: query that entity directly. The resolved
+        # owner is never re-selected by alias afterwards, and a state
+        # response attributed to a different entity is rejected.
+        state_result = make_ha_request(ha_url, ha_token, f"/api/states/{entity_id}")
+        state_data = state_result.get("data")
+        if (
+            state_result.get("success")
+            and isinstance(state_data, dict)
+            and state_data.get("entity_id") == entity_id
+        ):
+            ha_state = state_data
+            states_status = "ok"
+        else:
+            states_status = "unavailable"
+    elif owner is not None:
+        # Exact binding without a registry entity: the YAML id derived
+        # candidate (no slugging) or exact friendly-name equality.
+        # Substring matching is intentionally not performed (issue #106).
         states_result = make_ha_request(ha_url, ha_token, "/api/states")
-        if states_result.get("success"):
-            for state in states_result.get("data", []):
+        exact_candidates: list[dict[str, Any]] = []
+        if states_result.get("success") and isinstance(states_result.get("data"), list):
+            states_status = "ok"
+            yaml_id = (owner or {}).get("yaml_id")
+            direct = f"automation.{yaml_id}" if yaml_id else None
+            alias_text = str((owner or {}).get("alias") or automation_id)
+            for state in states_result["data"]:
                 eid = state.get("entity_id", "")
-                if eid.startswith("automation."):
-                    attrs = state.get("attributes", {})
-                    state_alias = attrs.get("friendly_name", "")
-                    if (
-                        state_alias.lower() == automation_id.lower()
-                        or eid == f"automation.{automation_id}"
-                        or automation_id.lower() in state_alias.lower()
-                    ):
-                        entity_id = eid
-                        ha_state = state
-                        from_api = True
-                        break
-
-        if not from_api:
+                if not eid.startswith("automation."):
+                    continue
+                if automation_id.startswith("automation."):
+                    if eid == automation_id:
+                        exact_candidates.append(state)
+                    continue
+                if direct and eid == direct:
+                    exact_candidates.append(state)
+                    continue
+                state_alias = str(state.get("attributes", {}).get("friendly_name", ""))
+                if state_alias.lower() == alias_text.lower():
+                    exact_candidates.append(state)
+        else:
+            states_status = "unavailable"
+        candidate_ids = {str(s.get("entity_id")) for s in exact_candidates}
+        if len(candidate_ids) > 1:
             return {
                 "success": False,
-                "error": f"Automation '{automation_id}' not found in automations.yaml or HA states",
+                "error": (
+                    f"Ambiguous runtime identity for '{automation_id}'; "
+                    "multiple exact candidates qualify"
+                ),
+                "identity_conflict": True,
+                "candidates": sorted(candidate_ids),
             }
+        if exact_candidates:
+            ha_state = exact_candidates[0]
+            entity_id = ha_state.get("entity_id")
+            from_api = True
+        elif source_error is not None:
+            return {**source_error, "registry_status": registry_status}
+        elif source_partial:
+            return _partial_source_error(catalog)
+        elif (owner or {}).get("source_path") is not None:
+            return {
+                "success": False,
+                "error": (
+                    f"Automation '{automation_id}' resolved in source but has no runtime entity"
+                ),
+                "owner": owner,
+                "registry_status": registry_status,
+            }
+        else:
+            return {
+                "success": False,
+                "error": (
+                    f"Automation '{automation_id}' not found in automations.yaml or HA states"
+                ),
+                "registry_status": registry_status,
+            }
+    else:
+        if explicit_entity_request:
+            return {
+                "success": False,
+                "error": f"Entity '{automation_id}' is not present at the runtime",
+                "runtime": {
+                    "entity_observed": False,
+                    "authority": "state_engine",
+                    "loaded_config_generation": "unknown",
+                },
+                "source_status": source_error["source_status"] if source_error else "ok",
+                "coverage": _coverage_block(catalog),
+                "registry_status": registry_status,
+            }
+        if source_error is not None:
+            return {**source_error, "registry_status": registry_status}
+        if source_partial:
+            return _partial_source_error(catalog)
+        return {
+            "success": False,
+            "error": (f"Automation '{automation_id}' not found in automations.yaml or HA states"),
+            "registry_status": registry_status,
+        }
 
-    if not from_api:
-        auto_id = automation.get("id") or automation.get("alias") or "no_id"  # type: ignore[union-attr]
-        slug = re.sub(r"[^a-z0-9_]+", "_", str(auto_id).lower()).strip("_")
-        entity_id = f"automation.{slug}"
-
-        state_result = make_ha_request(ha_url, ha_token, f"/api/states/{entity_id}")
-        ha_state = state_result["data"] if state_result["success"] else None
-
-    entities = set()  # type: ignore[var-annotated]
-    if not from_api and automation:
+    entities: set[str] = set()
+    if automation is not None:
         _extract_entities_recursive(automation, entities)
 
-    missing_entities = []
+    missing_entities: list[str] = []
+    missing_entities_evidence = "not_evaluated"
     if entities:
         all_states_result = make_ha_request(ha_url, ha_token, "/api/states")
-        if all_states_result["success"]:
+        if all_states_result.get("success") and isinstance(all_states_result.get("data"), list):
+            missing_entities_evidence = "states_available"
             states_dict = {s["entity_id"]: s for s in all_states_result["data"]}
             for eid in sorted(entities):
                 if eid not in states_dict:
                     missing_entities.append(eid)
+        else:
+            # A failed states fetch must not be reported as a confirmed empty
+            # dependency set (issue #106 evidence integrity).
+            missing_entities_evidence = "states_unavailable"
 
     start_dt = datetime.now(UTC) - timedelta(hours=hours_back)
     start_time = start_dt.isoformat()
-    history_result = make_ha_request(
-        ha_url,
-        ha_token,
-        _build_history_url(start_dt, entity_id=entity_id, minimal=False),
-    )
 
+    # Execution counting uses qualified execution evidence only. Automation
+    # entity state transitions reflect enablement, not executions (review
+    # G2-F08): off->on history counting was an unsupported metric and was
+    # removed. Full-detail responses qualify logbook "triggered" entries;
+    # summary responses report no count with an explicit limitation.
     last_run = None
-    run_count = 0
+    run_count: int | None = None
+    run_count_basis: str | None = None
+    logbook_raw: list[dict[str, Any]] = []
+    logbook_fetch_ok = False
 
-    if history_result["success"] and history_result["data"]:
-        try:
-            series = history_result["data"][0] if history_result["data"] else []
-        except (TypeError, IndexError):
-            series = []
-
-        prev_state = None
-        for point in series:
-            state_val = point.get("state")
-            last_changed = point.get("last_changed")
-            if (
-                prev_state is not None
-                and prev_state in ("off", "idle")
-                and state_val in ("on", "triggered")
-            ):
-                run_count += 1
-                last_run = last_changed or last_run
-            prev_state = state_val
-
-        if run_count == 0 and series:
-            for point in reversed(series):
-                if point.get("state") in ("on", "triggered"):
-                    last_run = point.get("last_changed") or point.get("last_updated")
-                    break
+    if detail_level == "full" and entity_id:
+        logbook_result = make_ha_request(
+            ha_url, ha_token, f"/api/logbook/{start_time}?entity={entity_id}"
+        )
+        if logbook_result.get("success") and isinstance(logbook_result.get("data"), list):
+            logbook_fetch_ok = True
+            logbook_raw = [entry for entry in logbook_result["data"] if isinstance(entry, dict)]
+            triggered = [
+                entry
+                for entry in logbook_raw
+                if str(entry.get("domain", "")) == "automation"
+                and "triggered" in str(entry.get("message", "")).lower()
+            ]
+            run_count = len(triggered)
+            run_count_basis = "logbook_triggered_entries"
+            for entry in triggered:
+                when = entry.get("when")
+                if when and (not last_run or when > last_run):
+                    last_run = when
+        else:
+            run_count_basis = "logbook_unavailable"
+    else:
+        run_count_basis = "logbook_not_queried_summary"
 
     last_triggered_attr = None
     is_enabled = None
@@ -1424,71 +1679,82 @@ def _do_get_automation_usage_stats(
         current_state = ha_state.get("state")
         last_triggered_attr = attrs.get("last_triggered")
         is_enabled = current_state != "off"
-
-        def _parse_dt(v):  # type: ignore[no-untyped-def]
-            if not v:
-                return None
-            try:
-                return datetime.fromisoformat(str(v).replace("Z", "+00:00"))
-            except Exception:
-                return None
-
-        dt_hist = _parse_dt(last_run)  # type: ignore[no-untyped-call]
-        dt_attr = _parse_dt(last_triggered_attr)  # type: ignore[no-untyped-call]
-
-        if dt_attr and (not dt_hist or dt_attr > dt_hist):
+        if last_triggered_attr and (not last_run or last_triggered_attr > last_run):
             last_run = last_triggered_attr
 
-    is_working = False
-    if ha_state:
+    # is_working is a qualified conclusion: enabled AND observed execution
+    # evidence inside the window (logbook count or last_triggered attribute).
+    # A missing state observation yields None, never a fabricated False.
+    is_working: bool | None = None
+    if ha_state is not None:
         recently_triggered = False
-        if last_run:
+        if last_triggered_attr:
             try:
-                lr_dt = datetime.fromisoformat(str(last_run).replace("Z", "+00:00"))
+                lr_dt = datetime.fromisoformat(str(last_triggered_attr).replace("Z", "+00:00"))
                 if lr_dt >= datetime.now(lr_dt.tzinfo) - timedelta(hours=hours_back):
                     recently_triggered = True
             except Exception:
                 pass
-
-        is_working = bool(is_enabled and (run_count > 0 or recently_triggered))
+        if is_enabled and ((run_count or 0) > 0 or recently_triggered):
+            is_working = True
+        elif run_count is not None or last_triggered_attr is not None:
+            is_working = False
+        else:
+            is_working = None
 
     response: dict[str, Any] = {
         "success": True,
         "automation": {
-            "alias": automation.get("alias")  # type: ignore[union-attr]
-            if not from_api
-            else ha_state.get("attributes", {}).get("friendly_name"),
+            "alias": (
+                automation.get("alias")
+                if automation is not None
+                else (ha_state or {}).get("attributes", {}).get("friendly_name")
+                if ha_state is not None
+                else (owner or {}).get("alias")
+            ),
             "entity_id": entity_id,
-            "mode": automation.get("mode", "single") if not from_api else "single",  # type: ignore[union-attr]
+            "mode": automation.get("mode", "single") if automation is not None else "single",
+            "identity_source": identity_source,
+            "source_type": (owner or {}).get("source_type"),
+            "source_path": (owner or {}).get("source_path"),
+            "package": (owner or {}).get("package"),
         },
         "stats": {
             "hours_back": hours_back,
             "run_count": run_count,
+            "run_count_basis": run_count_basis,
             "last_run": last_run,
             "last_triggered_attr": last_triggered_attr,
             "current_state": current_state,
             "is_enabled": is_enabled,
             "is_working": is_working,
+            "states_status": states_status,
         },
+        "registry_status": registry_status,
         "missing_entities": missing_entities,
+        "missing_entities_evidence": missing_entities_evidence,
+        "coverage": _coverage_block(catalog),
+        "runtime": {
+            "entity_observed": ha_state is not None,
+            "state": current_state,
+            "authority": "state_engine" if ha_state is not None else "registry",
+            "loaded_config_generation": "unknown",
+            "trace_access": "not_admitted",
+        },
     }
 
     if detail_level == "full":
         try:
-            logbook_result = make_ha_request(
-                ha_url, ha_token, f"/api/logbook/{start_time}?entity={entity_id}"
-            )
             recent_activity: list[dict[str, Any]] = []
-            if logbook_result.get("success") and isinstance(logbook_result.get("data"), list):
-                for entry in logbook_result["data"][-10:]:
-                    recent_activity.append(
-                        {
-                            "when": entry.get("when"),
-                            "message": entry.get("message"),
-                            "context_id": entry.get("context_id"),
-                            "domain": entry.get("domain"),
-                        }
-                    )
+            for entry in logbook_raw[-10:]:
+                recent_activity.append(
+                    {
+                        "when": entry.get("when"),
+                        "message": entry.get("message"),
+                        "context_id": entry.get("context_id"),
+                        "domain": entry.get("domain"),
+                    }
+                )
             response["recent_activity"] = recent_activity
 
             state_changes: list[dict[str, Any]] = []
@@ -1529,9 +1795,9 @@ def _do_get_automation_usage_stats(
             response["state_changes"] = state_changes
 
             context_chain: list[dict[str, Any]] = []
-            if logbook_result.get("success") and isinstance(logbook_result.get("data"), list):
+            if logbook_fetch_ok:
                 context_ids_seen: dict[str, dict[str, Any]] = {}
-                for entry in logbook_result["data"]:
+                for entry in logbook_raw:
                     ctx_id = entry.get("context_id")
                     if ctx_id and ctx_id not in context_ids_seen:
                         context_ids_seen[ctx_id] = {
@@ -1761,62 +2027,63 @@ def _do_get_automation_file_location(automation_id: str, config_path: str) -> di
     if not automation_id.strip():
         return {"success": False, "error": "automation_id is required"}
 
-    data = _load_automations(config_path)
-    if not data:
-        return {
-            "success": False,
-            "error": f"No automations found in {config_path}/automations.yaml",
-        }
+    catalog = load_automation_catalog(config_path)
+    if catalog["status"] in SOURCE_ERROR_STATUSES:
+        return _source_error(catalog)
 
-    item = _get_automation_by_id_or_alias(data, automation_id)
-    if not item:
+    registry_entities, registry_status = _registry_snapshot(config_path)
+    resolution = resolve_automation_owner(automation_id, catalog, registry_entities)
+
+    if resolution["identity_status"] == "conflict":
+        return _conflict_error(resolution)
+
+    if resolution["identity_status"] != "resolved" or not resolution["owner"]:
+        if catalog["coverage"]["traversal_complete"] is False:
+            return _partial_source_error(catalog)
         return {"success": False, "error": f"Automation '{automation_id}' not found"}
 
-    auto_id = str(item.get("id", ""))
-    file_path = os.path.join(config_path, "automations.yaml")
+    owner = resolution["owner"]
+    auto_id = str(owner.get("yaml_id") or "")
+    source_path = owner.get("source_path")
 
-    try:
-        with open(file_path, encoding="utf-8") as f:
-            lines = f.readlines()
-    except OSError as e:
-        return {"success": False, "error": f"Cannot read automations.yaml: {e}"}
+    if not source_path:
+        return {
+            "success": False,
+            "error": (
+                f"Automation '{automation_id}' has no local source file (registry-only owner)"
+            ),
+            "owner": owner,
+            "registry_status": registry_status,
+        }
 
-    line_start = None
-    line_end = None
-    found_current = False
+    span = locate_item_span(config_path, source_path, owner.get("yaml_id"), owner.get("alias"))
+    if span is None:
+        return {
+            "success": False,
+            "error": (
+                f"Could not locate automation '{auto_id or owner.get('alias')}' in {source_path}"
+            ),
+            "source_path": source_path,
+        }
 
-    for i, line in enumerate(lines, start=1):
-        stripped = line.strip()
-        if stripped.startswith("- "):
-            if found_current:
-                line_end = i - 1
-                break
-            id_str = f"id: '{auto_id}'" if auto_id else ""
-            id_str_dq = f'id: "{auto_id}"' if auto_id else ""
-            id_str_nq = f"id: {auto_id}" if auto_id else ""
-            if (
-                (auto_id and id_str in stripped)
-                or (auto_id and id_str_dq in stripped)
-                or (auto_id and id_str_nq in stripped)
-            ):
-                found_current = True
-                line_start = i
-
-    if line_start is None:
-        return {"success": False, "error": f"Could not locate automation '{auto_id}' in file lines"}
-
-    if line_end is None:
-        line_end = len(lines)
+    line_start, line_end = span
+    lines = _read_source_lines(config_path, source_path)
+    if lines is None:
+        return {"success": False, "error": f"Cannot read {source_path}"}
 
     surrounding = "".join(lines[line_start - 1 : line_end])
 
     return {
         "success": True,
         "automation_id": auto_id,
-        "alias": item.get("alias"),
-        "file_path": "automations.yaml",
+        "alias": owner.get("alias"),
+        "file_path": source_path,
+        "source_type": owner.get("source_type"),
+        "package": owner.get("package"),
+        "registry_status": registry_status,
         "line_start": line_start,
         "line_end": line_end,
+        "span_method": "yaml_node_marks",
         "surrounding_yaml": surrounding.rstrip(),
     }
 
@@ -2427,13 +2694,24 @@ def _do_resolve_blueprint_automation(
             "error": "automation_id is required and must be a non-empty string",
         }
 
-    data = _load_automations(config_path)
-    item = _get_automation_by_id_or_alias(data, automation_id)
+    catalog = load_automation_catalog(config_path)
+    if catalog["status"] in SOURCE_ERROR_STATUSES:
+        return _source_error(catalog)
+    registry_entities, registry_status = _registry_snapshot(config_path)
+    resolution = resolve_automation_owner(automation_id, catalog, registry_entities)
+
+    if resolution["identity_status"] == "conflict":
+        return _conflict_error(resolution)
+
+    item: dict[str, Any] | None = None
+    if resolution["identity_status"] == "resolved" and resolution["owner"]:
+        item = get_catalog_item(catalog, resolution["owner"])
 
     if not item:
         return {"success": False, "error": f"Automation '{automation_id}' not found"}
 
     automation_id_value = item.get("id")
+    blueprint_owner = resolution["owner"] or {}
     use_blueprint = item.get("use_blueprint")
 
     if not use_blueprint:
@@ -2444,6 +2722,10 @@ def _do_resolve_blueprint_automation(
             "alias": item.get("alias"),
             "automation_id": automation_id_value,
             "is_blueprint": False,
+            "source_type": blueprint_owner.get("source_type"),
+            "source_path": blueprint_owner.get("source_path"),
+            "package": blueprint_owner.get("package"),
+            "registry_status": registry_status,
             "resolved_yaml": clean_item,
         }
 
@@ -2516,6 +2798,10 @@ def _do_resolve_blueprint_automation(
         "is_blueprint": True,
         "blueprint_path": blueprint_path,
         "user_inputs": user_inputs,
+        "source_type": blueprint_owner.get("source_type"),
+        "source_path": blueprint_owner.get("source_path"),
+        "package": blueprint_owner.get("package"),
+        "registry_status": registry_status,
         "resolved_yaml": resolved,
     }
 
@@ -2643,11 +2929,7 @@ def register_automation_tools(mcp, config_path, ha_url=None, ha_token=None) -> N
                 include_entity_id=include_entity_id,
                 config_path=config_path,
             )
-            return (
-                _success_response(result)
-                if result.get("success")
-                else _error_response(result.get("error", "Unknown error"))
-            )
+            return _tool_result_response(result)
         except Exception as exc:
             _logger.exception("search_automations failed")
             return _error_response(str(exc))
@@ -2667,11 +2949,7 @@ def register_automation_tools(mcp, config_path, ha_url=None, ha_token=None) -> N
         """
         try:
             result = _do_list_automations(config_path, detail_level=detail_level)
-            return (
-                _success_response(result)
-                if result.get("success")
-                else _error_response(result.get("error", "Unknown error"))
-            )
+            return _tool_result_response(result)
         except Exception as exc:
             _logger.exception("list_automations failed")
             return _error_response(str(exc))
@@ -2688,11 +2966,7 @@ def register_automation_tools(mcp, config_path, ha_url=None, ha_token=None) -> N
         """
         try:
             result = _do_get_automation_code(automation_id, config_path)
-            return (
-                _success_response(result)
-                if result.get("success")
-                else _error_response(result.get("error", "Unknown error"))
-            )
+            return _tool_result_response(result)
         except Exception as exc:
             _logger.exception("get_automation_code failed")
             return _error_response(str(exc))
@@ -2709,11 +2983,7 @@ def register_automation_tools(mcp, config_path, ha_url=None, ha_token=None) -> N
         """
         try:
             result = _do_get_automation_dependencies(automation_id, config_path)
-            return (
-                _success_response(result)
-                if result.get("success")
-                else _error_response(result.get("error", "Unknown error"))
-            )
+            return _tool_result_response(result)
         except Exception as exc:
             _logger.exception("get_automation_dependencies failed")
             return _error_response(str(exc))
@@ -2731,11 +3001,7 @@ def register_automation_tools(mcp, config_path, ha_url=None, ha_token=None) -> N
         """
         try:
             result = _do_search_automations_by_entity(entity_id, config_path)
-            return (
-                _success_response(result)
-                if result.get("success")
-                else _error_response(result.get("error", "Unknown error"))
-            )
+            return _tool_result_response(result)
         except Exception as exc:
             _logger.exception("search_automations_by_entity failed")
             return _error_response(str(exc))
@@ -2754,11 +3020,7 @@ def register_automation_tools(mcp, config_path, ha_url=None, ha_token=None) -> N
         """
         try:
             result = _do_get_automation_conflicts(entity_id, config_path)
-            return (
-                _success_response(result)
-                if result.get("success")
-                else _error_response(result.get("error", "Unknown error"))
-            )
+            return _tool_result_response(result)
         except Exception as exc:
             _logger.exception("get_automation_conflicts failed")
             return _error_response(str(exc))
@@ -2793,11 +3055,7 @@ def register_automation_tools(mcp, config_path, ha_url=None, ha_token=None) -> N
                 ha_url=ha_url,
                 ha_token=ha_token,
             )
-            return (
-                _success_response(result)
-                if result.get("success")
-                else _error_response(result.get("error", "Unknown error"))
-            )
+            return _tool_result_response(result)
         except Exception as exc:
             _logger.exception("diagnose_automation failed")
             return _error_response(str(exc))
@@ -2830,11 +3088,7 @@ def register_automation_tools(mcp, config_path, ha_url=None, ha_token=None) -> N
                 ha_token=ha_token,
                 detail_level=detail_level,
             )
-            return (
-                _success_response(result)
-                if result.get("success")
-                else _error_response(result.get("error", "Unknown error"))
-            )
+            return _tool_result_response(result)
         except Exception as exc:
             _logger.exception("get_automation_usage_stats failed")
             return _error_response(str(exc))
@@ -2870,11 +3124,7 @@ def register_automation_tools(mcp, config_path, ha_url=None, ha_token=None) -> N
                 automation_alias=automation_alias,
                 config_path=config_path,
             )
-            return (
-                _success_response(result)
-                if result.get("success")
-                else _error_response(result.get("error", "Unknown error"))
-            )
+            return _tool_result_response(result)
         except Exception as exc:
             _logger.exception("automation_validate_triggers failed")
             return _error_response(str(exc))
@@ -2894,11 +3144,7 @@ def register_automation_tools(mcp, config_path, ha_url=None, ha_token=None) -> N
         """
         try:
             result = _do_get_automation_file_location(automation_id, config_path)
-            return (
-                _success_response(result)
-                if result.get("success")
-                else _error_response(result.get("error", "Unknown error"))
-            )
+            return _tool_result_response(result)
         except Exception as exc:
             _logger.exception("get_automation_file_location failed")
             return _error_response(str(exc))
@@ -2923,11 +3169,7 @@ def register_automation_tools(mcp, config_path, ha_url=None, ha_token=None) -> N
                 search_in=search_in,
                 config_path=config_path,
             )
-            return (
-                _success_response(result)
-                if result.get("success")
-                else _error_response(result.get("error", "Unknown error"))
-            )
+            return _tool_result_response(result)
         except Exception as exc:
             _logger.exception("search_inside_automations failed")
             return _error_response(str(exc))
@@ -2957,11 +3199,7 @@ def register_automation_tools(mcp, config_path, ha_url=None, ha_token=None) -> N
                 ha_url=ha_url,
                 ha_token=ha_token,
             )
-            return (
-                _success_response(result)
-                if result.get("success")
-                else _error_response(result.get("error", "Unknown error"))
-            )
+            return _tool_result_response(result)
         except Exception as exc:
             _logger.exception("diagnose_uncategorized_automations failed")
             return _error_response(str(exc))
@@ -3011,28 +3249,29 @@ def register_automation_tools(mcp, config_path, ha_url=None, ha_token=None) -> N
                 category_filter=category_filter,
                 config_path=config_path,
             )
-            return (
-                _success_response(result)
-                if result.get("success")
-                else _error_response(result.get("error", "Unknown error"))
-            )
+            return _tool_result_response(result)
         except Exception as exc:
             _logger.exception("validate_automation_names failed")
             return _error_response(str(exc))
 
     @mcp.tool()
     async def get_automation_entity_id(identifier: str) -> str:
-        """[READ] Resolve automation alias to entity_id. Searches HA entity registry for automation.* entities matching by friendly_name (alias).
+        """[READ] Resolves an automation identifier to its exact entity_id.
+
+        Accepts a full automation entity_id, a YAML id, a registry unique_id,
+        or an unambiguous alias (exact, case-insensitive). Substring and
+        first-match resolution are rejected with typed errors instead.
 
         Args:
-            identifier: Automation alias or partial name to search for (e.g., "Morning Routine").
+            identifier: Exact automation entity_id, YAML id, unique_id, or alias (e.g., "Morning Routine").
 
         Returns:
-            JSON with alias, entity_id, unique_id, and optionally matches_count for partial matches.
+            JSON with alias, entity_id, unique_id, and source provenance on match;
+            a typed identity-conflict or not-found error otherwise.
         """
         try:
             result = _do_get_automation_entity_id(identifier, config_path, ha_url, ha_token)
-            return _success_response(result) if result.get("entity_id") else json.dumps(result)
+            return _tool_result_response(result)
         except Exception as exc:
             _logger.exception("get_automation_entity_id failed")
             return _error_response(str(exc))
@@ -3058,11 +3297,7 @@ def register_automation_tools(mcp, config_path, ha_url=None, ha_token=None) -> N
         """
         try:
             result = _do_resolve_blueprint_automation(automation_id, config_path)
-            return (
-                _success_response(result)
-                if result.get("success")
-                else _error_response(result.get("error", "Unknown error"))
-            )
+            return _tool_result_response(result)
         except Exception as exc:
             _logger.exception("resolve_blueprint_automation failed")
             return _error_response(str(exc))
@@ -3082,11 +3317,7 @@ def register_automation_tools(mcp, config_path, ha_url=None, ha_token=None) -> N
             result = _do_diagnose_category_alias_mismatch(
                 config_path=config_path,
             )
-            return (
-                _success_response(result)
-                if result.get("success")
-                else _error_response(result.get("error", "Unknown error"))
-            )
+            return _tool_result_response(result)
         except Exception as exc:
             _logger.exception("diagnose_category_alias_mismatch failed")
             return _error_response(str(exc))

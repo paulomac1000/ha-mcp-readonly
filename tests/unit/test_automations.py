@@ -647,9 +647,13 @@ class TestAutomationUsageStats:
 
         assert data["success"] is True
         stats = data["stats"]
-        assert stats["run_count"] == 1
+        # State transitions are enablement evidence, not executions (review
+        # G2-F08): without qualified logbook evidence run_count is null.
+        assert stats["run_count"] is None
+        assert stats["run_count_basis"] == "logbook_not_queried_summary"
         assert stats["is_enabled"] is True
-        assert stats["is_working"] is True
+        # last_triggered attr is stale relative to the window -> not working.
+        assert stats["is_working"] is False
 
     def test_get_automation_usage_stats_not_found(self, mock_mcp, config_path, ha_url, ha_token):
         def make_ha_request_side_effect(
@@ -1873,7 +1877,10 @@ class TestGetAutomationEntityId:
     @pytest.mark.asyncio
     async def test_exact_match(self, mock_mcp, config_path):
         """Exact alias match returns entity_id and unique_id."""
-        with patch("tools.automations.load_registry", return_value=MOCK_AUTOMATION_REGISTRY):
+        with patch(
+            "tools.automations._registry_snapshot",
+            return_value=(MOCK_AUTOMATION_REGISTRY["data"]["entities"], "ok"),
+        ):
             register_automation_tools(mock_mcp, config_path)
             tool = mock_mcp._tools["get_automation_entity_id"]
             data = json.loads(await tool("Morning Routine"))
@@ -1886,7 +1893,10 @@ class TestGetAutomationEntityId:
     @pytest.mark.asyncio
     async def test_case_insensitive_match(self, mock_mcp, config_path):
         """Match is case-insensitive."""
-        with patch("tools.automations.load_registry", return_value=MOCK_AUTOMATION_REGISTRY):
+        with patch(
+            "tools.automations._registry_snapshot",
+            return_value=(MOCK_AUTOMATION_REGISTRY["data"]["entities"], "ok"),
+        ):
             register_automation_tools(mock_mcp, config_path)
             tool = mock_mcp._tools["get_automation_entity_id"]
             data = json.loads(await tool("morning routine"))
@@ -1894,20 +1904,25 @@ class TestGetAutomationEntityId:
         assert data["entity_id"] == "automation.morning_routine"
 
     @pytest.mark.asyncio
-    async def test_partial_match(self, mock_mcp, config_path):
-        """Partial match returns first match with matches_count."""
-        with patch("tools.automations.load_registry", return_value=MOCK_AUTOMATION_REGISTRY):
+    async def test_substring_is_not_fuzzy_resolved(self, mock_mcp, config_path):
+        """A substring that is not an exact alias is rejected, not first-matched (issue #106)."""
+        with patch(
+            "tools.automations._registry_snapshot",
+            return_value=(MOCK_AUTOMATION_REGISTRY["data"]["entities"], "ok"),
+        ):
             register_automation_tools(mock_mcp, config_path)
             tool = mock_mcp._tools["get_automation_entity_id"]
             data = json.loads(await tool("Light"))
-        assert data["success"] is True
-        assert data["matches_count"] == 2
-        assert "light" in data["alias"].lower()
+        assert data["success"] is False
+        assert "No automation found matching" in data["error"]
 
     @pytest.mark.asyncio
     async def test_no_match(self, mock_mcp, config_path):
         """No match returns error."""
-        with patch("tools.automations.load_registry", return_value=MOCK_AUTOMATION_REGISTRY):
+        with patch(
+            "tools.automations._registry_snapshot",
+            return_value=(MOCK_AUTOMATION_REGISTRY["data"]["entities"], "ok"),
+        ):
             register_automation_tools(mock_mcp, config_path)
             tool = mock_mcp._tools["get_automation_entity_id"]
             data = json.loads(await tool("Nonexistent"))
@@ -1917,7 +1932,10 @@ class TestGetAutomationEntityId:
     @pytest.mark.asyncio
     async def test_empty_string_returns_error(self, mock_mcp, config_path):
         """Empty identifier returns error."""
-        with patch("tools.automations.load_registry", return_value=MOCK_AUTOMATION_REGISTRY):
+        with patch(
+            "tools.automations._registry_snapshot",
+            return_value=(MOCK_AUTOMATION_REGISTRY["data"]["entities"], "ok"),
+        ):
             register_automation_tools(mock_mcp, config_path)
             tool = mock_mcp._tools["get_automation_entity_id"]
             data = json.loads(await tool(""))
