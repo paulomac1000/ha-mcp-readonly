@@ -293,19 +293,25 @@ def _open_bounded(
         if not stat.S_ISREG(fd_stat.st_mode):
             return None, STATUS_UNSUPPORTED, "non-regular file"
         try:
-            fd_path = os.path.realpath(f"/proc/self/fd/{fd}")
-            if os.path.commonpath([config_root_real, fd_path]) != config_root_real:
-                return None, STATUS_UNSUPPORTED, "opened file escaped the config root"
-            if _is_sensitive_source_path(config_root_real, fd_path):
-                return None, STATUS_UNSUPPORTED, "restricted configuration path"
+            fd_link = f"/proc/self/fd/{fd}"
+            # Fix (CodeRabbit major, gen-9 reconcile): on platforms without
+            # procfs the non-strict realpath below would return the
+            # unresolved pathname itself and reject a VALID contained file
+            # as an escape. Detect descriptor-link availability explicitly
+            # and fall back to O_NOFOLLOW + the pre-open realpath check.
+            if os.path.exists(fd_link):
+                fd_path = os.path.realpath(fd_link)
+                if os.path.commonpath([config_root_real, fd_path]) != config_root_real:
+                    return None, STATUS_UNSUPPORTED, "opened file escaped the config root"
+                if _is_sensitive_source_path(config_root_real, fd_path):
+                    return None, STATUS_UNSUPPORTED, "restricted configuration path"
         except (OSError, ValueError):
-            # Platform without procfs: rely on O_NOFOLLOW and the pre-open
-            # realpath check already performed by the caller.
             pass
 
         allowed = min(size, MAX_FILE_BYTES) + 1
         chunks: list[bytes] = []
         remaining = allowed
+        post_size: int | None = None
         with os.fdopen(fd, "rb", closefd=True) as fh:
             fd_open = False
             while remaining > 0:
@@ -314,7 +320,14 @@ def _open_bounded(
                     break
                 chunks.append(chunk)
                 remaining -= len(chunk)
+            # Fix (CodeRabbit minor, gen-9 reconcile): re-verify the size ON
+            # the OPENED descriptor before closing it. A larger replacement
+            # after the pre-open lstat would otherwise produce a truncated-
+            # but-valid STATUS_OK read.
+            post_size = os.fstat(fh.fileno()).st_size
         data = b"".join(chunks)
+        if post_size is not None and post_size != size:
+            return None, STATUS_UNSUPPORTED, "source changed during read"
         if len(data) > size:
             return None, STATUS_UNSUPPORTED, "source changed during read"
         if len(data) > MAX_FILE_BYTES:

@@ -3087,3 +3087,121 @@ class TestGen8CrossConsumerParity:
         assert data["success"] is True, data
         assert len(direct_calls) == 1
         assert data["stats"]["is_enabled"] is True
+
+
+class TestGen9BlueprintDefaults:
+    """§4 (#438): defaults resolve per HA semantics; unresolved is typed."""
+
+    BP = (
+        "blueprint:\n"
+        "  input:\n"
+        "    motion_entity:\n"
+        "      name: Motion\n"
+        "      selector:\n"
+        "        entity: {}\n"
+        "    wait_seconds:\n"
+        "      name: Wait\n"
+        "      default: 60\n"
+        "trigger:\n"
+        "  - platform: state\n"
+        "    entity_id: !input motion_entity\n"
+        "action:\n"
+        "  - delay: !input wait_seconds\n"
+    )
+
+    def _setup(self, mock_mcp, tmp_path, instance_input):
+        (tmp_path / "automations.yaml").write_text(
+            '- id: "bp1"\n'
+            '  alias: "Bp Auto"\n'
+            "  use_blueprint:\n"
+            '    path: "test/d.yaml"\n'
+            f"    input:\n{instance_input}"
+            '  mode: "single"\n',
+            encoding="utf-8",
+        )
+        bp_dir = tmp_path / "blueprints" / "test"
+        bp_dir.mkdir(parents=True, exist_ok=True)
+        (bp_dir / "d.yaml").write_text(self.BP, encoding="utf-8")
+        register_automation_tools(mock_mcp, str(tmp_path))
+        return mock_mcp._tools["resolve_blueprint_automation"]
+
+    def test_omitted_input_resolves_from_default(self, mock_mcp, tmp_path):
+        tool = self._setup(mock_mcp, tmp_path, '      motion_entity: "binary_sensor.kitchen"\n')
+        data = json.loads(tool("Bp Auto"))
+        assert data["success"] is True, data
+        assert data["resolution_status"] == "fully_resolved"
+        assert data["inputs_source"]["wait_seconds"] == "blueprint_default"
+        assert data["inputs_source"]["motion_entity"] == "explicit_user"
+        assert data["resolved_yaml"]["action"][0]["delay"] == 60
+        assert data["projection"] == "disk_derived"
+        assert data["loaded_runtime"] == {"observed": False}
+
+    def test_explicit_override_wins_over_default(self, mock_mcp, tmp_path):
+        tool = self._setup(
+            mock_mcp,
+            tmp_path,
+            '      motion_entity: "binary_sensor.kitchen"\n      wait_seconds: 5\n',
+        )
+        data = json.loads(tool("Bp Auto"))
+        assert data["success"] is True, data
+        assert data["resolved_yaml"]["action"][0]["delay"] == 5
+        assert data["inputs_source"]["wait_seconds"] == "explicit_user"
+
+    def test_required_unbound_input_is_typed_partial(self, mock_mcp, tmp_path):
+        tool = self._setup(mock_mcp, tmp_path, "      wait_seconds: 10\n")
+        data = json.loads(tool("Bp Auto"))
+        assert data["success"] is True, data
+        assert data["resolution_status"] == "partial_unresolved_inputs"
+        assert "motion_entity" in data["unresolved_inputs"]
+        # The unresolved !input is EXPLICIT (inert placeholder), never a
+        # silent full-resolution claim.
+        assert any(
+            "!input unresolved" in json.dumps(sec) for sec in [data["resolved_yaml"]["trigger"]]
+        )
+
+
+class TestGen9DependencyHistoryEvidence:
+    """§5B: state_changes evidence names the ACTUAL reason."""
+
+    def test_history_unavailable_is_typed(self, mock_mcp, tmp_path):
+        from unittest.mock import patch
+
+        (tmp_path / "automations.yaml").write_text(
+            '- id: "h1"\n'
+            '  alias: "Hist Auto"\n'
+            "  trigger:\n"
+            "    - platform: state\n"
+            "      entity_id: binary_sensor.motion\n"
+            "  action:\n"
+            "    - service: light.turn_on\n"
+            "      target:\n"
+            "        entity_id: light.office\n",
+            encoding="utf-8",
+        )
+        auto_state = {
+            "entity_id": "automation.h1",
+            "state": "on",
+            "attributes": {"friendly_name": "Hist Auto"},
+        }
+        light_state = {"entity_id": "light.office", "state": "on", "attributes": {}}
+        motion_state = {"entity_id": "binary_sensor.motion", "state": "off", "attributes": {}}
+
+        def side_effect(url, token, endpoint, method="GET", data=None, **_):
+            if endpoint == "/api/states":
+                return {"success": True, "data": [auto_state, light_state, motion_state]}
+            if endpoint == "/api/states/automation.h1":
+                return {"success": True, "data": auto_state}
+            if endpoint.startswith("/api/history/"):
+                return {"success": False, "error": "unavailable"}
+            return {"success": False, "error": "not found"}
+
+        register_automation_tools(mock_mcp, str(tmp_path), "http://test-ha", "t")
+        with patch("tools.automations.make_ha_request", side_effect=side_effect):
+            data = json.loads(
+                mock_mcp._tools["get_automation_usage_stats"](
+                    "Hist Auto", hours_back=24, detail_level="full"
+                )
+            )
+        assert data["success"] is True, data
+        assert data["state_changes"] == []
+        assert data["state_changes_evidence"] == "history_unavailable"

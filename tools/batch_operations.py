@@ -42,7 +42,6 @@ from tools.utils import (
     load_registry,
     make_ha_request,
     safe_yaml_dump,
-    sanitize_response_data,
 )
 from tools.yaml_utils import load_yaml_file
 
@@ -630,22 +629,12 @@ async def _do_get_automation_codes_batch(config_path: str, automation_ids: str) 
         return _error_response("No automation IDs provided")
 
     catalog = load_automation_catalog(config_path)
-    if catalog["status"] in SOURCE_ERROR_STATUSES:
-        # F11/G5-F04: a hard catalog error keeps a plain string error with
-        # typed status additively; PARTIAL discovery is NOT a hard error and
-        # is qualified per selector through the canonical contract.
-        envelope = {
-            "success": False,
-            "error": f"Automation sources are {catalog['status']}; results cannot be qualified",
-            "source_status": catalog["status"],
-            "unsupported_sources": catalog["unsupported"],
-            "coverage": {
-                "traversal_complete": bool(catalog["coverage"]["traversal_complete"]),
-                "required_missing": list(catalog["coverage"]["required_missing"]),
-                "limits_hit": list(catalog["coverage"].get("limits_hit", [])),
-            },
-        }
-        return json.dumps(sanitize_response_data(envelope), indent=2, ensure_ascii=False)
+    # §5A: hard catalog errors no longer refuse the WHOLE batch — the
+    # single-code consumer qualifies a positive witness beside an unrelated
+    # malformed include through the central contract, and batch items now
+    # get the same per-item treatment (typed source gaps travel with every
+    # result; a selector that resolves is returned, one that cannot is
+    # qualified as not-found with the actual source status).
     registry_rows, registry_status, registry_malformed = _registry_snapshot(config_path)
     observations = _automation_observations(
         catalog,

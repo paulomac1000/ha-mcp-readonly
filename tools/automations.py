@@ -2177,6 +2177,19 @@ def _do_get_automation_usage_stats(
             )
 
             state_changes: list[dict[str, Any]] = []
+            # §5B: name the ACTUAL reason — observed-empty, unavailable
+            # history, no applicable dependencies, unqualified source record
+            # or incomplete runtime coverage are distinct outcomes.
+            if record is None:
+                state_changes_evidence = "source_record_unavailable"
+            elif not outcome.claims.can_claim_source_available:
+                state_changes_evidence = "source_record_unqualified"
+            elif not entities:
+                state_changes_evidence = "no_applicable_dependencies"
+            elif runtime_coverage != "complete":
+                state_changes_evidence = "runtime_coverage_incomplete"
+            else:
+                state_changes_evidence = "history_unavailable"
             if entities and runtime_coverage == "complete":
                 sample_entities = sorted(entities)[:5]
                 if sample_entities:
@@ -2189,6 +2202,7 @@ def _do_get_automation_usage_stats(
                     if entity_hist_result.get("success") and isinstance(
                         entity_hist_result.get("data"), list
                     ):
+                        state_changes_evidence = "observed"
                         for series in entity_hist_result["data"]:
                             if not isinstance(series, list) or len(series) < 2:
                                 continue
@@ -2207,9 +2221,10 @@ def _do_get_automation_usage_stats(
                                     }
                                 )
                 response["state_changes"] = state_changes
+                response["state_changes_evidence"] = state_changes_evidence
             else:
                 response["state_changes"] = []
-                response["state_changes_evidence"] = "source_record_unavailable"
+                response["state_changes_evidence"] = state_changes_evidence
 
             context_chain: list[dict[str, Any]] = []
             if logbook_fetch_ok:
@@ -2230,6 +2245,7 @@ def _do_get_automation_usage_stats(
         except Exception:
             response.setdefault("recent_activity", [])
             response.setdefault("state_changes", [])
+            response.setdefault("state_changes_evidence", "observation_error")
             response.setdefault("context_chain", [])
 
     return response
@@ -3161,6 +3177,8 @@ def _do_resolve_blueprint_automation(
             "automation_id": automation_id_value,
             "is_blueprint": False,
             "identity_status": outcome.identity_status.value,
+            "projection": "disk_derived",
+            "loaded_runtime": {"observed": False},
             "source_type": blueprint_owner.source_type if blueprint_owner else None,
             "source_path": blueprint_owner.source_path if blueprint_owner else None,
             "package": blueprint_owner.package if blueprint_owner else None,
@@ -3172,7 +3190,12 @@ def _do_resolve_blueprint_automation(
 
     # Blueprint automation — resolve
     blueprint_path = use_blueprint.get("path")
-    user_inputs = use_blueprint.get("input", {})
+    user_inputs = use_blueprint.get("input", {}) or {}
+    if not isinstance(user_inputs, dict):
+        return {
+            "success": False,
+            "error": "use_blueprint.input must be a mapping of input names to values",
+        }
 
     if not blueprint_path:
         return {
@@ -3231,6 +3254,32 @@ def _do_resolve_blueprint_automation(
             "error": f"Blueprint '{blueprint_path}' is not a valid mapping",
         }
 
+    # §4 (#438 refinement): resolve omitted inputs from blueprint.input
+    # DEFAULTS per installed HA semantics BEFORE substitution. Explicit
+    # user values keep precedence; required inputs without defaults stay
+    # explicitly unresolved (typed partial, never silent).
+    blueprint_input_decls: dict[str, Any] = {}
+    blueprint_meta = blueprint_data.get("blueprint")
+    if isinstance(blueprint_meta, dict) and isinstance(blueprint_meta.get("input"), dict):
+        blueprint_input_decls = blueprint_meta["input"]
+    defaults_applied: dict[str, Any] = {}
+    unsupported_input_forms: list[str] = []
+    for decl_name, decl in blueprint_input_decls.items():
+        if decl_name in user_inputs:
+            continue  # explicit override wins (documented precedence)
+        if isinstance(decl, dict) and "default" in decl:
+            defaults_applied[decl_name] = decl["default"]
+        elif isinstance(decl, dict):
+            # Declared, no default, not provided -> required, stays unresolved.
+            continue
+        else:
+            unsupported_input_forms.append(str(decl_name))
+    effective_inputs = {**defaults_applied, **dict(user_inputs)}
+    inputs_source = {
+        name: ("explicit_user" if name in user_inputs else "blueprint_default")
+        for name in effective_inputs
+    }
+
     # G5-F01: redact user_inputs BEFORE substitution so a credential-bearing
     # input can never flow into resolved_yaml under a non-sensitive key
     # (e.g. entity_id). One bounded redaction boundary covers both fields.
@@ -3238,7 +3287,7 @@ def _do_resolve_blueprint_automation(
     shared_bytes: dict[str, int] = {"nodes": 0, "bytes": 0}
     try:
         inputs_public = redact_public_tree(
-            dict(user_inputs), max_bytes=_OUTPUT_BUDGET_BYTES, byte_state=shared_bytes
+            dict(effective_inputs), max_bytes=_OUTPUT_BUDGET_BYTES, byte_state=shared_bytes
         )
     except RedactionLimitError as exc:
         return {
@@ -3256,6 +3305,24 @@ def _do_resolve_blueprint_automation(
     resolved: dict[str, Any] = {}
     for key in template_keys:
         resolved[key] = _deep_substitute_inputs(blueprint_data[key], inputs_public)
+
+    # §4: unresolved !input markers are DETECTED, never silent — typed
+    # partial outcome lists them explicitly.
+    def _find_unresolved(node: Any, acc: list[str]) -> None:
+        if isinstance(node, dict):
+            for v in node.values():
+                _find_unresolved(v, acc)
+        elif isinstance(node, list):
+            for v in node:
+                _find_unresolved(v, acc)
+        elif isinstance(node, str) and node.startswith("!input "):
+            acc.append(node[7:].strip())
+
+    unresolved_inputs: list[str] = []
+    _find_unresolved(resolved, unresolved_inputs)
+    if unsupported_input_forms:
+        unresolved_inputs.extend(sorted(set(unsupported_input_forms)))
+    resolution_status = "fully_resolved" if not unresolved_inputs else "partial_unresolved_inputs"
 
     # Merge automation-level fields from the blueprint instance
     # (alias, description, mode, max, max_exceeded) that may override template values.
@@ -3297,6 +3364,11 @@ def _do_resolve_blueprint_automation(
         "is_blueprint": True,
         "blueprint_path": blueprint_path,
         "user_inputs": inputs_public,
+        "inputs_source": inputs_source,
+        "resolution_status": resolution_status,
+        "unresolved_inputs": sorted(set(unresolved_inputs)),
+        "projection": "disk_derived",
+        "loaded_runtime": {"observed": False},
         "identity_status": outcome.identity_status.value,
         "source_type": blueprint_owner.source_type,
         "source_path": blueprint_owner.source_path,

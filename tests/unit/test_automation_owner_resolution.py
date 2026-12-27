@@ -788,14 +788,20 @@ class TestReviewRemediationMatrix:
         assert "Wide Watchdog" not in data.get("surrounding_yaml", ""), data
 
     def test_batch_source_error_keeps_string_error_type(self, mock_mcp, tmp_path):
-        """F11: batch source-unavailable keeps a string error with typed extras."""
+        """§5A: hard catalog errors qualify PER ITEM, not as a batch refusal.
+
+        The batch executes; selectors that cannot resolve return a plain
+        string error with the actual typed source status (F11 preserved).
+        """
         (tmp_path / "automations.yaml").write_text(MALFORMED_AUTOMATIONS_YAML, encoding="utf-8")
         register_batch_operations_tools(mock_mcp, str(tmp_path), None, None)
         tool = mock_mcp._tools["get_automation_codes_batch"]
         data = json.loads(asyncio.run(tool("Anything")))
-        assert data["success"] is False, data
-        assert isinstance(data["error"], str), data
-        assert data["source_status"] == "malformed", data
+        assert data["success"] is True, data
+        item = data["results"]["Anything"]
+        assert item["found"] is False, data
+        assert isinstance(item["error"], str), data
+        assert item["source_status"] == "malformed", data
 
     def test_usage_with_source_error_returns_typed_source_outcome(self, mock_mcp, tmp_path):
         """Usage surfaces a typed source error instead of fabricated stats."""
