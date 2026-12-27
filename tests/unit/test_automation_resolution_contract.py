@@ -363,3 +363,32 @@ class TestMalformedEvidence:
         outcome = _out("Ghost", obs)
         assert outcome.identity_status is Identity.ABSENCE_UNVERIFIED
         assert any(g.kind is GapKind.READ_FAILURE for g in outcome.gaps)
+
+
+class TestMalformedRegistryEvidenceQualification:
+    """A malformed registry row could hold the identity (G4-F01)."""
+
+    def test_absence_not_certified_with_malformed_registry_rows(self):
+        obs = _observations(registry_malformed_rows=1)
+        assert _status("ghost", obs) is Identity.ABSENCE_UNVERIFIED
+
+    def test_absence_certified_when_registry_conclusive(self):
+        obs = _observations()
+        assert _status("ghost", obs) is Identity.ABSENCE_VERIFIED
+
+
+class TestDuplicateEntitySelectorInvariance:
+    """Sibling rows sharing an entity join for every representation (G4-F04)."""
+
+    def _dup_entity(self):
+        return _observations(
+            records=(_record(0, "s1", "Shared"),),
+            registry_rows=(
+                _row("automation.shared", "s1", "Shared"),
+                _row("automation.shared", "s2", "Other"),
+            ),
+        )
+
+    @pytest.mark.parametrize("selector", ["s1", "automation.shared"])
+    def test_duplicate_entity_rows_conflict_through_every_selector(self, selector):
+        assert _status(selector, self._dup_entity()) is Identity.CONFLICT

@@ -2777,3 +2777,66 @@ action:
         resolved = data["resolved_yaml"]
         assert resolved["trigger"][0]["at"] == "12:00:00"
         assert resolved["action"][0]["service"] == "light.turn_off"
+
+
+class TestResolveBlueprintBoundedRedaction:
+    """Blueprint resolution goes through the bounded reader and redacts (G4-F11)."""
+
+    def test_resolve_blueprint_output_is_redacted_and_qualified(self, mock_mcp, tmp_path):
+        auto_yaml = (
+            '- id: "rbp_sec"\n'
+            '  alias: "Sec Blueprint"\n'
+            "  use_blueprint:\n"
+            '    path: "test/sec.yaml"\n'
+            "    input:\n"
+            '      secret_value: "binary_sensor.kitchen_motion"\n'
+            '  mode: "single"\n'
+        )
+        (tmp_path / "automations.yaml").write_text(auto_yaml, encoding="utf-8")
+        bp_dir = tmp_path / "blueprints" / "test"
+        bp_dir.mkdir(parents=True, exist_ok=True)
+        blueprint = (
+            "blueprint:\n"
+            "  input:\n"
+            "    secret_value:\n"
+            "      name: Motion sensor\n"
+            "      selector:\n"
+            "        entity:\n"
+            "          domain: binary_sensor\n"
+            "trigger:\n"
+            "  - platform: state\n"
+            "    entity_id: !input secret_value\n"
+            "action:\n"
+            "  - service: notify.mobile\n"
+            "    data:\n"
+            "      password: hunter2_super_secret\n"
+            "      message: 'hello'\n"
+        )
+        (bp_dir / "sec.yaml").write_text(blueprint, encoding="utf-8")
+        register_automation_tools(mock_mcp, str(tmp_path))
+        tool = mock_mcp._tools["resolve_blueprint_automation"]
+        data = json.loads(tool("Sec Blueprint"))
+
+        assert data["success"] is True, data
+        serialized = json.dumps(data["resolved_yaml"])
+        assert "hunter2_super_secret" not in serialized
+        assert "***REDACTED***" in serialized
+        assert data["identity_status"] == "resolved"
+        assert data["source_status"] == "ok"
+
+    def test_resolve_blueprint_escape_outside_blueprints_refused(self, mock_mcp, tmp_path):
+        """A blueprint path escaping the blueprints root is a typed refusal."""
+        auto_yaml = (
+            '- id: "rbp_esc"\n'
+            '  alias: "Escape Blueprint"\n'
+            "  use_blueprint:\n"
+            '    path: "../../secrets"\n'
+            "    input:\n"
+            '      secret_value: "x"\n'
+            '  mode: "single"\n'
+        )
+        (tmp_path / "automations.yaml").write_text(auto_yaml, encoding="utf-8")
+        register_automation_tools(mock_mcp, str(tmp_path))
+        tool = mock_mcp._tools["resolve_blueprint_automation"]
+        data = json.loads(tool("Escape Blueprint"))
+        assert data["success"] is False

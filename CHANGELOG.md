@@ -30,6 +30,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Package-defined and include-referenced automations are no longer invisible to code, batch, usage, entity-id, file-location, and blueprint-resolution lookups. (#106)
 - Malformed or unreadable `automations.yaml` no longer masquerades as an empty automation set; `list_automations` and owner lookups return typed source errors instead of absence. (#106)
 - `get_automation_file_location` locates automations in their actual source file (root file, include target, or package) instead of always scanning `automations.yaml`. (#106)
+- Resolution evidence is registry-conclusive: malformed registry rows block both positive uniqueness certification and verified absence; runtime identity evidence outside the registry binding is typed (`runtime_name_impostor`), never an owner. Execution evidence requires attributed, timezone-qualified, in-window trigger events; `is_working` is `null` when no evidence basis is available; dependency existence is evaluated against the full validated state inventory. Blueprint resolution reads its source through the bounded single-read admission chain and redacts resolved output; every consumer response carries a uniform outcome-evidence projection (identity status, source status, typed gaps, coverage). (#106)
 
 ## [2.6.7] - 2026-12-14
 ### Fixed

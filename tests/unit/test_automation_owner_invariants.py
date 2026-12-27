@@ -664,3 +664,134 @@ class TestCoverageIsCentral:
         assert listed["success"] is False and listed.get("source_status") == "partial", listed
         search = _do_search_automations(search_term="Root", config_path=incomplete_config)
         assert search["coverage"]["traversal_complete"] is False, search
+
+
+class TestTriggerEvidenceQualification:
+    """Logbook trigger evidence requires attribution and a valid window (G4-F08)."""
+
+    def test_only_attributed_in_window_events_count(self, mock_mcp, tmp_path):
+        from datetime import UTC, datetime, timedelta
+
+        state = {
+            "entity_id": "automation.win",
+            "state": "on",
+            "attributes": {"friendly_name": "Window Auto"},
+        }
+        now = datetime.now(UTC)
+        valid_when = (now - timedelta(hours=1)).isoformat()
+
+        def side_effect(url, token, endpoint, method="GET", data=None, **_):
+            if endpoint == "/api/states":
+                return {"success": True, "data": [state]}
+            if endpoint == "/api/states/automation.win":
+                return {"success": True, "data": state}
+            if endpoint.startswith("/api/logbook/"):
+                return {
+                    "success": True,
+                    "data": [
+                        {
+                            "domain": "automation",
+                            "entity_id": "automation.win",
+                            "message": "triggered",
+                            "when": valid_when,
+                        },
+                        {
+                            "domain": "automation",
+                            "entity_id": "automation.win",
+                            "message": "triggered",
+                            "when": "not-a-time",
+                        },
+                        {
+                            "domain": "automation",
+                            "entity_id": "automation.win",
+                            "message": "triggered",
+                            "when": (now - timedelta(hours=100)).isoformat(),
+                        },
+                        {
+                            "domain": "automation",
+                            "entity_id": "automation.win",
+                            "message": "triggered",
+                            "when": (now + timedelta(hours=2)).isoformat(),
+                        },
+                        {
+                            "domain": "automation",
+                            "entity_id": "automation.win",
+                            "message": "triggered",
+                            "when": datetime.now().isoformat(),
+                        },
+                        {"domain": "automation", "message": "triggered", "when": valid_when},
+                        {
+                            "domain": "automation",
+                            "entity_id": "automation.other",
+                            "message": "triggered",
+                            "when": valid_when,
+                        },
+                    ],
+                }
+            return {"success": False, "error": "not found"}
+
+        _write(tmp_path, {"automations.yaml": _auto("win", "Window Auto")})
+        register_automation_tools(mock_mcp, str(tmp_path), "http://test-ha", "t")
+        with patch("tools.automations.make_ha_request", side_effect=side_effect):
+            data = _call(
+                mock_mcp,
+                "get_automation_usage_stats",
+                "Window Auto",
+                hours_back=72,
+                detail_level="full",
+            )
+        assert data["success"] is True, data
+        assert data["stats"]["run_count"] == 1
+        assert data["stats"]["run_count_basis"] == "logbook_triggered_entries"
+
+
+class TestDependencyFullInventory:
+    """Dependency existence uses the full validated inventory (G4-F07)."""
+
+    def test_available_non_automation_dependency_is_not_missing(self, mock_mcp, tmp_path):
+        auto_yaml = (
+            "- id: 'dep'\n"
+            "  alias: 'Dep Auto'\n"
+            "  trigger:\n"
+            "    - platform: state\n"
+            "      entity_id: binary_sensor.motion\n"
+            "  action:\n"
+            "    - service: light.turn_on\n"
+            "      target:\n"
+            "        entity_id: light.office\n"
+            "    - service: notify.persist\n"
+            "      data:\n"
+            "        entity_id: sensor.really_absent\n"
+        )
+        auto_state = {
+            "entity_id": "automation.dep",
+            "state": "on",
+            "attributes": {"friendly_name": "Dep Auto"},
+        }
+        light_state = {"entity_id": "light.office", "state": "on", "attributes": {}}
+        motion_state = {"entity_id": "binary_sensor.motion", "state": "off", "attributes": {}}
+
+        def side_effect(url, token, endpoint, method="GET", data=None, **_):
+            if endpoint == "/api/states":
+                return {"success": True, "data": [auto_state, light_state, motion_state]}
+            if endpoint == "/api/states/automation.dep":
+                return {"success": True, "data": auto_state}
+            return {"success": False, "error": "not found"}
+
+        _write(tmp_path, {"automations.yaml": auto_yaml})
+        register_automation_tools(mock_mcp, str(tmp_path), "http://test-ha", "t")
+        with patch("tools.automations.make_ha_request", side_effect=side_effect):
+            data = _call(
+                mock_mcp,
+                "get_automation_usage_stats",
+                "Dep Auto",
+                detail_level="summary",
+            )
+        assert data["success"] is True, data
+        # G4-F07 semantics: light.office exists in the FULL validated state
+        # inventory, so it must not be reported missing; sensor.really_absent
+        # genuinely is. (The extractor also collects service names such as
+        # light.turn_on, which are out of scope for this assertion.)
+        assert "light.office" not in data["missing_entities"], data
+        assert "sensor.really_absent" in data["missing_entities"], data
+        assert data["missing_entities_evidence"] == "states_available"

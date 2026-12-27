@@ -232,9 +232,15 @@ class SourceDoc:
     text: str
 
 
-def _compose_budgeted(real_path: str) -> yaml.Node | None:
-    with open(real_path, encoding="utf-8") as fh:
-        return yaml.compose(fh, Loader=BoundedYamlLoader)
+def _compose_budgeted(text: str) -> yaml.Node | None:
+    """Compose the already-admitted text snapshot (single-read admission).
+
+    G4-F02: composition consumes exactly the bytes returned by
+    ``_open_bounded`` — never a second filesystem open, so the parsed node
+    tree cannot diverge from the admitted snapshot (TOCTOU, span integrity).
+    Node and alias budgets still apply through ``BoundedYamlLoader``.
+    """
+    return yaml.compose(io.StringIO(text), Loader=BoundedYamlLoader)
 
 
 def _open_bounded(
@@ -319,6 +325,22 @@ def _open_bounded(
             os.close(fd)
 
 
+def construct_document_bounded(text: str) -> Any:
+    """Compose and bounded-construct an admitted text snapshot (G4-F11).
+
+    Consumers that must parse configuration YAML (e.g. blueprint resolution)
+    reuse the admission chain: the text is composed directly — no second
+    filesystem read (G4-F02) — and constructed under the hard construction
+    budgets. Raises ``yaml.YAMLError`` on malformed or over-budget documents.
+    """
+    node = _compose_budgeted(text)
+    if node is None:
+        return None
+    loader = HomeAssistantLoader(io.StringIO(text))
+    spans: dict[int, tuple[int, int]] = {}
+    return _construct_with_loader(loader, node, spans)
+
+
 def _parse_source_doc(
     real_path: str,
     config_root_real: str,
@@ -330,7 +352,7 @@ def _parse_source_doc(
     if status != STATUS_OK or text is None:
         return None, status, detail
     try:
-        node = _compose_budgeted(real_path)
+        node = _compose_budgeted(text)
     except yaml.YAMLError as exc:
         return None, STATUS_MALFORMED, str(exc)
     doc = SourceDoc(
@@ -405,6 +427,11 @@ def _construct_with_loader(
     if _depth > MAX_YAML_DEPTH:
         raise yaml.YAMLError(f"yaml document nesting exceeds {MAX_YAML_DEPTH} levels")
     if isinstance(node, yaml.ScalarNode):
+        _entries[0] += 1
+        if _entries[0] > MAX_CONSTRUCT_ENTRIES:
+            raise yaml.YAMLError(
+                f"yaml document exceeds {MAX_CONSTRUCT_ENTRIES} constructed entries"
+            )
         if len(node.value.encode("utf-8", "replace")) > MAX_SCALAR_BYTES:
             raise yaml.YAMLError("yaml scalar exceeds the size budget")
         try:
@@ -414,6 +441,11 @@ def _construct_with_loader(
         except Exception as exc:
             raise yaml.YAMLError(str(exc)) from exc
     if isinstance(node, yaml.SequenceNode):
+        _entries[0] += len(node.value)
+        if _entries[0] > MAX_CONSTRUCT_ENTRIES:
+            raise yaml.YAMLError(
+                f"yaml document exceeds {MAX_CONSTRUCT_ENTRIES} constructed entries"
+            )
         items: list[Any] = []
         for child in node.value:
             if id(child) in _active:
@@ -586,13 +618,15 @@ def _walk_yaml_dir(
     """Recursively collect admitted ``.yaml`` docs, HA rules applied.
 
     Skips dotfiles/dot-directories and ``secrets.yaml`` (the HA loader skips
-    them too, so skipping is complete coverage), charges every visited entry,
-    sorts within each directory, and rejects cross-directory stem collisions
-    for named includes.
+    them too, so skipping is complete coverage). G4-F05: every directory
+    entry is charged to the budget DURING enumeration, before retention, so
+    the budget bounds the enumeration itself and not only the processing
+    afterwards; the bounded admitted set is sorted after collection. Stems
+    are not identity here — stem-keyed families enforce their own collision
+    semantics at their dispatch position (G4-F10).
     """
     collected: list[tuple[str, SourceDoc]] = []
     seen_dirs: set[str] = set()
-    stems: dict[str, str] = {}
     stack = [(real_dir, 0)]
     while stack:
         current, depth = stack.pop()
@@ -600,52 +634,59 @@ def _walk_yaml_dir(
         if real_current in seen_dirs:
             continue
         seen_dirs.add(real_current)
+        admitted: list[tuple[str, str, bool, bool]] = []
         try:
             with os.scandir(current) as it:
-                entries = sorted(it, key=lambda e: e.name)
+                while True:
+                    try:
+                        entry = next(it)
+                    except StopIteration:
+                        break
+                    # G4-F05: charge during enumeration, before retention.
+                    if not state.budget.charge_entry():
+                        state.budget.limits_hit.append(f"max_dir_entries({MAX_DIR_ENTRIES})")
+                        state.coverage_incomplete = True
+                        break
+                    name = entry.name
+                    if name.startswith(".") or name == _SECRET_FILE_NAME:
+                        continue
+                    admitted.append(
+                        (
+                            name,
+                            entry.path,
+                            entry.is_dir(follow_symlinks=False),
+                            entry.is_file(follow_symlinks=False),
+                        )
+                    )
         except OSError:
             state.coverage_incomplete = True
             _note_unsupported(state.unsupported, "unreadable_directory", position)
             continue
-        for entry in entries:
-            if not state.budget.charge_entry():
-                state.coverage_incomplete = True
-                return collected
-            if entry.name.startswith(".") or entry.name == _SECRET_FILE_NAME:
-                continue
-            contained = _contained_real_path(state.config_root_real, entry.path)
+        admitted.sort(key=lambda item: item[0])
+        for name, entry_path, is_dir, is_file in admitted:
+            contained = _contained_real_path(state.config_root_real, entry_path)
             if contained is None:
-                _note_unsupported(
-                    state.unsupported, "path_escaped_or_cycle", f"{position}: {entry.name}"
-                )
+                _note_unsupported(state.unsupported, "path_escaped_or_cycle", f"{position}: {name}")
                 state.coverage_incomplete = True
                 continue
-            is_dir = entry.is_dir(follow_symlinks=False)
             if is_dir:
+                # G4-F05: the full restricted-path policy applies before
+                # descent; restricted directories are never traversed (the
+                # HA loader skips them too, so skipping is complete).
+                if _is_sensitive_source_path(state.config_root_real, contained):
+                    continue
                 if depth < MAX_DIR_DEPTH:
                     stack.append((contained, depth + 1))
                 else:
                     state.budget.limits_hit.append(f"max_dir_depth({MAX_DIR_DEPTH})")
                     state.coverage_incomplete = True
                 continue
-            if not entry.name.endswith(".yaml"):
+            if not name.endswith(".yaml"):
                 continue
-            if not entry.is_file(follow_symlinks=False):
-                _note_unsupported(
-                    state.unsupported, "non_regular_file", f"{position}: {entry.name}"
-                )
+            if not is_file:
+                _note_unsupported(state.unsupported, "non_regular_file", f"{position}: {name}")
                 state.coverage_incomplete = True
                 continue
-            stem = os.path.splitext(entry.name)[0]
-            if stem in stems and stems[stem] != contained:
-                _note_unsupported(
-                    state.unsupported,
-                    "duplicate_named_stem",
-                    f"{position}: {entry.name}",
-                )
-                state.coverage_incomplete = True
-                continue
-            stems[stem] = contained
             doc = _read_doc(contained, state, required=True, position=position)
             if doc is None:
                 continue
@@ -1204,7 +1245,9 @@ def _walk_packages(
         and _scalar_text(packages_node)
         and str(getattr(packages_node, "tag", "")).lstrip("!") in (_DIR_NAMED, _DIR_MERGE_NAMED)
     ):
-        tag = str(packages_node.tag)
+        # G4-F10: normalize the include-family identity ONCE — the raw tag
+        # carries the leading "!", the family constants do not.
+        tag = str(getattr(packages_node, "tag", "")).lstrip("!")
         base_dir = os.path.dirname(containing.real_path)
         real_dir = _contained_real_path(
             state.config_root_real, os.path.join(base_dir, str(_scalar_text(packages_node)))
@@ -1309,9 +1352,13 @@ def _walk_package_value(
         if included is None:
             state.coverage_incomplete = True
             return
-        _walk_package_payload(
-            included,
+        # G4-F10: the included document may itself be another include —
+        # recurse through the chain (bounded by depth) instead of requiring
+        # a mapping at this position.
+        _walk_package_value(
+            included.node,
             package_name,
+            included,
             state,
             frozenset({included.real_path, *chain}),
             covered,
@@ -1417,7 +1464,17 @@ def registry_snapshot(config_path: str | None) -> tuple[list[dict[str, Any]], st
             malformed += 1
             continue
         entity_id = entry.get("entity_id")
-        if not isinstance(entity_id, str) or not entity_id.startswith("automation."):
+        if not isinstance(entity_id, str):
+            malformed += 1
+            continue
+        if not entity_id.startswith("automation."):
+            # G4-F06: other domains are irrelevant to automation evidence —
+            # neither candidates nor malformed gaps.
+            continue
+        unique_id = entry.get("unique_id")
+        if not isinstance(unique_id, str) or not unique_id:
+            # G4-F06: an automation row without a usable unique_id is
+            # malformed evidence, never silently accepted.
             malformed += 1
             continue
         rows.append(entry)

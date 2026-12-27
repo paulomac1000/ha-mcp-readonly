@@ -107,6 +107,9 @@ class GapKind(StrEnum):
     UNSUPPORTED = "unsupported"
     READ_FAILURE = "read_failure"
     MALFORMED_ROW = "malformed_row"
+    # G4-F04: runtime identity evidence that lives entirely outside the
+    # registry binding — typed, never an owner, never a conflict (G3-F06).
+    RUNTIME_NAME_IMPOSTOR = "runtime_name_impostor"
 
 
 class ConflictKind(StrEnum):
@@ -355,13 +358,14 @@ def _resolve(identifier: str, observations: Observations) -> Outcome:
     # --- expand the seed across all planes ---------------------------------
     yaml_matches: list[YamlRecord] = []
     registry_matches: list[RegistryRow] = []
-    runtime_matches: list[RuntimeState] = []
+    direct_runtime: list[RuntimeState] = []
+    name_candidates: list[RuntimeState] = []
 
     if kind is Kind.ENTITY_ID:
         registry_matches = [
             row for row in observations.registry_rows if row.entity_id == identifier
         ]
-        runtime_matches = [
+        direct_runtime = [
             state for state in observations.runtime_states if state.entity_id == identifier
         ]
         linked = {row.unique_id for row in registry_matches if row.unique_id}
@@ -377,33 +381,20 @@ def _resolve(identifier: str, observations: Observations) -> Outcome:
             for row in observations.registry_rows
             if row.unique_id == identifier or (_name_of(row) or "").lower() == identifier_lower
         ]
-        linked_entities = {row.entity_id for row in registry_matches}
         # Name-only runtime matches are observations for runtime-only owners;
         # they never participate in ownership conflicts when a YAML/registry
         # anchor exists (G3-F06: never reconcile planes by name guessing).
-        runtime_by_entity = [
-            state for state in observations.runtime_states if state.entity_id in linked_entities
-        ]
-        runtime_by_name = [
+        name_candidates = [
             state
             for state in observations.runtime_states
-            if state.entity_id not in linked_entities
-            and (state.friendly_name or "").lower() == identifier_lower
-        ]
-        runtime_matches = runtime_by_entity + runtime_by_name
-
-    # The registry is authoritative for the name -> entity mapping: runtime
-    # states that match the selector by NAME but live on a different entity
-    # than any registry row are impostors and are dropped, not treated as a
-    # conflicting owner (G3-F06).
-    if registry_matches:
-        registry_entity_ids = {row.entity_id for row in registry_matches}
-        runtime_matches = [
-            state for state in runtime_matches if state.entity_id in registry_entity_ids
+            if (state.friendly_name or "").lower() == identifier_lower
         ]
 
-    # Expand each YAML match through the unique_id <-> entity_id link so the
-    # conclusion cannot depend on which representation was requested.
+    # Expand the seed to a fixed point across every identity edge —
+    # unique_id <-> yaml id AND the shared entity_id closure (G4-F04: a
+    # registry entity bound to two unique_ids is one identity neighborhood,
+    # so sibling rows join the candidate set for EVERY selector
+    # representation, not only for the explicit entity-ID selector).
     expanded = True
     while expanded:
         expanded = False
@@ -421,17 +412,40 @@ def _resolve(identifier: str, observations: Observations) -> Outcome:
                 if rec.yaml_id == row.unique_id and rec not in yaml_matches:
                     yaml_matches.append(rec)
                     expanded = True
+        bound_entities = {row.entity_id for row in registry_matches}
+        for row in observations.registry_rows:
+            if row.entity_id in bound_entities and row not in registry_matches:
+                registry_matches.append(row)
+                expanded = True
 
-    # Only entity-attributed runtime states can contradict the registry
-    # binding; name-only matches are impostors, not ownership evidence.
+    # Runtime attribution happens AFTER the fixed point (G4-F04): the
+    # registry is authoritative for the name -> entity mapping, so runtime
+    # evidence is recomputed against the FINAL candidate set and can no
+    # longer depend on which selector representation was requested. With no
+    # registry anchor at all, exact-name runtime matches remain the
+    # runtime-only owner evidence (G3-F06).
     registry_entities = {row.entity_id for row in registry_matches}
-    runtime_entity_ids = {
-        state.entity_id for state in runtime_matches if state.entity_id in registry_entities
+    if registry_matches:
+        runtime_matches = [
+            state for state in observations.runtime_states if state.entity_id in registry_entities
+        ]
+        if kind is Kind.ENTITY_ID:
+            runtime_matches = direct_runtime
+    else:
+        runtime_matches = direct_runtime + name_candidates
+
+    # G4-F04: the disagreement check is evaluated on the PRE-filter evidence
+    # set so it can actually fire. Runtime identity observations that live
+    # entirely outside the registry binding are impostors under the
+    # registry-authoritative rule (G3-F06): they are typed as a gap by the
+    # qualifier, never owners and never a conflict.
+    runtime_seen_entities = {
+        state.entity_id for state in (direct_runtime + runtime_matches + name_candidates)
     }
     inconsistent = (
         bool(registry_entities)
-        and bool(runtime_entity_ids)
-        and registry_entities.isdisjoint(runtime_entity_ids)
+        and bool(runtime_seen_entities)
+        and registry_entities.isdisjoint(runtime_seen_entities)
     )
 
     return _qualify(
@@ -499,11 +513,19 @@ def _qualify(
             )
         )
     if inconsistent:
-        conflicts.append(
-            Conflict(
-                ConflictKind.INCONSISTENT_BINDING,
-                "registry and runtime resolve this identity to different entities",
-            )
+        # G3-F06/G4-F04: the registry binding is authoritative. Runtime
+        # identity evidence living entirely outside the bound entities is
+        # impostor evidence — typed as a gap, never an owner, never a
+        # conflict.
+        gaps = gaps + (
+            Gap(
+                plane=Plane.RUNTIME,
+                kind=GapKind.RUNTIME_NAME_IMPOSTOR,
+                key=None,
+                detail=(
+                    "runtime identity evidence resolves to entities outside the registry binding"
+                ),
+            ),
         )
     for observed in runtime_matches:
         if not _entity_id_valid(observed.entity_id):
@@ -644,7 +666,10 @@ def _qualify(
         )
 
     # --- negative qualification --------------------------------------------
-    if source_complete and registry_ok:
+    # G4-F01: a malformed registry row could contain the requested identity,
+    # so absence is certifiable only when the registry is conclusive — the
+    # same registry-conclusiveness predicate the positive branch applies.
+    if source_complete and registry_ok and observations.registry_malformed_rows == 0:
         scope_planes = {Plane.SOURCE, Plane.REGISTRY}
         if runtime_enumerated:
             scope_planes.add(Plane.RUNTIME)

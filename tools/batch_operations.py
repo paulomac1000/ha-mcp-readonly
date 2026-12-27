@@ -667,6 +667,7 @@ async def _do_get_automation_codes_batch(config_path: str, automation_ids: str) 
                 "found": False,
                 "error": f"Invalid automation identifier: {automation_id!r}",
                 "identity_status": "invalid_identifier",
+                "coverage": coverage,
             }
             continue
 
@@ -685,6 +686,8 @@ async def _do_get_automation_codes_batch(config_path: str, automation_ids: str) 
                 "found": False,
                 "error": "Ambiguous automation identity; see conflicts",
                 "identity_conflict": True,
+                "conflicts": conflict_entries,
+                "coverage": coverage,
             }
             continue
 
@@ -713,6 +716,7 @@ async def _do_get_automation_codes_batch(config_path: str, automation_ids: str) 
                 "error": qualified_error,
                 "identity_status": outcome.identity_status.value,
                 "source_status": source_status,
+                "coverage": coverage,
             }
             continue
 
@@ -726,6 +730,7 @@ async def _do_get_automation_codes_batch(config_path: str, automation_ids: str) 
                 "found": True,
                 "error": f"Record exceeds the public output budget: {exc}",
                 "identity_status": outcome.identity_status.value,
+                "coverage": coverage,
             }
             continue
         results[automation_id] = {
@@ -737,6 +742,7 @@ async def _do_get_automation_codes_batch(config_path: str, automation_ids: str) 
             "source_type": owner.source_type if owner else None,
             "source_path": owner.source_path if owner else None,
             "package": owner.package if owner else None,
+            "coverage": coverage,
         }
         found_count += 1
 

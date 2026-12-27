@@ -342,3 +342,26 @@ def test_include_paths_resolve_against_containing_file(tmp_path):
     catalog = load_automation_catalog(str(tmp_path))
     assert len(catalog["items"]) == 1
     assert catalog["items"][0]["source_path"] == os.path.join("packages", "pump.yaml")
+
+
+class TestDirectoryEnumerationCharging:
+    """The entry budget bounds enumeration itself, not only processing (G4-F05)."""
+
+    def test_enumeration_stops_at_entry_budget(self, tmp_path, monkeypatch):
+        import tools.automation_sources as src
+
+        (tmp_path / "configuration.yaml").write_text(
+            "automation: !include_dir_list pkgs/\n",
+            encoding="utf-8",
+        )
+        pkg_dir = tmp_path / "pkgs"
+        pkg_dir.mkdir()
+        for i in range(8):
+            (pkg_dir / f"auto_{i}.yaml").write_text(
+                "- id: 'x'\n  alias: 'X'\n",
+                encoding="utf-8",
+            )
+        monkeypatch.setattr(src, "MAX_DIR_ENTRIES", 5)
+        catalog = src.load_automation_catalog(str(tmp_path))
+        assert catalog["coverage"]["traversal_complete"] is False
+        assert any("max_dir_entries" in hit for hit in catalog["coverage"]["limits_hit"])

@@ -24,6 +24,7 @@ from tools.automation_sources import (
     STATUS_UNREADABLE,
     DiscoveryBudget,
     _open_bounded,
+    construct_document_bounded,
     load_automation_catalog,
 )
 from tools.automation_sources import (
@@ -39,6 +40,7 @@ from tools.utils import (
     ha_state_url,
     load_registry,
     make_ha_request,
+    redact_public_tree,
     safe_yaml_dump,
     sanitize_response_data,
     validate_entity_id,
@@ -359,6 +361,24 @@ def _coverage_block(catalog: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _typed_source_gaps(catalog: dict[str, Any]) -> dict[str, Any]:
+    """Typed source-gap fragment every consumer response must carry (G4-F09).
+
+    Consumers may add domain fields but must not drop the central contract's
+    qualifications: the source status and the typed gap lists travel with
+    every successful projection, so partial discovery is never indistinguish-
+    able from complete discovery in a public response.
+    """
+    gaps: dict[str, Any] = {"source_status": catalog.get("status")}
+    unsupported = catalog.get("unsupported") or []
+    if unsupported:
+        gaps["source_unsupported"] = list(unsupported)[:8]
+    required_missing = (catalog.get("coverage") or {}).get("required_missing") or []
+    if required_missing:
+        gaps["required_missing"] = list(required_missing)[:8]
+    return gaps
+
+
 def _partial_source_error(catalog: dict[str, Any]) -> dict[str, Any]:
     """Typed outcome when discovery is incomplete: absence is not verified."""
     return {
@@ -389,6 +409,7 @@ def _source_error(catalog: dict[str, Any]) -> dict[str, Any]:
         "error": f"Automation sources are {catalog['status']} and cannot be trusted as empty",
         "source_status": catalog["status"],
         "unsupported_sources": catalog["unsupported"],
+        "coverage": _coverage_block(catalog),
     }
 
 
@@ -440,6 +461,39 @@ def _tool_result_response(result: dict[str, Any]) -> str:
         if key in result:
             payload[key] = result[key]
     return json.dumps(sanitize_response_data(payload), indent=2, ensure_ascii=False)
+
+
+def _qualified_trigger_time(
+    entry: dict[str, Any],
+    entity_id: str,
+    start_dt: datetime,
+    end_dt: datetime,
+) -> datetime | None:
+    """Qualify one logbook entry as an attributed, in-window trigger event.
+
+    G4-F08: attribution (the exact owning entity), a parseable
+    timezone-qualified timestamp and an inclusive ``[start_dt, end_dt]``
+    window are all required; an entry missing any of these is not execution
+    evidence.
+    """
+    if str(entry.get("domain", "")) != "automation":
+        return None
+    if entry.get("entity_id") != entity_id:
+        return None
+    if "triggered" not in str(entry.get("message", "")).lower():
+        return None
+    when = entry.get("when")
+    if not isinstance(when, str):
+        return None
+    try:
+        moment = datetime.fromisoformat(when.replace("Z", "+00:00"))
+    except (ValueError, TypeError):
+        return None
+    if moment.tzinfo is None:
+        return None
+    if moment < start_dt or moment > end_dt:
+        return None
+    return moment
 
 
 def _extract_entities_recursive(data: Any, found: set[str], _visited: set[int] | None = None):  # type: ignore[no-untyped-def]
@@ -563,6 +617,9 @@ def _do_search_automations(
     results = []
 
     entity_map: dict[str, str] = {}
+    # G4-F09: duplicate registry bindings are a typed conflict, never
+    # silent last-write-wins.
+    registry_binding_conflicts: dict[str, list[str]] = {}
     if include_entity_id and config_path:
         entity_entries = load_registry("core.entity_registry", config_path)
         if entity_entries:
@@ -572,6 +629,15 @@ def _do_search_automations(
                 if ent_eid.startswith("automation."):
                     ent_uid = ent.get("unique_id", "")
                     if ent_uid:
+                        if ent_uid in registry_binding_conflicts:
+                            conflicts_set = set(registry_binding_conflicts[ent_uid]) | {ent_eid}
+                            registry_binding_conflicts[ent_uid] = sorted(conflicts_set)
+                            continue
+                        previous = entity_map.get(ent_uid)
+                        if previous is not None and previous != ent_eid:
+                            registry_binding_conflicts[ent_uid] = sorted({previous, ent_eid})
+                            entity_map.pop(ent_uid, None)
+                            continue
                         entity_map[ent_uid] = ent_eid
 
     # Category filter (legacy contract): resolve the requested category to
@@ -675,6 +741,9 @@ def _do_search_automations(
         if include_entity_id:
             auto_unique_id = str(auto_id) if auto_id else ""
             res["entity_id"] = entity_map.get(auto_unique_id, None)
+            if auto_unique_id in registry_binding_conflicts:
+                res["registry_binding_conflict"] = True
+                res["registry_binding_entities"] = registry_binding_conflicts[auto_unique_id]
 
         results.append(res)
 
@@ -801,6 +870,7 @@ def _do_get_automation_entity_id(
             "package": record.package if record else None,
             "entity_id_basis": sorted(b.value for b in outcome.entity_id_basis),
             "registry_status": registry_status,
+            **_typed_source_gaps(catalog),
             "runtime": {
                 "entity_observed": outcome.runtime_state is not None,
                 "authority": ("state_engine" if outcome.runtime_state is not None else "registry"),
@@ -862,6 +932,7 @@ def _do_get_automation_code(automation_id: str, config_path: str) -> dict[str, A
         "package": record.package,
         "registry_status": registry_status,
         "coverage": _coverage_block(catalog),
+        **_typed_source_gaps(catalog),
         "code": code,
     }
 
@@ -1763,6 +1834,10 @@ def _do_get_automation_usage_stats(
     # Runtime observation plane: one bounded /api/states enumeration.
     states_result = make_ha_request(ha_url, ha_token, "/api/states")
     runtime_states: list[dict[str, Any]] = []
+    # G4-F07: the FULL validated state inventory is kept separately from the
+    # automation-domain subset — dependency existence is evaluated against
+    # every observed entity, not only automation entities.
+    state_inventory: dict[str, dict[str, Any]] = {}
     runtime_coverage = "complete"
     runtime_invalid_ids = 0
     if states_result.get("success") and isinstance(states_result.get("data"), list):
@@ -1770,14 +1845,17 @@ def _do_get_automation_usage_stats(
             if not isinstance(state, dict):
                 continue
             eid = state.get("entity_id")
-            if not isinstance(eid, str) or not eid.startswith("automation."):
+            if not isinstance(eid, str):
                 continue
             try:
                 validate_entity_id(eid)
             except ValueError:
-                runtime_invalid_ids += 1
+                if eid.startswith("automation."):
+                    runtime_invalid_ids += 1
                 continue
-            runtime_states.append(state)
+            state_inventory[eid] = state
+            if eid.startswith("automation."):
+                runtime_states.append(state)
     else:
         runtime_coverage = "unavailable"
 
@@ -1835,17 +1913,12 @@ def _do_get_automation_usage_stats(
         if logbook_result.get("success") and isinstance(logbook_result.get("data"), list):
             logbook_fetch_ok = True
             logbook_raw = [entry for entry in logbook_result["data"] if isinstance(entry, dict)]
+            # G4-F08: only attributed, parseable, timezone-qualified, in-window
+            # trigger events count as execution evidence.
             triggered = [
                 entry
                 for entry in logbook_raw
-                if str(entry.get("domain", "")) == "automation"
-                and (
-                    entry.get("entity_id") in (None, entity_id)
-                    if entry.get("entity_id") is not None
-                    else True
-                )
-                and "triggered" in str(entry.get("message", "")).lower()
-                and entry.get("when")
+                if _qualified_trigger_time(entry, entity_id, start_dt, now) is not None
             ]
             run_count = len(triggered)
             run_count_basis = "logbook_triggered_entries"
@@ -1876,7 +1949,9 @@ def _do_get_automation_usage_stats(
     if last_triggered_attr:
         try:
             lr_dt = datetime.fromisoformat(str(last_triggered_attr).replace("Z", "+00:00"))
-            if lr_dt >= start_dt:
+            # G4-F08: the window is inclusive on BOTH bounds — a future
+            # timestamp is not qualified evidence.
+            if start_dt <= lr_dt <= now:
                 recently_triggered = True
                 if not last_run or last_triggered_attr > last_run:
                     last_run = last_triggered_attr
@@ -1885,7 +1960,16 @@ def _do_get_automation_usage_stats(
 
     is_working: bool | None = None
     if ha_state is not None and is_enabled is not None:
-        is_working = bool(is_enabled and ((run_count or 0) > 0 or recently_triggered))
+        if not is_enabled:
+            is_working = False
+        else:
+            evidence = bool((run_count or 0) > 0 or recently_triggered)
+            evidence_available = (
+                run_count_basis == "logbook_triggered_entries" or last_triggered_attr is not None
+            )
+            # G4-F08: enabled with no available evidence basis is unknown,
+            # not broken.
+            is_working = True if evidence else (None if not evidence_available else False)
 
     # Dependency entities come only from the canonical record (G3-F13).
     entities: set[str] = set()
@@ -1896,7 +1980,10 @@ def _do_get_automation_usage_stats(
     if entities:
         if runtime_coverage == "complete":
             missing_entities_evidence = "states_available"
-            states_by_id = {s.get("entity_id"): s for s in runtime_states}
+            # G4-F07: dependency existence is evaluated against the FULL
+            # validated state inventory, not the automation-domain subset —
+            # an available light.office dependency is not "missing".
+            states_by_id = state_inventory
             for eid in sorted(entities):
                 try:
                     validate_entity_id(eid)
@@ -2313,10 +2400,12 @@ def _do_get_automation_file_location(automation_id: str, config_path: str) -> di
         "success": True,
         "automation_id": str(record.yaml_id or ""),
         "alias": record.alias,
+        "identity_status": outcome.identity_status.value,
         "file_path": record.source_path,
         "source_type": record.source_type,
         "package": record.package,
         "registry_status": registry_status,
+        **_typed_source_gaps(catalog),
         "line_start": line_start,
         "line_end": line_end,
         "span_method": "yaml_node_marks",
@@ -2960,15 +3049,27 @@ def _do_resolve_blueprint_automation(
     if not use_blueprint:
         clean_item = item.copy()
         clean_item.pop("id", None)
+        # G4-F09: the non-blueprint projection is redacted under the same
+        # bounded public-output contract as the code tool.
+        try:
+            clean_item = redact_public_tree(clean_item)
+        except RedactionLimitError as exc:
+            return {
+                "success": False,
+                "error": f"Record exceeds the public output budget: {exc}",
+                "source_path": blueprint_owner.source_path if blueprint_owner else None,
+            }
         return {
             "success": True,
             "alias": item.get("alias"),
             "automation_id": automation_id_value,
             "is_blueprint": False,
+            "identity_status": outcome.identity_status.value,
             "source_type": blueprint_owner.source_type if blueprint_owner else None,
             "source_path": blueprint_owner.source_path if blueprint_owner else None,
             "package": blueprint_owner.package if blueprint_owner else None,
             "registry_status": registry_status,
+            **_typed_source_gaps(catalog),
             "resolved_yaml": clean_item,
         }
 
@@ -3004,12 +3105,27 @@ def _do_resolve_blueprint_automation(
         blueprint_file = fallback_file
 
     try:
-        with open(blueprint_file, encoding="utf-8") as f:
-            blueprint_data = yaml.load(f, Loader=HomeAssistantLoader)  # nosec B506
-    except Exception as e:
+        # G4-F11: the blueprint is read through the same bounded admission
+        # chain as discovery — one admitted read, restricted-path policy,
+        # O_NOFOLLOW, descriptor validation — and constructed under hard
+        # budgets (no second filesystem read, G4-F02).
+        root_real = os.path.realpath(config_path)
+        text, status, detail = _open_bounded(blueprint_file, root_real, DiscoveryBudget())
+        if status != STATUS_OK or text is None:
+            return {
+                "success": False,
+                "error": (
+                    f"Blueprint source {status}: "
+                    f"{detail or 'not readable through the bounded reader'}"
+                ),
+                "source_status": status,
+            }
+        blueprint_data = construct_document_bounded(text)
+    except yaml.YAMLError as exc:
         return {
             "success": False,
-            "error": f"Failed to load blueprint '{blueprint_path}': {str(e)}",
+            "error": f"Failed to load blueprint '{blueprint_path}': {exc}",
+            "source_status": "malformed",
         }
 
     if not isinstance(blueprint_data, dict):
@@ -3034,6 +3150,17 @@ def _do_resolve_blueprint_automation(
         if override_key in item:
             resolved[override_key] = item[override_key]
 
+    # G4-F11/G4-F09: the resolved blueprint is redacted under the bounded
+    # public-output contract, and the response carries the central
+    # contract's qualifications.
+    try:
+        resolved_public = redact_public_tree(resolved)
+    except RedactionLimitError as exc:
+        return {
+            "success": False,
+            "error": f"Resolved blueprint exceeds the public output budget: {exc}",
+            "source_path": blueprint_owner.source_path,
+        }
     return {
         "success": True,
         "alias": item.get("alias"),
@@ -3041,11 +3168,13 @@ def _do_resolve_blueprint_automation(
         "is_blueprint": True,
         "blueprint_path": blueprint_path,
         "user_inputs": user_inputs,
+        "identity_status": outcome.identity_status.value,
         "source_type": blueprint_owner.source_type,
         "source_path": blueprint_owner.source_path,
         "package": blueprint_owner.package,
         "registry_status": registry_status,
-        "resolved_yaml": resolved,
+        **_typed_source_gaps(catalog),
+        "resolved_yaml": resolved_public,
     }
 
 
