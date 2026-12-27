@@ -33,7 +33,7 @@ from typing import Any
 
 import yaml
 
-from tools.utils import load_registry, load_registry_with_status
+from tools.utils import load_registry, load_registry_with_status, validate_entity_id
 from tools.yaml_utils import HomeAssistantLoader, HomeAssistantTag
 
 _logger = logging.getLogger(__name__)
@@ -670,10 +670,20 @@ def _walk_yaml_dir(
                 state.coverage_incomplete = True
                 continue
             if is_dir:
-                # G4-F05: the full restricted-path policy applies before
-                # descent; restricted directories are never traversed (the
-                # HA loader skips them too, so skipping is complete).
+                # G4-F05/G5-F05: the full restricted-path policy applies
+                # before descent. Unlike HA-native skips (dot entries and
+                # secrets.yaml, which the HA loader skips too), an
+                # application-security refusal is NOT complete coverage: the
+                # directory may hold active configuration we refused to
+                # read, so it is typed unsupported and marks coverage
+                # incomplete without opening the restricted content.
                 if _is_sensitive_source_path(state.config_root_real, contained):
+                    _note_unsupported(
+                        state.unsupported,
+                        "restricted_directory",
+                        f"{position}: {name}",
+                    )
+                    state.coverage_incomplete = True
                     continue
                 if depth < MAX_DIR_DEPTH:
                     stack.append((contained, depth + 1))
@@ -1287,6 +1297,14 @@ def _walk_packages(
         winners: dict[str, tuple[SourceDoc, yaml.Node | None]] = {}
         for rel, doc in collected:
             if doc.node is None or not isinstance(doc.node, yaml.MappingNode):
+                # G5-F09: an incompatible payload is typed evidence, never
+                # indistinguishable from an examined-but-empty source.
+                _note_unsupported(
+                    state.unsupported,
+                    "package_not_a_mapping",
+                    f"packages: {os.path.basename(doc.rel_path)}",
+                )
+                state.coverage_incomplete = True
                 continue
             for key_node, value_node in doc.node.value:
                 key_text = _scalar_text(key_node)
@@ -1471,9 +1489,17 @@ def registry_snapshot(config_path: str | None) -> tuple[list[dict[str, Any]], st
             # G4-F06: other domains are irrelevant to automation evidence —
             # neither candidates nor malformed gaps.
             continue
+        # G5-F06: full identifier validation at ingestion — the prefix check
+        # alone let structurally invalid rows stay outside the malformed
+        # count while the registry was treated as conclusive.
+        try:
+            validate_entity_id(entity_id)
+        except ValueError:
+            malformed += 1
+            continue
         unique_id = entry.get("unique_id")
-        if not isinstance(unique_id, str) or not unique_id:
-            # G4-F06: an automation row without a usable unique_id is
+        if not isinstance(unique_id, str) or not unique_id.strip():
+            # G4-F06/G5-F06: an automation row without a usable unique_id is
             # malformed evidence, never silently accepted.
             malformed += 1
             continue

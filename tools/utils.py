@@ -955,15 +955,28 @@ def redact_public_tree(
     obj: object,
     max_depth: int = 64,
     max_nodes: int = 20_000,
+    max_bytes: int | None = None,
 ) -> Any:
     """Bounded, cycle-safe redaction of a structure BEFORE serialization.
 
     Values under credential-like keys are replaced wholesale; other strings
     pass through the log-line pattern sanitizer; HA tags (``!secret x``)
     become inert placeholders that keep the tag but drop the operand.
+
+    G5-F02: when ``max_bytes`` is supplied, cumulative scalar bytes are
+    charged DURING projection (including repeated alias-expanded strings),
+    so an oversized result is refused before the full output is
+    materialized.
     """
-    counters = {"nodes": 0}
+    counters = {"nodes": 0, "bytes": 0}
     active: set[int] = set()
+
+    def _charge_bytes(text: str) -> None:
+        if max_bytes is None:
+            return
+        counters["bytes"] += len(text.encode("utf-8", "replace"))
+        if counters["bytes"] > max_bytes:
+            raise RedactionLimitError("projected output exceeds the public byte budget")
 
     def _is_sensitive_key(key: object) -> bool:
         if not isinstance(key, str):
@@ -993,8 +1006,11 @@ def redact_public_tree(
             try:
                 out: dict[object, object] = {}
                 for key, item in value.items():
+                    if isinstance(key, str):
+                        _charge_bytes(key)
                     if _is_sensitive_key(key):
                         out[key] = "***REDACTED***"
+                        _charge_bytes("***REDACTED***")
                     else:
                         out[key] = walk(item, depth + 1)
                 return out
@@ -1010,17 +1026,24 @@ def redact_public_tree(
                 active.discard(id(value))
         if isinstance(value, str):
             redacted: str = sanitize_log_line(value)
+            _charge_bytes(redacted)
             return redacted
         if isinstance(value, (int, float, bool)) or value is None:
             return value
+        _charge_bytes(str(value))
         return sanitize_log_line(str(value))
 
     return walk(obj)
 
 
 def safe_yaml_dump(data: object, max_bytes: int = 128 * 1024) -> str:
-    """Redact, then serialize to YAML; refuse to emit oversized output."""
-    projection = redact_public_tree(data)
+    """Redact under a cumulative byte budget, then serialize to YAML.
+
+    G5-F02: the byte budget is enforced DURING projection so alias-amplified
+    output is refused before the oversized YAML string is materialized; the
+    final rendered-size check remains as an exact backstop.
+    """
+    projection = redact_public_tree(data, max_bytes=max_bytes)
     rendered: str = yaml.safe_dump(
         projection, allow_unicode=True, default_flow_style=False, sort_keys=False
     )

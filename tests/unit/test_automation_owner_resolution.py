@@ -815,3 +815,24 @@ class TestReviewRemediationMatrix:
         assert item["found"] is False, data
         assert item.get("identity_conflict") is True, data
         assert data["error_count"] == 1, data
+
+
+class TestGen6BatchPartialConsistency:
+    """G5-F04: partial discovery is qualified per item, not a batch-wide refusal."""
+
+    def test_batch_partial_discovery_qualifies_items(self, mock_mcp, tmp_path):
+        (tmp_path / "configuration.yaml").write_text(
+            "automation: !include automations.yaml\n"
+            "automation extra: !include missing_optional.yaml\n",
+            encoding="utf-8",
+        )
+        (tmp_path / "automations.yaml").write_text(
+            '- id: "ok"\n  alias: "Ok Auto"\n  trigger: []\n  action: []\n',
+            encoding="utf-8",
+        )
+        register_batch_operations_tools(mock_mcp, str(tmp_path), None, None)
+        data = json.loads(asyncio.run(mock_mcp._tools["get_automation_codes_batch"]("ok")))
+        assert data["success"] is True, data
+        assert data["results"]["ok"]["found"] is True
+        assert data["results"]["ok"]["source_status"] == "partial"
+        assert "limits_hit" in data["coverage"]

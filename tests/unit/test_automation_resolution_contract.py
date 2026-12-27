@@ -392,3 +392,23 @@ class TestDuplicateEntitySelectorInvariance:
     @pytest.mark.parametrize("selector", ["s1", "automation.shared"])
     def test_duplicate_entity_rows_conflict_through_every_selector(self, selector):
         assert _status(selector, self._dup_entity()) is Identity.CONFLICT
+
+
+class TestNameOnlyRuntimeInvariance:
+    """G5-F03: alias and id selectors of one record qualify identically."""
+
+    def _two_name_runtime(self):
+        return _observations(
+            records=(_record(0, "9001", "Pump"),),
+            runtime_states=(
+                _state("automation.pump_a", "Pump"),
+                _state("automation.pump_b", "Pump"),
+            ),
+        )
+
+    @pytest.mark.parametrize("selector", ["9001", "Pump"])
+    def test_two_name_only_runtime_matches_do_not_conflict(self, selector):
+        outcome = _out(selector, self._two_name_runtime())
+        assert outcome.identity_status is Identity.RESOLVED
+        assert outcome.entity_id is None
+        assert outcome.runtime_state is None

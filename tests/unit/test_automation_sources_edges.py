@@ -365,3 +365,69 @@ class TestDirectoryEnumerationCharging:
         catalog = src.load_automation_catalog(str(tmp_path))
         assert catalog["coverage"]["traversal_complete"] is False
         assert any("max_dir_entries" in hit for hit in catalog["coverage"]["limits_hit"])
+
+
+class TestGen6SourceQualification:
+    """G5-F05/F06/F09: typed gaps for restricted dirs, bad registry rows, bad payloads."""
+
+    def test_restricted_directory_marks_coverage_incomplete(self, tmp_path):
+        import tools.automation_sources as src
+
+        (tmp_path / "configuration.yaml").write_text(
+            "automation: !include_dir_list pkgs/\n", encoding="utf-8"
+        )
+        pkg_dir = tmp_path / "pkgs"
+        pkg_dir.mkdir()
+        (pkg_dir / "ok.yaml").write_text("- id: 'ok'\n  alias: 'Ok'\n", encoding="utf-8")
+        # A directory matching the application security policy (a .db
+        # component, not an HA-native dotfile skip) must not fabricate
+        # complete coverage.
+        restricted = pkg_dir / "cache.db"
+        restricted.mkdir()
+        (restricted / "hidden.yaml").write_text(
+            "- id: 'hidden'\n  alias: 'Hidden'\n", encoding="utf-8"
+        )
+        catalog = src.load_automation_catalog(str(tmp_path))
+        assert catalog["coverage"]["traversal_complete"] is False
+        assert any("restricted_directory" in str(u) for u in catalog["unsupported"])
+
+    def test_registry_invalid_identifiers_count_as_malformed(self, tmp_path):
+        import json
+
+        import tools.automation_sources as src
+
+        registry = tmp_path / ".storage" / "core.entity_registry"
+        registry.parent.mkdir(parents=True, exist_ok=True)
+        registry.write_text(
+            json.dumps(
+                {
+                    "data": {
+                        "entities": [
+                            {"entity_id": "light.office", "unique_id": "x"},
+                            {"entity_id": "automation.bad__id", "unique_id": "u1"},
+                            {"entity_id": "automation.good", "unique_id": "   "},
+                            {"entity_id": "automation.valid", "unique_id": "v1"},
+                        ]
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        rows, status, malformed = src.registry_snapshot(str(tmp_path))
+        assert status == "ok"
+        assert malformed == 2
+        assert [r["entity_id"] for r in rows] == ["automation.valid"]
+
+    def test_package_merge_named_non_mapping_is_typed(self, tmp_path):
+        import tools.automation_sources as src
+
+        (tmp_path / "configuration.yaml").write_text(
+            "homeassistant:\n  packages: !include_dir_merge_named packages/\n",
+            encoding="utf-8",
+        )
+        pkg_dir = tmp_path / "packages"
+        pkg_dir.mkdir()
+        (pkg_dir / "bad.yaml").write_text("- id: 'not_a_mapping'\n", encoding="utf-8")
+        catalog = src.load_automation_catalog(str(tmp_path))
+        assert catalog["coverage"]["traversal_complete"] is False
+        assert any("package_not_a_mapping" in str(u) for u in catalog["unsupported"])

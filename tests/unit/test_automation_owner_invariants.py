@@ -788,10 +788,9 @@ class TestDependencyFullInventory:
                 detail_level="summary",
             )
         assert data["success"] is True, data
-        # G4-F07 semantics: light.office exists in the FULL validated state
+        # G4-F07/G5-F07: light.office exists in the FULL validated state
         # inventory, so it must not be reported missing; sensor.really_absent
-        # genuinely is. (The extractor also collects service names such as
-        # light.turn_on, which are out of scope for this assertion.)
-        assert "light.office" not in data["missing_entities"], data
-        assert "sensor.really_absent" in data["missing_entities"], data
+        # genuinely is; the service name light.turn_on is not an entity
+        # dependency at all. The COMPLETE expected missing set is asserted.
+        assert data["missing_entities"] == ["sensor.really_absent"], data
         assert data["missing_entities_evidence"] == "states_available"

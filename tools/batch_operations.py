@@ -29,7 +29,7 @@ from tools.automation_sources import (
 from tools.automation_sources import (
     registry_snapshot as _registry_snapshot,
 )
-from tools.automations import _automation_observations
+from tools.automations import _automation_observations, _typed_source_gaps
 from tools.utils import (
     RedactionLimitError,
     _error_response,
@@ -627,7 +627,9 @@ async def _do_get_automation_codes_batch(config_path: str, automation_ids: str) 
 
     catalog = load_automation_catalog(config_path)
     if catalog["status"] in SOURCE_ERROR_STATUSES:
-        # F11: keep the error field a plain string; typed status additively.
+        # F11/G5-F04: a hard catalog error keeps a plain string error with
+        # typed status additively; PARTIAL discovery is NOT a hard error and
+        # is qualified per selector through the canonical contract.
         envelope = {
             "success": False,
             "error": f"Automation sources are {catalog['status']}; results cannot be qualified",
@@ -636,6 +638,7 @@ async def _do_get_automation_codes_batch(config_path: str, automation_ids: str) 
             "coverage": {
                 "traversal_complete": bool(catalog["coverage"]["traversal_complete"]),
                 "required_missing": list(catalog["coverage"]["required_missing"]),
+                "limits_hit": list(catalog["coverage"].get("limits_hit", [])),
             },
         }
         return json.dumps(sanitize_response_data(envelope), indent=2, ensure_ascii=False)
@@ -652,7 +655,9 @@ async def _do_get_automation_codes_batch(config_path: str, automation_ids: str) 
     coverage = {
         "traversal_complete": bool(catalog["coverage"]["traversal_complete"]),
         "required_missing": list(catalog["coverage"]["required_missing"]),
+        "limits_hit": list(catalog["coverage"].get("limits_hit", [])),
     }
+    source_gaps = _typed_source_gaps(catalog)
 
     results: dict[str, dict[str, Any]] = {}
     errors: list[dict[str, Any]] = []
@@ -668,6 +673,7 @@ async def _do_get_automation_codes_batch(config_path: str, automation_ids: str) 
                 "error": f"Invalid automation identifier: {automation_id!r}",
                 "identity_status": "invalid_identifier",
                 "coverage": coverage,
+                **source_gaps,
             }
             continue
 
@@ -688,6 +694,7 @@ async def _do_get_automation_codes_batch(config_path: str, automation_ids: str) 
                 "identity_conflict": True,
                 "conflicts": conflict_entries,
                 "coverage": coverage,
+                **source_gaps,
             }
             continue
 
@@ -717,6 +724,7 @@ async def _do_get_automation_codes_batch(config_path: str, automation_ids: str) 
                 "identity_status": outcome.identity_status.value,
                 "source_status": source_status,
                 "coverage": coverage,
+                **source_gaps,
             }
             continue
 
@@ -726,11 +734,14 @@ async def _do_get_automation_codes_batch(config_path: str, automation_ids: str) 
             code = safe_yaml_dump(clean_item)
         except RedactionLimitError as exc:
             errors.append({"automation_id": automation_id, "error": f"output budget: {exc}"})
+            # G5-F04: an output-budget refusal is not a found record — keep
+            # found_count and found consistent with the error count.
             results[automation_id] = {
-                "found": True,
+                "found": False,
                 "error": f"Record exceeds the public output budget: {exc}",
                 "identity_status": outcome.identity_status.value,
                 "coverage": coverage,
+                **source_gaps,
             }
             continue
         results[automation_id] = {
@@ -743,6 +754,7 @@ async def _do_get_automation_codes_batch(config_path: str, automation_ids: str) 
             "source_path": owner.source_path if owner else None,
             "package": owner.package if owner else None,
             "coverage": coverage,
+            **source_gaps,
         }
         found_count += 1
 

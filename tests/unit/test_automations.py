@@ -2840,3 +2840,81 @@ class TestResolveBlueprintBoundedRedaction:
         tool = mock_mcp._tools["resolve_blueprint_automation"]
         data = json.loads(tool("Escape Blueprint"))
         assert data["success"] is False
+
+
+class TestGen6RedactionAndEvidence:
+    """G5-F01/F02/F08: full-response redaction, early byte refusal, qualified health."""
+
+    def test_blueprint_user_inputs_are_redacted_in_full_response(self, mock_mcp, tmp_path):
+        """G5-F01: every configuration-bearing field, not only resolved_yaml."""
+        auto_yaml = (
+            '- id: "rbp_cred"\n'
+            '  alias: "Cred Blueprint"\n'
+            "  use_blueprint:\n"
+            '    path: "test/cred.yaml"\n'
+            "    input:\n"
+            '      secret_value: "sk_live_SUPER_SECRET_123"\n'
+            '  mode: "single"\n'
+        )
+        (tmp_path / "automations.yaml").write_text(auto_yaml, encoding="utf-8")
+        bp_dir = tmp_path / "blueprints" / "test"
+        bp_dir.mkdir(parents=True, exist_ok=True)
+        (bp_dir / "cred.yaml").write_text(
+            "blueprint:\n"
+            "  input:\n"
+            "    secret_value:\n"
+            "      name: Secret\n"
+            "trigger:\n"
+            "  - platform: state\n"
+            "    entity_id: !input secret_value\n"
+            "action:\n"
+            "  - service: light.turn_on\n",
+            encoding="utf-8",
+        )
+        register_automation_tools(mock_mcp, str(tmp_path))
+        data = json.loads(mock_mcp._tools["resolve_blueprint_automation"]("Cred Blueprint"))
+        assert data["success"] is True, data
+        serialized = json.dumps(data)
+        assert "sk_live_SUPER_SECRET_123" not in serialized
+        assert "***REDACTED***" in serialized
+
+    def test_safe_yaml_dump_refuses_alias_amplified_output_early(self):
+        """G5-F02: cumulative byte budget rejects before materializing output."""
+        from tools.utils import RedactionLimitError, safe_yaml_dump
+
+        big = "A" * 4096
+        amplified = {"items": [big for _ in range(40)]}
+        with pytest.raises(RedactionLimitError):
+            safe_yaml_dump(amplified, max_bytes=8192)
+
+    def test_invalid_last_triggered_does_not_fabricate_not_working(self, mock_mcp, tmp_path):
+        """G5-F08: invalid non-null last_triggered + unavailable logbook -> null."""
+        from unittest.mock import patch
+
+        state = {
+            "entity_id": "automation.win",
+            "state": "on",
+            "attributes": {"friendly_name": "Window Auto", "last_triggered": "not-a-timestamp"},
+        }
+
+        def side_effect(url, token, endpoint, method="GET", data=None, **_):
+            if endpoint == "/api/states":
+                return {"success": True, "data": [state]}
+            if endpoint == "/api/states/automation.win":
+                return {"success": True, "data": state}
+            return {"success": False, "error": "unavailable"}
+
+        (tmp_path / "automations.yaml").write_text(
+            '- id: "win"\n  alias: "Window Auto"\n  trigger: []\n  action: []\n',
+            encoding="utf-8",
+        )
+        register_automation_tools(mock_mcp, str(tmp_path), "http://test-ha", "t")
+        with patch("tools.automations.make_ha_request", side_effect=side_effect):
+            data = json.loads(
+                mock_mcp._tools["get_automation_usage_stats"](
+                    "Window Auto", hours_back=24, detail_level="full"
+                )
+            )
+        assert data["success"] is True, data
+        assert data["stats"]["is_enabled"] is True
+        assert data["stats"]["is_working"] is None

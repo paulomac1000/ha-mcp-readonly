@@ -517,13 +517,19 @@ def _extract_entities_recursive(data: Any, found: set[str], _visited: set[int] |
 
     if isinstance(data, dict):
         for key, value in data.items():
-            if key in ["entity_id", "service", "scene"]:
+            # G5-F07: "service" values are action targets (light.turn_on),
+            # not entity dependencies — collecting them fabricated missing
+            # entities. Only script/scene service invocations are real
+            # dependencies; "entity_id" and "scene" values are entities.
+            if key in ["entity_id", "scene"]:
                 if isinstance(value, str):
                     found.update(pattern.findall(value))
                 elif isinstance(value, list):
                     for v in value:
                         if isinstance(v, str):
                             found.update(pattern.findall(v))
+            elif key == "service" and isinstance(value, str):
+                found.update(re.findall(r"\b(?:script|scene)\.[a-z0-9_]+\b", value))
 
             if isinstance(value, str) and ("{{" in value or "{%" in value):
                 found.update(pattern.findall(value))
@@ -1946,15 +1952,22 @@ def _do_get_automation_usage_stats(
     # A trigger timestamp inside the window is qualified runtime evidence.
     last_run = None
     recently_triggered = False
+    # G5-F08: evidence availability derives from QUALIFIED observations —
+    # a raw non-null attribute that fails to parse (malformed,
+    # timezone-naive) or is semantically invalid (a future timestamp) is
+    # not evidence of failure.
+    last_triggered_valid = False
     if last_triggered_attr:
         try:
             lr_dt = datetime.fromisoformat(str(last_triggered_attr).replace("Z", "+00:00"))
-            # G4-F08: the window is inclusive on BOTH bounds — a future
-            # timestamp is not qualified evidence.
-            if start_dt <= lr_dt <= now:
-                recently_triggered = True
-                if not last_run or last_triggered_attr > last_run:
-                    last_run = last_triggered_attr
+            if lr_dt.tzinfo is not None and lr_dt <= now:
+                last_triggered_valid = True
+                # G4-F08: the window is inclusive on BOTH bounds — a future
+                # timestamp is not qualified evidence.
+                if start_dt <= lr_dt <= now:
+                    recently_triggered = True
+                    if not last_run or last_triggered_attr > last_run:
+                        last_run = last_triggered_attr
         except (ValueError, TypeError):
             pass
 
@@ -1965,7 +1978,7 @@ def _do_get_automation_usage_stats(
         else:
             evidence = bool((run_count or 0) > 0 or recently_triggered)
             evidence_available = (
-                run_count_basis == "logbook_triggered_entries" or last_triggered_attr is not None
+                run_count_basis == "logbook_triggered_entries" or last_triggered_valid
             )
             # G4-F08: enabled with no available evidence basis is unknown,
             # not broken.
@@ -3134,6 +3147,18 @@ def _do_resolve_blueprint_automation(
             "error": f"Blueprint '{blueprint_path}' is not a valid mapping",
         }
 
+    # G5-F01: redact user_inputs BEFORE substitution so a credential-bearing
+    # input can never flow into resolved_yaml under a non-sensitive key
+    # (e.g. entity_id). One bounded redaction boundary covers both fields.
+    try:
+        inputs_public = redact_public_tree(dict(user_inputs))
+    except RedactionLimitError as exc:
+        return {
+            "success": False,
+            "error": f"Blueprint inputs exceed the public output budget: {exc}",
+            "source_path": blueprint_owner.source_path,
+        }
+
     # Build the resolved automation from the blueprint template.
     # The blueprint contains a `blueprint:` metadata key and the template sections
     # (trigger, condition, action, mode, max, max_exceeded, variables).
@@ -3142,7 +3167,7 @@ def _do_resolve_blueprint_automation(
 
     resolved: dict[str, Any] = {}
     for key in template_keys:
-        resolved[key] = _deep_substitute_inputs(blueprint_data[key], user_inputs)
+        resolved[key] = _deep_substitute_inputs(blueprint_data[key], inputs_public)
 
     # Merge automation-level fields from the blueprint instance
     # (alias, description, mode, max, max_exceeded) that may override template values.
@@ -3150,9 +3175,9 @@ def _do_resolve_blueprint_automation(
         if override_key in item:
             resolved[override_key] = item[override_key]
 
-    # G4-F11/G4-F09: the resolved blueprint is redacted under the bounded
-    # public-output contract, and the response carries the central
-    # contract's qualifications.
+    # G4-F11/G5-F01/G4-F09: inputs were redacted before substitution; the
+    # resolved template is redacted here as well, so every
+    # configuration-bearing response field is bounded and sanitized.
     try:
         resolved_public = redact_public_tree(resolved)
     except RedactionLimitError as exc:
@@ -3167,7 +3192,7 @@ def _do_resolve_blueprint_automation(
         "automation_id": automation_id_value,
         "is_blueprint": True,
         "blueprint_path": blueprint_path,
-        "user_inputs": user_inputs,
+        "user_inputs": inputs_public,
         "identity_status": outcome.identity_status.value,
         "source_type": blueprint_owner.source_type,
         "source_path": blueprint_owner.source_path,

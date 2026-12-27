@@ -425,14 +425,25 @@ def _resolve(identifier: str, observations: Observations) -> Outcome:
     # registry anchor at all, exact-name runtime matches remain the
     # runtime-only owner evidence (G3-F06).
     registry_entities = {row.entity_id for row in registry_matches}
+    has_anchor = bool(registry_matches or yaml_matches)
     if registry_matches:
         runtime_matches = [
             state for state in observations.runtime_states if state.entity_id in registry_entities
         ]
         if kind is Kind.ENTITY_ID:
             runtime_matches = direct_runtime
-    else:
+    elif not has_anchor:
+        # G5-F03: name-only runtime attribution is an owner only when NO
+        # yaml/registry anchor exists at all (runtime-only owners, G3-F06).
         runtime_matches = direct_runtime + name_candidates
+    else:
+        # G5-F03: a YAML anchor without a registry binding. Name-matched
+        # runtime entities carry no registry-backed identity edge, so they
+        # are attributed only when UNAMBIGUOUS (one candidate); multiple
+        # name-only matches are impostor observations, never a conflict.
+        # This keeps alias and id selectors of one record invariant while
+        # preserving runtime-only owner evidence (G3-F06/c3).
+        runtime_matches = direct_runtime + (name_candidates if len(name_candidates) == 1 else [])
 
     # G4-F04: the disagreement check is evaluated on the PRE-filter evidence
     # set so it can actually fire. Runtime identity observations that live
