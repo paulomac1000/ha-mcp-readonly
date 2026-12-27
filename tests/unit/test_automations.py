@@ -2999,3 +2999,91 @@ class TestGen7EarlyByteRefusal:
         with pytest.raises(RedactionLimitError):
             safe_yaml_dump(amplified, max_bytes=8192)
         assert calls == []
+
+
+class TestGen8CrossConsumerParity:
+    """Identical observations cannot yield contradictory public ownership."""
+
+    def test_blueprint_inputs_and_resolved_share_one_byte_budget(self, mock_mcp, tmp_path):
+        """G7-F04: two individually-admitted fields cannot exceed the budget."""
+        filler = "B" * (70 * 1024)
+        auto_yaml = (
+            '- id: "rbp_big"\n'
+            '  alias: "Big Blueprint"\n'
+            "  use_blueprint:\n"
+            '    path: "test/big.yaml"\n'
+            "    input:\n"
+            '      secret_value: "binary_sensor.kitchen_motion"\n'
+            f'      note: "{filler}"\n'
+            '  mode: "single"\n'
+        )
+        (tmp_path / "automations.yaml").write_text(auto_yaml, encoding="utf-8")
+        bp_dir = tmp_path / "blueprints" / "test"
+        bp_dir.mkdir(parents=True, exist_ok=True)
+        (bp_dir / "big.yaml").write_text(
+            "blueprint:\n"
+            "  input:\n"
+            "    secret_value:\n"
+            "      name: S\n"
+            "    note:\n"
+            "      name: N\n"
+            "trigger:\n"
+            "  - platform: state\n"
+            "    entity_id: !input secret_value\n"
+            f'action:\n  - service: script.dummy\n    data:\n      pad: "{filler}"\n',
+            encoding="utf-8",
+        )
+        register_automation_tools(mock_mcp, str(tmp_path))
+        data = json.loads(mock_mcp._tools["resolve_blueprint_automation"]("Big Blueprint"))
+        assert data["success"] is False, data
+        assert "aggregate" in data["error"] or "budget" in data["error"]
+
+    def test_redaction_sanitizes_mapping_keys(self):
+        """G7-F08: sensitive and HA-tagged keys never cross verbatim."""
+        from tools.utils import redact_public_tree
+        from tools.yaml_utils import HomeAssistantTag
+
+        out = redact_public_tree(
+            {
+                HomeAssistantTag("!secret", "abc"): "value",
+                "my password": "x",
+            }
+        )
+        serialized = json.dumps(out, default=str)
+        # The HA-tagged key collapses to an inert placeholder (operand gone)
+        # and marker-matching keys carry no VALUES across the boundary.
+        assert '"abc"' not in serialized
+        assert "unresolved" in serialized
+        assert "***REDACTED***" in serialized
+
+    def test_usage_reuses_admitted_direct_observation(self, mock_mcp, tmp_path):
+        """G7-F10: the admitted direct observation is not reread."""
+        from unittest.mock import patch
+
+        state = {
+            "entity_id": "automation.pump",
+            "state": "on",
+            "attributes": {"friendly_name": "Pump"},
+        }
+        direct_calls: list[str] = []
+
+        def side_effect(url, token, endpoint, method="GET", data=None, **_):
+            if endpoint == "/api/states":
+                return {"success": False, "error": "unavailable"}
+            if endpoint == "/api/states/automation.pump":
+                direct_calls.append(endpoint)
+                return {"success": True, "data": state}
+            return {"success": False, "error": "not found"}
+
+        (tmp_path / "automations.yaml").write_text(
+            '- id: "p1"\n  alias: "Pump"\n  trigger: []\n  action: []\n',
+            encoding="utf-8",
+        )
+        register_automation_tools(mock_mcp, str(tmp_path), "http://test-ha", "t")
+        with patch("tools.automations.make_ha_request", side_effect=side_effect):
+            data = json.loads(
+                mock_mcp._tools["get_automation_usage_stats"]("automation.pump", hours_back=24)
+            )
+        assert data["success"] is True, data
+        assert len(direct_calls) == 1
+        assert data["stats"]["is_enabled"] is True

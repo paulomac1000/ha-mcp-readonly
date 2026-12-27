@@ -697,10 +697,9 @@ async def _do_get_automation_codes_batch(config_path: str, automation_ids: str) 
                 "error": "Ambiguous automation identity; see conflicts",
                 **_outcome_core_fields(outcome),
                 "coverage": coverage,
-                # G6-F03: the shared source-gaps fragment goes FIRST so the
-                # per-item qualified source_status below cannot be
-                # overwritten by the catalog default.
-                "source_status": source_gaps.get("source_status"),
+                # G7-F05: the COMPLETE typed source-gap fragment travels with
+                # conflict items too (source_status, unsupported, missing).
+                **source_gaps,
             }
             continue
 

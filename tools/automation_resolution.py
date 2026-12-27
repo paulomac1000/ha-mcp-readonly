@@ -424,14 +424,17 @@ def _resolve(identifier: str, observations: Observations) -> Outcome:
     # longer depend on which selector representation was requested. With no
     # registry anchor at all, exact-name runtime matches remain the
     # runtime-only owner evidence (G3-F06).
-    # G6-F02: name-only runtime candidates are matched against the FINAL
-    # identity neighborhood — the aliases of every YAML record in the
-    # candidate set — never against the original selector representation.
-    # With an anchor, a single unambiguous name match stays attributed
-    # (runtime-only owner evidence, G3-F06/c3); multiple matches are
-    # impostor observations reported to the qualifier, never a conflict,
-    # so alias and id selectors of one record qualify identically.
-    anchor_names = {rec.alias.lower() for rec in yaml_matches if rec.alias}
+    # G6-F02/G7-F03: name-only runtime candidates are matched against the
+    # FINAL identity neighborhood — the aliases of the matched YAML records
+    # AND the names of the matched registry rows — never against the
+    # original selector representation. With an anchor, a single
+    # unambiguous name match stays attributed (runtime-only owner
+    # evidence, G3-F06/c3); multiple matches are impostor observations
+    # reported to the qualifier, never a conflict, so alias and id
+    # selectors of one record qualify identically.
+    anchor_names = {rec.alias.lower() for rec in yaml_matches if rec.alias} | {
+        (_name_of(row) or "").lower() for row in registry_matches if _name_of(row)
+    }
     has_anchor = bool(registry_matches or yaml_matches)
     name_candidates = (
         [
@@ -474,9 +477,12 @@ def _resolve(identifier: str, observations: Observations) -> Outcome:
         and bool(runtime_seen_entities)
         and registry_entities.isdisjoint(runtime_seen_entities)
     ) or (
-        # G6-F02: multiple discarded name-only matches under a YAML anchor
-        # are projected as typed impostor evidence even without a registry.
-        has_anchor and not registry_matches and len(name_candidates) > 1
+        # G6-F02/G7-F03: ANY discarded name-only match under an anchor is
+        # projected as typed impostor evidence — including partial overlap
+        # (the attributed entity plus same-name impostors) and
+        # registry-only neighborhoods.
+        has_anchor
+        and len(name_candidates) > len([s for s in runtime_matches if s in name_candidates])
     )
 
     return _qualify(

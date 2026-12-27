@@ -16,6 +16,7 @@ import yaml
 from tools.automation_resolution import (
     Basis as _RBasis,
 )
+from tools.automation_resolution import resolve as _contract_resolve
 from tools.automation_sources import (
     SOURCE_ERROR_STATUSES,
     STATUS_MALFORMED,
@@ -285,7 +286,9 @@ def _outcome_negative(
 ) -> dict[str, Any]:
     """Render a qualified negative from a contract outcome (projection only)."""
     payload: dict[str, Any] = {
-        "identity_status": outcome.identity_status.value,
+        # G7-F02: single consumers reuse the SAME canonical projector as
+        # batch — no independent reconstruction of qualification fields.
+        **_outcome_core_fields(outcome),
         "coverage": _coverage_block(catalog),
         "registry_status": registry_status,
         # G6-F05: typed source evidence travels with EVERY negative outcome,
@@ -293,21 +296,6 @@ def _outcome_negative(
         **_typed_source_gaps(catalog),
     }
     if outcome.conflicts:
-        payload["identity_conflict"] = True
-        payload["selector_kind"] = outcome.selector.kind.value if outcome.selector else None
-        payload["conflicts"] = [
-            {"kind": c.kind.value, "detail": c.detail} for c in outcome.conflicts
-        ]
-        payload["candidates"] = [
-            {
-                "plane": c.plane.value,
-                "identity": c.identity,
-                "yaml_id": c.yaml_id,
-                "source_path": c.source_path,
-                "entity_id": c.entity_id,
-            }
-            for c in outcome.candidates
-        ]
         payload["error"] = (
             "Automation identity is ambiguous; multiple candidates qualify "
             "and no first-match selection is performed"
@@ -390,7 +378,9 @@ def _outcome_core_fields(outcome: Any) -> dict[str, Any]:
             }
             for c in outcome.candidates
         ]
-    if outcome.scope:
+    # G7-F02: examined scope is NOT verified-absence scope — the label is
+    # published only when the contract actually certifies absence.
+    if outcome.claims.can_claim_absence and outcome.scope:
         core["absence_verified_scope"] = sorted(plane.value for plane in outcome.scope)
     return core
 
@@ -565,7 +555,10 @@ def _extract_entities_recursive(data: Any, found: set[str], _visited: set[int] |
                     for v in value:
                         if isinstance(v, str):
                             found.update(pattern.findall(v))
-            elif key == "service" and isinstance(value, str):
+            # G7-F07: modern HA also writes `action:` where legacy YAML
+            # writes `service:` — both are action targets and get the same
+            # script/scene-vs-management-service treatment.
+            elif key in ("service", "action") and isinstance(value, str):
                 # G6-F07: only DIRECT script/scene invocations are
                 # dependencies. Management service names (script.turn_on,
                 # script.turn_off, script.reload, scene.turn_on, ...) are
@@ -679,35 +672,23 @@ def _do_search_automations(
     records = [entry for entry in catalog.get("items", []) if isinstance(entry.get("item"), dict)]
     results = []
 
-    entity_map: dict[str, str] = {}
-    # G4-F09: duplicate registry bindings are a typed conflict, never
-    # silent last-write-wins.
-    registry_binding_conflicts: dict[str, list[str]] = {}
-    reg_status: str | None = None
-    reg_malformed = 0
+    # G7-F01: entity identity attached to search results is qualified by
+    # the SAME canonical resolver used by single and batch consumers —
+    # search builds the observations once and resolves each matched record;
+    # it never reconstructs its own registry identity map.
+    search_observations = None
+    registry_status: str | None = None
+    registry_malformed = 0
     if include_entity_id and config_path:
-        # G6-F04: search qualifies entity identity through the VALIDATED
-        # registry snapshot — grammar-invalid rows are counted malformed and
-        # can never be published as resolved entity ids; the snapshot status
-        # and malformed count travel with the response.
-        reg_rows, reg_status, reg_malformed = _registry_snapshot(config_path)
-        entities = reg_rows
-        for ent in entities:
-            if True:
-                ent_eid = ent.get("entity_id", "")
-                if ent_eid.startswith("automation."):
-                    ent_uid = ent.get("unique_id", "")
-                    if ent_uid:
-                        if ent_uid in registry_binding_conflicts:
-                            conflicts_set = set(registry_binding_conflicts[ent_uid]) | {ent_eid}
-                            registry_binding_conflicts[ent_uid] = sorted(conflicts_set)
-                            continue
-                        previous = entity_map.get(ent_uid)
-                        if previous is not None and previous != ent_eid:
-                            registry_binding_conflicts[ent_uid] = sorted({previous, ent_eid})
-                            entity_map.pop(ent_uid, None)
-                            continue
-                        entity_map[ent_uid] = ent_eid
+        registry_rows, registry_status, registry_malformed = _registry_snapshot(config_path)
+        search_observations = _automation_observations(
+            catalog,
+            registry_rows,
+            registry_status,
+            registry_malformed,
+            None,
+            "not_queried",
+        )
 
     # Category filter (legacy contract): resolve the requested category to
     # its id, then keep only automations whose registry entity carries it.
@@ -734,7 +715,6 @@ def _do_search_automations(
         if entity_entries:
             entities = entity_entries.get("data", {}).get("entities", [])
             for ent in entities:
-                ent_eid = ent.get("entity_id", "")
                 ent_uid = ent.get("unique_id", "")
                 cats = ent.get("categories", {})
                 if isinstance(cats, dict) and cats.get("automation") == category_id:
@@ -807,12 +787,14 @@ def _do_search_automations(
                 res["code"] = None
                 res["code_truncated"] = True
 
-        if include_entity_id:
-            auto_unique_id = str(auto_id) if auto_id else ""
-            res["entity_id"] = entity_map.get(auto_unique_id, None)
-            if auto_unique_id in registry_binding_conflicts:
-                res["registry_binding_conflict"] = True
-                res["registry_binding_entities"] = registry_binding_conflicts[auto_unique_id]
+        if include_entity_id and search_observations is not None:
+            selector_value = str(auto_id) if auto_id else (alias or "")
+            if selector_value:
+                item_outcome = _contract_resolve(selector_value, search_observations)
+                res.update(_outcome_core_fields(item_outcome))
+                res["entity_id"] = item_outcome.entity_id
+            else:
+                res["entity_id"] = None
 
         results.append(res)
 
@@ -829,8 +811,8 @@ def _do_search_automations(
         "results": results,
         "coverage": coverage,
         # G6-F04: registry qualification evidence for attached identities.
-        "registry_status": reg_status if include_entity_id and config_path else None,
-        "registry_malformed_rows": reg_malformed if include_entity_id and config_path else 0,
+        "registry_status": registry_status,
+        "registry_malformed_rows": registry_malformed,
         "source_status": catalog.get("status"),
     }
 
@@ -1972,17 +1954,25 @@ def _do_get_automation_usage_stats(
     if entity_id:
         # Directly observe the qualified entity (registry binding or explicit
         # request); never re-select by alias.
-        state_result = make_ha_request(ha_url, ha_token, ha_state_url(entity_id))
-        state_data = state_result.get("data")
-        if (
-            state_result.get("success")
-            and isinstance(state_data, dict)
-            and state_data.get("entity_id") == entity_id
-        ):
-            ha_state = state_data
+        # G7-F10: the fallback may already have admitted a direct observation
+        # for THIS exact entity — reuse it instead of rereading, so a later
+        # refresh failure cannot silently discard admitted evidence.
+        admitted = next((s for s in runtime_states if s.get("entity_id") == entity_id), None)
+        if admitted is not None:
+            ha_state = admitted
             states_status = "ok"
         else:
-            states_status = "unavailable"
+            state_result = make_ha_request(ha_url, ha_token, ha_state_url(entity_id))
+            state_data = state_result.get("data")
+            if (
+                state_result.get("success")
+                and isinstance(state_data, dict)
+                and state_data.get("entity_id") == entity_id
+            ):
+                ha_state = state_data
+                states_status = "ok"
+            else:
+                states_status = "unavailable"
 
     # Execution evidence: qualified logbook triggered entries only, and only
     # when the entity id itself is established (G3-F10). The window carries an
@@ -2144,6 +2134,12 @@ def _do_get_automation_usage_stats(
         },
         "identity_status": outcome.identity_status.value,
         "registry_status": registry_status,
+        # G7-F05: canonical typed gaps (e.g. runtime_name_impostor) are
+        # projected, not discarded by the consumer.
+        "identity_gaps": [
+            {"plane": g.plane.value, "kind": g.kind.value, "key": g.key, "detail": g.detail}
+            for g in outcome.gaps
+        ],
         "missing_entities": missing_entities,
         "missing_entities_evidence": missing_entities_evidence,
         "coverage": _coverage_block(catalog),
@@ -3169,6 +3165,7 @@ def _do_resolve_blueprint_automation(
             "source_path": blueprint_owner.source_path if blueprint_owner else None,
             "package": blueprint_owner.package if blueprint_owner else None,
             "registry_status": registry_status,
+            "coverage": _coverage_block(catalog),
             **_typed_source_gaps(catalog),
             "resolved_yaml": clean_item,
         }
@@ -3237,8 +3234,12 @@ def _do_resolve_blueprint_automation(
     # G5-F01: redact user_inputs BEFORE substitution so a credential-bearing
     # input can never flow into resolved_yaml under a non-sensitive key
     # (e.g. entity_id). One bounded redaction boundary covers both fields.
+    # G7-F04: inputs and resolved output charge ONE cumulative budget.
+    shared_bytes: dict[str, int] = {"nodes": 0, "bytes": 0}
     try:
-        inputs_public = redact_public_tree(dict(user_inputs), max_bytes=_OUTPUT_BUDGET_BYTES)
+        inputs_public = redact_public_tree(
+            dict(user_inputs), max_bytes=_OUTPUT_BUDGET_BYTES, byte_state=shared_bytes
+        )
     except RedactionLimitError as exc:
         return {
             "success": False,
@@ -3266,11 +3267,27 @@ def _do_resolve_blueprint_automation(
     # resolved template is redacted here as well, so every
     # configuration-bearing response field is bounded and sanitized.
     try:
-        resolved_public = redact_public_tree(resolved, max_bytes=_OUTPUT_BUDGET_BYTES)
+        resolved_public = redact_public_tree(
+            resolved, max_bytes=_OUTPUT_BUDGET_BYTES, byte_state=shared_bytes
+        )
     except RedactionLimitError as exc:
         return {
             "success": False,
             "error": f"Resolved blueprint exceeds the public output budget: {exc}",
+            "source_path": blueprint_owner.source_path,
+        }
+    # G7-F04: exact aggregate backstop over the serialized pair (escaping
+    # and formatting included) before the response is assembled.
+    aggregate = len(
+        json.dumps({"user_inputs": inputs_public, "resolved_yaml": resolved_public}).encode("utf-8")
+    )
+    if aggregate > _OUTPUT_BUDGET_BYTES:
+        return {
+            "success": False,
+            "error": (
+                "Resolved blueprint exceeds the aggregate public output budget "
+                f"({aggregate} > {_OUTPUT_BUDGET_BYTES} bytes)"
+            ),
             "source_path": blueprint_owner.source_path,
         }
     return {

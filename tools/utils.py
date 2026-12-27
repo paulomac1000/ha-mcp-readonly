@@ -956,6 +956,7 @@ def redact_public_tree(
     max_depth: int = 64,
     max_nodes: int = 20_000,
     max_bytes: int | None = None,
+    byte_state: dict[str, int] | None = None,
 ) -> Any:
     """Bounded, cycle-safe redaction of a structure BEFORE serialization.
 
@@ -968,7 +969,9 @@ def redact_public_tree(
     so an oversized result is refused before the full output is
     materialized.
     """
-    counters = {"nodes": 0, "bytes": 0}
+    counters = byte_state if byte_state is not None else {"nodes": 0, "bytes": 0}
+    counters.setdefault("nodes", 0)
+    counters.setdefault("bytes", 0)
     active: set[int] = set()
 
     def _charge_bytes(text: str) -> None:
@@ -1008,12 +1011,27 @@ def redact_public_tree(
             try:
                 out: dict[object, object] = {}
                 for key, item in value.items():
-                    _charge_bytes(key if isinstance(key, str) else str(key))
+                    # G7-F08: keys cross the public boundary too — HA-tagged
+                    # keys collapse to inert placeholders, string keys pass
+                    # the sanitizer, and collisions get deterministic
+                    # suffixes instead of silent overwrites.
+                    if isinstance(key, str) and _ha_tag_placeholder(key) is not None:
+                        public_key: object = _ha_tag_placeholder(key)
+                    elif isinstance(key, str):
+                        public_key = sanitize_log_line(key) or key
+                    else:
+                        public_key = str(key)
+                    _charge_bytes(str(public_key))
+                    base_name = str(public_key)
+                    suffix = 2
+                    while base_name in out:
+                        public_key = f"{base_name}#{suffix}"
+                        suffix += 1
                     if _is_sensitive_key(key):
-                        out[key] = "***REDACTED***"
+                        out[public_key] = "***REDACTED***"
                         _charge_bytes("***REDACTED***")
                     else:
-                        out[key] = walk(item, depth + 1)
+                        out[public_key] = walk(item, depth + 1)
                 return out
             finally:
                 active.discard(id(value))

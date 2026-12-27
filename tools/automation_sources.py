@@ -163,7 +163,10 @@ def _is_sensitive_source_path(config_root_real: str, real_path: str) -> bool:
         relative = os.path.relpath(real_path, config_root_real)
     except ValueError:
         return True
-    if relative == os.pardot if False else False:
+    # G7-F06: the configuration root itself is never restricted — only
+    # components BELOW it can be. A root-relative directory include (".")
+    # must remain admissible.
+    if relative == ".":
         return False
     parts = relative.split(os.sep)
     for part in parts:
@@ -1655,6 +1658,18 @@ def resolve_automation_owner(
     if registry_read == "unreadable":
         gaps.append(
             _Gap(_Plane.REGISTRY, _GapKind.READ_FAILURE, "core.entity_registry", "unreadable")
+        )
+    # G7-F09: align with the tool adapter — malformed registry rows are
+    # typed evidence gaps here too, so equivalent input cannot produce
+    # divergent observations from the two adapters.
+    if registry_malformed_rows:
+        gaps.append(
+            _Gap(
+                _Plane.REGISTRY,
+                _GapKind.MALFORMED_ROW,
+                "core.entity_registry",
+                f"{registry_malformed_rows} malformed rows",
+            )
         )
     if runtime_coverage == "unavailable":
         gaps.append(_Gap(_Plane.RUNTIME, _GapKind.READ_FAILURE, "/api/states", "fetch failed"))

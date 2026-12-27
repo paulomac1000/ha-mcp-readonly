@@ -438,3 +438,20 @@ class TestNameMatchCountInvariance:
         outcome = _out("9001", self._obs(2))
         gap_kinds = {gap.kind.value for gap in outcome.gaps}
         assert "runtime_name_impostor" in gap_kinds
+
+
+class TestRegistryNameImpostor:
+    """G7-F03: registry-only neighborhoods keep impostor evidence."""
+
+    def test_discarded_impostor_reported_for_registry_only_owner(self):
+        obs = _observations(
+            registry_rows=(_row("automation.pump", "9001", "Pump"),),
+            runtime_states=(
+                _state("automation.pump", "Pump"),
+                _state("automation.ghost", "Pump"),
+            ),
+        )
+        outcome = _out("9001", obs)
+        gap_kinds = {gap.kind.value for gap in outcome.gaps}
+        assert "runtime_name_impostor" in gap_kinds
+        assert outcome.entity_id == "automation.pump"

@@ -450,3 +450,23 @@ class TestRestrictedStartingDirectory:
         assert catalog["items"] == []
         assert catalog["coverage"]["traversal_complete"] is False
         assert any("restricted_directory" in str(u) for u in catalog["unsupported"])
+
+
+class TestRootRelativeInclude:
+    """G7-F06: a root-relative directory include remains admissible."""
+
+    def test_root_dot_include_is_not_restricted(self, tmp_path):
+        import tools.automation_sources as src
+
+        (tmp_path / "configuration.yaml").write_text(
+            "automation: !include_dir_list .\n", encoding="utf-8"
+        )
+        # include_dir_list takes ONE automation MAPPING per file.
+        (tmp_path / "one.yaml").write_text("id: 'one'\nalias: 'One'\n", encoding="utf-8")
+        catalog = src.load_automation_catalog(str(tmp_path))
+        # G7-F06 main thesis: a root-relative include is ADMISSIBLE — the
+        # root itself is not classified restricted. configuration.yaml is
+        # also captured by the "." scan and typed unsupported as a
+        # non-automation document, so traversal incompleteness is expected.
+        assert not any("restricted_directory" in str(u) for u in catalog["unsupported"])
+        assert any(entry.get("item", {}).get("alias") == "One" for entry in catalog["items"])
