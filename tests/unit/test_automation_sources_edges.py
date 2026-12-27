@@ -431,3 +431,22 @@ class TestGen6SourceQualification:
         catalog = src.load_automation_catalog(str(tmp_path))
         assert catalog["coverage"]["traversal_complete"] is False
         assert any("package_not_a_mapping" in str(u) for u in catalog["unsupported"])
+
+
+class TestRestrictedStartingDirectory:
+    """G6-F06: an explicitly referenced restricted directory is refused."""
+
+    def test_dot_storage_start_dir_is_typed_refusal(self, tmp_path):
+        import tools.automation_sources as src
+
+        (tmp_path / "configuration.yaml").write_text(
+            "automation: !include_dir_merge_list .storage\n",
+            encoding="utf-8",
+        )
+        storage = tmp_path / ".storage"
+        storage.mkdir()
+        (storage / "auto.yaml").write_text("- id: 'x'\n  alias: 'X'\n", encoding="utf-8")
+        catalog = src.load_automation_catalog(str(tmp_path))
+        assert catalog["items"] == []
+        assert catalog["coverage"]["traversal_complete"] is False
+        assert any("restricted_directory" in str(u) for u in catalog["unsupported"])

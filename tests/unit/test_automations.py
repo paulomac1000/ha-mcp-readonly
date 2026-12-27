@@ -5,7 +5,7 @@ Tests for tools/automations.py
 import json
 import os
 import pathlib
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 import yaml
@@ -291,7 +291,15 @@ class TestSearchAutomations:
             }
         }
 
-        with patch("tools.automations.load_registry", return_value=mock_registry):
+        # G6-F04: search reads the VALIDATED registry snapshot, whose seam
+        # is tools.automation_sources.load_registry_with_status.
+        mock_payload = MagicMock()
+        mock_payload.present = True
+        mock_payload.get = lambda key, default=None: mock_registry.get(key, default)
+        with patch(
+            "tools.automation_sources.load_registry_with_status",
+            return_value=(mock_payload, True),
+        ):
             register_automation_tools(mock_mcp, config_path)
             tool = mock_mcp._tools["search_automations"]
             data = json.loads(tool(search_term="Test", include_entity_id=True))
@@ -2918,3 +2926,76 @@ class TestGen6RedactionAndEvidence:
         assert data["success"] is True, data
         assert data["stats"]["is_enabled"] is True
         assert data["stats"]["is_working"] is None
+
+
+class TestGen7ExplicitRuntimeFallback:
+    """G6-F08: explicit entity-ID selector is an admissible observation target."""
+
+    def test_direct_state_lookup_falls_back_when_enumeration_fails(self, mock_mcp, tmp_path):
+        from unittest.mock import patch
+
+        state = {
+            "entity_id": "automation.pump",
+            "state": "on",
+            "attributes": {"friendly_name": "Pump"},
+        }
+
+        def side_effect(url, token, endpoint, method="GET", data=None, **_):
+            if endpoint == "/api/states":
+                # Enumeration fails outright.
+                return {"success": False, "error": "unavailable"}
+            if endpoint == "/api/states/automation.pump":
+                return {"success": True, "data": state}
+            return {"success": False, "error": "not found"}
+
+        (tmp_path / "automations.yaml").write_text(
+            '- id: "p1"\n  alias: "Pump"\n  trigger: []\n  action: []\n',
+            encoding="utf-8",
+        )
+        register_automation_tools(mock_mcp, str(tmp_path), "http://test-ha", "t")
+        with patch("tools.automations.make_ha_request", side_effect=side_effect):
+            data = json.loads(
+                mock_mcp._tools["get_automation_usage_stats"]("automation.pump", hours_back=24)
+            )
+        assert data["success"] is True, data
+        assert data["automation"]["entity_id"] == "automation.pump"
+        assert data["stats"]["is_enabled"] is True
+
+
+class TestGen7ServiceDependencies:
+    """G6-F07: management services are not dependencies; invocations are."""
+
+    def test_management_services_excluded_direct_invocations_included(self, mock_mcp, config_path):
+        register_automation_tools(mock_mcp, config_path)
+        tool = mock_mcp._tools["get_automation_dependencies"]
+        data = json.loads(tool("Test Automation One"))
+        assert data["success"] is True
+        all_deps = set(data["dependencies"].get("entities", []))
+        all_deps |= set(data["dependencies"].get("scripts", []))
+        all_deps |= set(data["dependencies"].get("scenes", []))
+        assert "light.turn_on" not in all_deps
+        assert "script.turn_on" not in all_deps
+        assert "scene.turn_on" not in all_deps
+
+
+class TestGen7EarlyByteRefusal:
+    """G6-F01: budget refusal happens BEFORE YAML serialization."""
+
+    def test_serializer_never_invoked_after_projection_exhaustion(self, monkeypatch):
+        from tools.utils import RedactionLimitError, safe_yaml_dump
+
+        calls: list[int] = []
+        import tools.utils as utils_mod
+
+        original = utils_mod.yaml.safe_dump
+
+        def _spy(*a, **kw):
+            calls.append(1)
+            return original(*a, **kw)
+
+        monkeypatch.setattr(utils_mod.yaml, "safe_dump", _spy)
+        big = "A" * 4096
+        amplified = {"items": [big for _ in range(40)]}
+        with pytest.raises(RedactionLimitError):
+            safe_yaml_dump(amplified, max_bytes=8192)
+        assert calls == []

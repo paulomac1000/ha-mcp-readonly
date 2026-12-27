@@ -412,3 +412,29 @@ class TestNameOnlyRuntimeInvariance:
         assert outcome.identity_status is Identity.RESOLVED
         assert outcome.entity_id is None
         assert outcome.runtime_state is None
+
+
+class TestNameMatchCountInvariance:
+    """G6-F02: 0/1/many runtime name matches qualify identically per selector."""
+
+    def _obs(self, count: int):
+        states = tuple(_state(f"automation.pump_{i}", "Pump") for i in range(count))
+        return _observations(
+            records=(_record(0, "9001", "Pump"),),
+            runtime_states=states,
+        )
+
+    @pytest.mark.parametrize("selector", ["9001", "Pump"])
+    @pytest.mark.parametrize("count", [0, 1, 2])
+    def test_zero_one_many_runtime_matches_are_invariant(self, selector, count):
+        for outcome_a, outcome_b in (
+            (_out("9001", self._obs(count)), _out("Pump", self._obs(count))),
+        ):
+            assert outcome_a.identity_status is outcome_b.identity_status
+            assert outcome_a.entity_id == outcome_b.entity_id
+            assert (outcome_a.runtime_state is None) == (outcome_b.runtime_state is None)
+
+    def test_multiple_name_matches_leave_impostor_gap(self):
+        outcome = _out("9001", self._obs(2))
+        gap_kinds = {gap.kind.value for gap in outcome.gaps}
+        assert "runtime_name_impostor" in gap_kinds

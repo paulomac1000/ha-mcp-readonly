@@ -424,8 +424,25 @@ def _resolve(identifier: str, observations: Observations) -> Outcome:
     # longer depend on which selector representation was requested. With no
     # registry anchor at all, exact-name runtime matches remain the
     # runtime-only owner evidence (G3-F06).
-    registry_entities = {row.entity_id for row in registry_matches}
+    # G6-F02: name-only runtime candidates are matched against the FINAL
+    # identity neighborhood — the aliases of every YAML record in the
+    # candidate set — never against the original selector representation.
+    # With an anchor, a single unambiguous name match stays attributed
+    # (runtime-only owner evidence, G3-F06/c3); multiple matches are
+    # impostor observations reported to the qualifier, never a conflict,
+    # so alias and id selectors of one record qualify identically.
+    anchor_names = {rec.alias.lower() for rec in yaml_matches if rec.alias}
     has_anchor = bool(registry_matches or yaml_matches)
+    name_candidates = (
+        [
+            state
+            for state in observations.runtime_states
+            if (state.friendly_name or "").lower() in anchor_names
+        ]
+        if has_anchor
+        else name_candidates
+    )
+    registry_entities = {row.entity_id for row in registry_matches}
     if registry_matches:
         runtime_matches = [
             state for state in observations.runtime_states if state.entity_id in registry_entities
@@ -437,12 +454,11 @@ def _resolve(identifier: str, observations: Observations) -> Outcome:
         # yaml/registry anchor exists at all (runtime-only owners, G3-F06).
         runtime_matches = direct_runtime + name_candidates
     else:
-        # G5-F03: a YAML anchor without a registry binding. Name-matched
-        # runtime entities carry no registry-backed identity edge, so they
-        # are attributed only when UNAMBIGUOUS (one candidate); multiple
-        # name-only matches are impostor observations, never a conflict.
-        # This keeps alias and id selectors of one record invariant while
-        # preserving runtime-only owner evidence (G3-F06/c3).
+        # G5-F03/G6-F02: a YAML anchor without a registry binding. Name-
+        # matched runtime entities carry no registry-backed identity edge,
+        # so they are attributed only when UNAMBIGUOUS (one candidate);
+        # multiple name-only matches are impostor observations, never a
+        # conflict.
         runtime_matches = direct_runtime + (name_candidates if len(name_candidates) == 1 else [])
 
     # G4-F04: the disagreement check is evaluated on the PRE-filter evidence
@@ -457,6 +473,10 @@ def _resolve(identifier: str, observations: Observations) -> Outcome:
         bool(registry_entities)
         and bool(runtime_seen_entities)
         and registry_entities.isdisjoint(runtime_seen_entities)
+    ) or (
+        # G6-F02: multiple discarded name-only matches under a YAML anchor
+        # are projected as typed impostor evidence even without a registry.
+        has_anchor and not registry_matches and len(name_candidates) > 1
     )
 
     return _qualify(

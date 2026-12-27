@@ -634,6 +634,22 @@ def _walk_yaml_dir(
         if real_current in seen_dirs:
             continue
         seen_dirs.add(real_current)
+        # G6-F06: directory containment and restricted-path admission apply
+        # at EVERY traversal entry — including the explicitly configured
+        # starting directory (e.g. `automation: !include_dir_merge_list
+        # .storage`) — before any scandir enumeration opens it.
+        if _contained_real_path(state.config_root_real, real_current) is None:
+            _note_unsupported(state.unsupported, "path_escaped_or_cycle", f"{position}: {current}")
+            state.coverage_incomplete = True
+            continue
+        if _is_sensitive_source_path(state.config_root_real, real_current):
+            _note_unsupported(
+                state.unsupported,
+                "restricted_directory",
+                f"{position}: {os.path.basename(real_current) or real_current}",
+            )
+            state.coverage_incomplete = True
+            continue
         admitted: list[tuple[str, str, bool, bool]] = []
         try:
             with os.scandir(current) as it:

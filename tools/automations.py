@@ -51,6 +51,9 @@ _logger = logging.getLogger(__name__)
 
 TOOLS_VERSION = "1.0.0"
 
+# G6-F01: public output budget (bytes) for configuration-bearing projections.
+_OUTPUT_BUDGET_BYTES = 128 * 1024
+
 
 # ========================================
 # INTERNAL HELPERS
@@ -285,6 +288,9 @@ def _outcome_negative(
         "identity_status": outcome.identity_status.value,
         "coverage": _coverage_block(catalog),
         "registry_status": registry_status,
+        # G6-F05: typed source evidence travels with EVERY negative outcome,
+        # including the conflict branch that returned early before.
+        **_typed_source_gaps(catalog),
     }
     if outcome.conflicts:
         payload["identity_conflict"] = True
@@ -359,6 +365,34 @@ def _coverage_block(catalog: dict[str, Any]) -> dict[str, Any]:
         "required_missing": list(coverage.get("required_missing", [])),
         "limits_hit": list(coverage.get("limits_hit", [])),
     }
+
+
+def _outcome_core_fields(outcome: Any) -> dict[str, Any]:
+    """Canonical outcome projection shared by single and batch consumers.
+
+    G6-F03: conflict/absence qualification semantics live in ONE projector —
+    consumers add domain fields but never reimplement qualification.
+    """
+    core: dict[str, Any] = {
+        "identity_status": outcome.identity_status.value,
+        "selector_kind": outcome.selector.kind.value if outcome.selector else None,
+    }
+    if outcome.conflicts:
+        core["identity_conflict"] = True
+        core["conflicts"] = [{"kind": c.kind.value, "detail": c.detail} for c in outcome.conflicts]
+        core["candidates"] = [
+            {
+                "plane": c.plane.value,
+                "identity": c.identity,
+                "yaml_id": c.yaml_id,
+                "source_path": c.source_path,
+                "entity_id": c.entity_id,
+            }
+            for c in outcome.candidates
+        ]
+    if outcome.scope:
+        core["absence_verified_scope"] = sorted(plane.value for plane in outcome.scope)
+    return core
 
 
 def _typed_source_gaps(catalog: dict[str, Any]) -> dict[str, Any]:
@@ -441,6 +475,9 @@ _TYPED_ERROR_FIELDS = (
     "absence_verified_scope",
     "runtime",
     "dispatched",
+    "source_path",
+    "source_unsupported",
+    "required_missing",
 )
 
 
@@ -529,7 +566,25 @@ def _extract_entities_recursive(data: Any, found: set[str], _visited: set[int] |
                         if isinstance(v, str):
                             found.update(pattern.findall(v))
             elif key == "service" and isinstance(value, str):
-                found.update(re.findall(r"\b(?:script|scene)\.[a-z0-9_]+\b", value))
+                # G6-F07: only DIRECT script/scene invocations are
+                # dependencies. Management service names (script.turn_on,
+                # script.turn_off, script.reload, scene.turn_on, ...) are
+                # not entities; the actual invoked scene/script arrives via
+                # target.entity_id or its own key.
+                found.update(
+                    name
+                    for name in re.findall(r"\b(?:script|scene)\.[a-z0-9_]+\b", value)
+                    if name.split(".", 1)[1]
+                    not in {
+                        "turn_on",
+                        "turn_off",
+                        "reload",
+                        "create",
+                        "apply",
+                        "activate",
+                        "delete",
+                    }
+                )
 
             if isinstance(value, str) and ("{{" in value or "{%" in value):
                 found.update(pattern.findall(value))
@@ -618,6 +673,8 @@ def _do_search_automations(
     coverage = {
         "traversal_complete": bool(catalog["coverage"]["traversal_complete"]),
         "required_missing": list(catalog["coverage"]["required_missing"]),
+        # G6-F04: limits_hit travels with search coverage like everywhere else.
+        "limits_hit": list(catalog["coverage"].get("limits_hit", [])),
     }
     records = [entry for entry in catalog.get("items", []) if isinstance(entry.get("item"), dict)]
     results = []
@@ -626,11 +683,17 @@ def _do_search_automations(
     # G4-F09: duplicate registry bindings are a typed conflict, never
     # silent last-write-wins.
     registry_binding_conflicts: dict[str, list[str]] = {}
+    reg_status: str | None = None
+    reg_malformed = 0
     if include_entity_id and config_path:
-        entity_entries = load_registry("core.entity_registry", config_path)
-        if entity_entries:
-            entities = entity_entries.get("data", {}).get("entities", [])
-            for ent in entities:
+        # G6-F04: search qualifies entity identity through the VALIDATED
+        # registry snapshot — grammar-invalid rows are counted malformed and
+        # can never be published as resolved entity ids; the snapshot status
+        # and malformed count travel with the response.
+        reg_rows, reg_status, reg_malformed = _registry_snapshot(config_path)
+        entities = reg_rows
+        for ent in entities:
+            if True:
                 ent_eid = ent.get("entity_id", "")
                 if ent_eid.startswith("automation."):
                     ent_uid = ent.get("unique_id", "")
@@ -765,6 +828,10 @@ def _do_search_automations(
         "matched_count": len(results),
         "results": results,
         "coverage": coverage,
+        # G6-F04: registry qualification evidence for attached identities.
+        "registry_status": reg_status if include_entity_id and config_path else None,
+        "registry_malformed_rows": reg_malformed if include_entity_id and config_path else 0,
+        "source_status": catalog.get("status"),
     }
 
 
@@ -1864,6 +1931,24 @@ def _do_get_automation_usage_stats(
                 runtime_states.append(state)
     else:
         runtime_coverage = "unavailable"
+        # G6-F08: for a syntactically valid explicit entity-ID selector the
+        # direct per-entity endpoint is an admissible observation target
+        # even when the enumeration failed. The observation is fed back
+        # into the canonical qualification contract (it is evidence for the
+        # resolution, never by itself proof of ownership).
+        if automation_id.startswith("automation."):
+            try:
+                validate_entity_id(automation_id)
+                direct_state = make_ha_request(ha_url, ha_token, ha_state_url(automation_id))
+                if (
+                    direct_state.get("success")
+                    and isinstance(direct_state.get("data"), dict)
+                    and direct_state["data"].get("entity_id") == automation_id
+                ):
+                    runtime_states.append(direct_state["data"])
+                    state_inventory[automation_id] = direct_state["data"]
+            except ValueError:
+                pass
 
     catalog, outcome, registry_status, registry_malformed = _resolve_through_contract(
         automation_id, config_path, runtime_states, runtime_coverage
@@ -2418,6 +2503,7 @@ def _do_get_automation_file_location(automation_id: str, config_path: str) -> di
         "source_type": record.source_type,
         "package": record.package,
         "registry_status": registry_status,
+        "coverage": _coverage_block(catalog),
         **_typed_source_gaps(catalog),
         "line_start": line_start,
         "line_end": line_end,
@@ -3065,7 +3151,8 @@ def _do_resolve_blueprint_automation(
         # G4-F09: the non-blueprint projection is redacted under the same
         # bounded public-output contract as the code tool.
         try:
-            clean_item = redact_public_tree(clean_item)
+            # G6-F01: byte-budget enforcement is mandatory, not optional.
+            clean_item = redact_public_tree(clean_item, max_bytes=_OUTPUT_BUDGET_BYTES)
         except RedactionLimitError as exc:
             return {
                 "success": False,
@@ -3151,7 +3238,7 @@ def _do_resolve_blueprint_automation(
     # input can never flow into resolved_yaml under a non-sensitive key
     # (e.g. entity_id). One bounded redaction boundary covers both fields.
     try:
-        inputs_public = redact_public_tree(dict(user_inputs))
+        inputs_public = redact_public_tree(dict(user_inputs), max_bytes=_OUTPUT_BUDGET_BYTES)
     except RedactionLimitError as exc:
         return {
             "success": False,
@@ -3179,7 +3266,7 @@ def _do_resolve_blueprint_automation(
     # resolved template is redacted here as well, so every
     # configuration-bearing response field is bounded and sanitized.
     try:
-        resolved_public = redact_public_tree(resolved)
+        resolved_public = redact_public_tree(resolved, max_bytes=_OUTPUT_BUDGET_BYTES)
     except RedactionLimitError as exc:
         return {
             "success": False,
@@ -3198,6 +3285,7 @@ def _do_resolve_blueprint_automation(
         "source_path": blueprint_owner.source_path,
         "package": blueprint_owner.package,
         "registry_status": registry_status,
+        "coverage": _coverage_block(catalog),
         **_typed_source_gaps(catalog),
         "resolved_yaml": resolved_public,
     }

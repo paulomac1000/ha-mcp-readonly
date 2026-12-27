@@ -29,7 +29,11 @@ from tools.automation_sources import (
 from tools.automation_sources import (
     registry_snapshot as _registry_snapshot,
 )
-from tools.automations import _automation_observations, _typed_source_gaps
+from tools.automations import (
+    _automation_observations,
+    _outcome_core_fields,
+    _typed_source_gaps,
+)
 from tools.utils import (
     RedactionLimitError,
     _error_response,
@@ -671,7 +675,7 @@ async def _do_get_automation_codes_batch(config_path: str, automation_ids: str) 
             results[automation_id] = {
                 "found": False,
                 "error": f"Invalid automation identifier: {automation_id!r}",
-                "identity_status": "invalid_identifier",
+                **_outcome_core_fields(outcome),
                 "coverage": coverage,
                 **source_gaps,
             }
@@ -691,10 +695,12 @@ async def _do_get_automation_codes_batch(config_path: str, automation_ids: str) 
             results[automation_id] = {
                 "found": False,
                 "error": "Ambiguous automation identity; see conflicts",
-                "identity_conflict": True,
-                "conflicts": conflict_entries,
+                **_outcome_core_fields(outcome),
                 "coverage": coverage,
-                **source_gaps,
+                # G6-F03: the shared source-gaps fragment goes FIRST so the
+                # per-item qualified source_status below cannot be
+                # overwritten by the catalog default.
+                "source_status": source_gaps.get("source_status"),
             }
             continue
 
@@ -721,10 +727,12 @@ async def _do_get_automation_codes_batch(config_path: str, automation_ids: str) 
             results[automation_id] = {
                 "found": False,
                 "error": qualified_error,
-                "identity_status": outcome.identity_status.value,
-                "source_status": source_status,
+                **_outcome_core_fields(outcome),
                 "coverage": coverage,
-                **source_gaps,
+                # G6-F03: per-item qualification wins over catalog defaults.
+                "source_status": source_status or source_gaps.get("source_status"),
+                "source_unsupported": source_gaps.get("source_unsupported"),
+                "required_missing": source_gaps.get("required_missing"),
             }
             continue
 

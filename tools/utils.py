@@ -998,16 +998,17 @@ def redact_public_tree(
             raise RedactionLimitError("redaction depth budget exceeded")
         placeholder = _ha_tag_placeholder(value)
         if placeholder is not None:
+            _charge_bytes(placeholder)
             return placeholder
         if isinstance(value, dict):
             if id(value) in active:
+                _charge_bytes("[RECURSIVE]")
                 return "[RECURSIVE]"
             active.add(id(value))
             try:
                 out: dict[object, object] = {}
                 for key, item in value.items():
-                    if isinstance(key, str):
-                        _charge_bytes(key)
+                    _charge_bytes(key if isinstance(key, str) else str(key))
                     if _is_sensitive_key(key):
                         out[key] = "***REDACTED***"
                         _charge_bytes("***REDACTED***")
@@ -1018,6 +1019,7 @@ def redact_public_tree(
                 active.discard(id(value))
         if isinstance(value, (list, tuple)):
             if id(value) in active:
+                _charge_bytes("[RECURSIVE]")
                 return "[RECURSIVE]"
             active.add(id(value))
             try:
@@ -1029,6 +1031,7 @@ def redact_public_tree(
             _charge_bytes(redacted)
             return redacted
         if isinstance(value, (int, float, bool)) or value is None:
+            _charge_bytes(str(value))
             return value
         _charge_bytes(str(value))
         return sanitize_log_line(str(value))
