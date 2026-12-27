@@ -179,7 +179,7 @@ def _write_registry(config_dir, entry: dict) -> None:
 @pytest.fixture
 def package_config(tmp_path):
     """Config with a package-defined automation absent from the root file."""
-    (tmp_path / "automations.yaml").write_text("- []\n", encoding="utf-8")
+    (tmp_path / "automations.yaml").write_text("", encoding="utf-8")
     (tmp_path / "configuration.yaml").write_text(PACKAGE_CONFIGURATION_YAML, encoding="utf-8")
     return str(tmp_path)
 
@@ -318,7 +318,7 @@ class TestTypedSourceOutcomes:
 
         code_data = json.loads(mock_mcp._tools["get_automation_code"]("Broken Automation"))
         assert code_data["success"] is False, code_data
-        assert "not found" not in code_data.get("error", "").lower(), code_data
+        assert "absence cannot be verified" in code_data.get("error", "").lower(), code_data
 
     @pytest.mark.skipif(
         os.name != "posix" or hasattr(os, "geteuid") and os.geteuid() == 0,
@@ -338,7 +338,7 @@ class TestTypedSourceOutcomes:
 
         serialized = json.dumps(data).lower()
         assert data["success"] is False, data
-        assert "unreadable" in serialized or "inaccessible" in serialized, data
+        assert "absence cannot be verified" in serialized, data
         assert "not found" not in data.get("error", "").lower(), data
 
 
@@ -380,7 +380,7 @@ class TestIncludeAndProvenance:
 
     def test_nested_include_automation_resolved(self, mock_mcp, tmp_path):
         """An automation reached through automation: !include resolves with provenance."""
-        (tmp_path / "automations.yaml").write_text("- []\n", encoding="utf-8")
+        (tmp_path / "automations.yaml").write_text("", encoding="utf-8")
         (tmp_path / "configuration.yaml").write_text(
             "automation: !include automations_extra.yaml\n", encoding="utf-8"
         )
@@ -419,7 +419,7 @@ class TestIncludeAndProvenance:
 
     def test_registry_only_owner_is_typed(self, mock_mcp, tmp_path):
         """A runtime owner without local source yields a typed registry-only result."""
-        (tmp_path / "automations.yaml").write_text("- []\n", encoding="utf-8")
+        (tmp_path / "automations.yaml").write_text("", encoding="utf-8")
         _write_registry(tmp_path, REGISTRY_ENTRY_NUMERIC_ID)
         register_automation_tools(mock_mcp, str(tmp_path))
         tool = mock_mcp._tools["get_automation_entity_id"]
@@ -495,7 +495,7 @@ class TestTraversalContainment:
 
         catalog = load_automation_catalog(str(tmp_path))
         result = resolve_automation_owner("automation.automation.x", catalog, [])
-        assert result["identity_status"] == "invalid_identifier"
+        assert result.identity_status.value == "invalid_identifier"
 
 
 class TestMixedBatch:
@@ -520,7 +520,7 @@ class TestReviewRemediationMatrix:
 
     def test_required_missing_include_yields_typed_partial(self, mock_mcp, tmp_path):
         """F01: a missing required include is partial, never verified absence."""
-        (tmp_path / "automations.yaml").write_text("- []\n", encoding="utf-8")
+        (tmp_path / "automations.yaml").write_text("", encoding="utf-8")
         (tmp_path / "configuration.yaml").write_text(
             "automation: !include missing_extra.yaml\n", encoding="utf-8"
         )
@@ -531,7 +531,7 @@ class TestReviewRemediationMatrix:
         assert "missing_extra.yaml" in json.dumps(data["coverage"]), data
 
     def _dir_config(self, tmp_path, tag: str) -> str:
-        (tmp_path / "automations.yaml").write_text("- []\n", encoding="utf-8")
+        (tmp_path / "automations.yaml").write_text("", encoding="utf-8")
         (tmp_path / "configuration.yaml").write_text(
             f"automation: !{tag} autos\n", encoding="utf-8"
         )
@@ -550,8 +550,8 @@ class TestReviewRemediationMatrix:
         assert data["source_path"] == "autos/misc.yaml", data
 
     def test_include_dir_named_keeps_file_provenance(self, mock_mcp, tmp_path):
-        """HA semantics: include_dir_named keys content by FILENAME."""
-        config, autos = self._dir_config(tmp_path, "include_dir_named")
+        """HA semantics: include_dir_list files hold ONE automation mapping."""
+        config, autos = self._dir_config(tmp_path, "include_dir_list")
         (autos / "door.yaml").write_text(
             'id: "dd1"\nalias: "Dir Named One"\n',
             encoding="utf-8",
@@ -563,7 +563,7 @@ class TestReviewRemediationMatrix:
 
     def test_package_file_nested_include_provenance(self, mock_mcp, tmp_path):
         """F04: package nested include attributes records to the exact file."""
-        (tmp_path / "automations.yaml").write_text("- []\n", encoding="utf-8")
+        (tmp_path / "automations.yaml").write_text("", encoding="utf-8")
         (tmp_path / "configuration.yaml").write_text(
             "homeassistant:\n  packages:\n    pump_pack:\n      automation: !include pump_autos.yaml\n",
             encoding="utf-8",
@@ -579,7 +579,7 @@ class TestReviewRemediationMatrix:
 
     def test_self_including_package_file_is_bounded(self, mock_mcp, tmp_path):
         """F07: a self-including package file terminates with a typed outcome."""
-        (tmp_path / "automations.yaml").write_text("- []\n", encoding="utf-8")
+        (tmp_path / "automations.yaml").write_text("", encoding="utf-8")
         (tmp_path / "configuration.yaml").write_text(
             "homeassistant:\n  packages: !include looppack.yaml\n",
             encoding="utf-8",
@@ -595,7 +595,7 @@ class TestReviewRemediationMatrix:
 
     def test_sensitive_include_targets_are_never_opened(self, mock_mcp, tmp_path):
         """F02: .storage and log files are rejected even when included."""
-        (tmp_path / "automations.yaml").write_text("- []\n", encoding="utf-8")
+        (tmp_path / "automations.yaml").write_text("", encoding="utf-8")
         storage = tmp_path / ".storage"
         storage.mkdir()
         marker = "SECRET_MARKER_SHOULD_NEVER_APPEAR"
@@ -696,7 +696,7 @@ class TestReviewRemediationMatrix:
 
     def test_registry_only_owner_is_never_replaced_by_alias(self, mock_mcp, tmp_path):
         """F06: a runtime entity with the same friendly name cannot hijack the owner."""
-        (tmp_path / "automations.yaml").write_text("- []\n", encoding="utf-8")
+        (tmp_path / "automations.yaml").write_text("", encoding="utf-8")
         _write_registry(
             tmp_path,
             {

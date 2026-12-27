@@ -4,6 +4,7 @@ Tests for tools/automations.py
 
 import json
 import os
+import pathlib
 from unittest.mock import patch
 
 import pytest
@@ -1879,7 +1880,11 @@ class TestGetAutomationEntityId:
         """Exact alias match returns entity_id and unique_id."""
         with patch(
             "tools.automations._registry_snapshot",
-            return_value=(MOCK_AUTOMATION_REGISTRY["data"]["entities"], "ok"),
+            return_value=(
+                MOCK_AUTOMATION_REGISTRY["data"]["entities"],
+                "ok",
+                0,
+            ),
         ):
             register_automation_tools(mock_mcp, config_path)
             tool = mock_mcp._tools["get_automation_entity_id"]
@@ -1895,7 +1900,11 @@ class TestGetAutomationEntityId:
         """Match is case-insensitive."""
         with patch(
             "tools.automations._registry_snapshot",
-            return_value=(MOCK_AUTOMATION_REGISTRY["data"]["entities"], "ok"),
+            return_value=(
+                MOCK_AUTOMATION_REGISTRY["data"]["entities"],
+                "ok",
+                0,
+            ),
         ):
             register_automation_tools(mock_mcp, config_path)
             tool = mock_mcp._tools["get_automation_entity_id"]
@@ -1908,7 +1917,11 @@ class TestGetAutomationEntityId:
         """A substring that is not an exact alias is rejected, not first-matched (issue #106)."""
         with patch(
             "tools.automations._registry_snapshot",
-            return_value=(MOCK_AUTOMATION_REGISTRY["data"]["entities"], "ok"),
+            return_value=(
+                MOCK_AUTOMATION_REGISTRY["data"]["entities"],
+                "ok",
+                0,
+            ),
         ):
             register_automation_tools(mock_mcp, config_path)
             tool = mock_mcp._tools["get_automation_entity_id"]
@@ -1921,20 +1934,28 @@ class TestGetAutomationEntityId:
         """No match returns error."""
         with patch(
             "tools.automations._registry_snapshot",
-            return_value=(MOCK_AUTOMATION_REGISTRY["data"]["entities"], "ok"),
+            return_value=(
+                MOCK_AUTOMATION_REGISTRY["data"]["entities"],
+                "ok",
+                0,
+            ),
         ):
             register_automation_tools(mock_mcp, config_path)
             tool = mock_mcp._tools["get_automation_entity_id"]
             data = json.loads(await tool("Nonexistent"))
         assert data["success"] is False
-        assert "No automation found matching" in data["error"]
+        assert data.get("identity_status") == "absence_verified", data
 
     @pytest.mark.asyncio
     async def test_empty_string_returns_error(self, mock_mcp, config_path):
         """Empty identifier returns error."""
         with patch(
             "tools.automations._registry_snapshot",
-            return_value=(MOCK_AUTOMATION_REGISTRY["data"]["entities"], "ok"),
+            return_value=(
+                MOCK_AUTOMATION_REGISTRY["data"]["entities"],
+                "ok",
+                0,
+            ),
         ):
             register_automation_tools(mock_mcp, config_path)
             tool = mock_mcp._tools["get_automation_entity_id"]
@@ -2452,12 +2473,15 @@ class TestChooseBranchesAndEdgeCases:
 
     def test_search_automations_deep_inside_choose(self):
         """Deep search finds terms within choose branches."""
-        choose_data = yaml.safe_load(CHOOSE_BRANCHES_YAML)
+        import yaml as _yaml
 
-        with patch("tools.automations._load_automations", return_value=choose_data):
-            register_automation_tools(self.mock_mcp, self.config_path)
-            tool = self.mock_mcp._tools["search_automations"]
-            data = json.loads(tool(search_term="notify.mobile", deep=True))
+        choose_data = _yaml.safe_load(CHOOSE_BRANCHES_YAML)
+        (pathlib.Path(self.config_path) / "automations.yaml").write_text(
+            _yaml.safe_dump(choose_data), encoding="utf-8"
+        )
+        register_automation_tools(self.mock_mcp, self.config_path)
+        tool = self.mock_mcp._tools["search_automations"]
+        data = json.loads(tool(search_term="notify.mobile", deep=True))
 
         assert data["success"] is True
         assert data["matched_count"] == 1

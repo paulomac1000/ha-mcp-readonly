@@ -29,9 +29,10 @@ from datetime import datetime
 from email.message import Message
 from pathlib import Path
 from typing import Any, cast
-from urllib.parse import urlparse
+from urllib.parse import urlencode, urlparse
 
 import requests
+import yaml
 
 logger = logging.getLogger(__name__)
 
@@ -844,6 +845,188 @@ def sanitize_response_data(data: object) -> object:
 # =============================================================================
 # HISTORY URL BUILDER
 # =============================================================================
+
+
+_HA_ENTITY_ID_RE = re.compile(
+    r"^(?!.+__)(?!_)[0-9a-z_]+(?<!_)\.(?!_)[0-9a-z_]+(?<!_)\Z",
+    re.ASCII,
+)
+_HA_MAX_ENTITY_ID_LENGTH = 255
+
+# HA REST API path timestamps: ISO-8601 with T or space separator, optional
+# fractional seconds and optional UTC offset (``datetime.isoformat()`` output
+# and trailing ``Z``). Every character is URL-path-safe per RFC 3986, so HA
+# receives the raw segment (repo convention: never quote() API paths).
+_HA_PATH_TIMESTAMP_RE = re.compile(
+    r"^[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9]{2}:[0-9]{2}:[0-9]{2}"
+    r"(?:\.[0-9]+)?(?:[+-][0-9]{2}:[0-9]{2}|[Zz])?$",
+    re.ASCII,
+)
+
+
+def validate_entity_id(value: object) -> str:
+    """Validate one entity id against the Home Assistant wire grammar.
+
+    ASCII-digit variant of ``core.VALID_ENTITY_ID`` plus a 255-character
+    bound (recorder schema). No trimming, decoding, lowercasing or str()
+    coercion: caller and registry data are untrusted. Raises ValueError on
+    any non-conforming input; returns the input unchanged on success.
+    """
+    if not isinstance(value, str):
+        raise ValueError("entity id must be a string")
+    if len(value) > _HA_MAX_ENTITY_ID_LENGTH:
+        raise ValueError("entity id exceeds 255 characters")
+    if _HA_ENTITY_ID_RE.match(value) is None:
+        raise ValueError(f"invalid entity id: {value!r}")
+    return value
+
+
+def _validated_path_timestamp(value: object) -> str:
+    """Validate one API path timestamp segment; returns it unchanged.
+
+    Accepts only ISO-8601 shapes HA writes and accepts (``T``/space
+    separator, optional fractional seconds, optional ``+HH:MM``/``Z``
+    offset). Anything else — including path escapes or query characters —
+    raises ValueError before any dispatch.
+    """
+    if not isinstance(value, str):
+        raise ValueError("path timestamp must be a string")
+    if _HA_PATH_TIMESTAMP_RE.match(value) is None:
+        raise ValueError(f"invalid api path timestamp: {value!r}")
+    return value
+
+
+def ha_state_url(entity_id: str) -> str:
+    """Validated ``/api/states/<id>`` path; raises before any dispatch."""
+    return f"/api/states/{validate_entity_id(entity_id)}"
+
+
+def ha_logbook_url(start_time: str, entity_id: str, end_time: str) -> str:
+    """Validated logbook path with entity and window as query args.
+
+    The window MUST carry an explicit ``end_time``: HA otherwise caps the
+    query at ``start_time + 1 day`` and silently drops older triggers. The
+    path timestamp is grammar-validated and inserted raw (no URL-encoding).
+    """
+    validate_entity_id(entity_id)
+    _validated_path_timestamp(start_time)
+    query = urlencode(
+        {"entity": entity_id, "end_time": end_time},
+        safe="",
+    )
+    return f"/api/logbook/{start_time}?{query}"
+
+
+def ha_history_url(start_time: str, entity_ids: list[str], minimal: bool) -> str:
+    """Validated history path; every id in the list is grammar-checked."""
+    validated = [validate_entity_id(e) for e in entity_ids]
+    _validated_path_timestamp(start_time)
+    query = urlencode(
+        {
+            "filter_entity_id": ",".join(validated),
+            "minimal_response": "true" if minimal else "false",
+        }
+    )
+    return f"/api/history/period/{start_time}?{query}"
+
+
+_REDACT_SUBSTRINGS = (
+    "password",
+    "passwd",
+    "pwd",
+    "token",
+    "secret",
+    "api_key",
+    "apikey",
+    "api-key",
+    "private_key",
+    "credential",
+    "auth",
+    "cookie",
+    "session",
+)
+
+
+class RedactionLimitError(RuntimeError):
+    """Raised when redaction exceeds its structural work budget."""
+
+
+def redact_public_tree(
+    obj: object,
+    max_depth: int = 64,
+    max_nodes: int = 20_000,
+) -> Any:
+    """Bounded, cycle-safe redaction of a structure BEFORE serialization.
+
+    Values under credential-like keys are replaced wholesale; other strings
+    pass through the log-line pattern sanitizer; HA tags (``!secret x``)
+    become inert placeholders that keep the tag but drop the operand.
+    """
+    counters = {"nodes": 0}
+    active: set[int] = set()
+
+    def _is_sensitive_key(key: object) -> bool:
+        if not isinstance(key, str):
+            return False
+        lowered = key.lower()
+        return any(marker in lowered for marker in _REDACT_SUBSTRINGS)
+
+    def _ha_tag_placeholder(node: object) -> str | None:
+        tag = getattr(node, "tag", None)
+        if isinstance(node, str) and tag:
+            return f"[!{tag.lstrip('!')} unresolved]"
+        return None
+
+    def walk(value: object, depth: int = 0) -> object:
+        counters["nodes"] += 1
+        if counters["nodes"] > max_nodes:
+            raise RedactionLimitError("redaction node budget exceeded")
+        if depth > max_depth:
+            raise RedactionLimitError("redaction depth budget exceeded")
+        placeholder = _ha_tag_placeholder(value)
+        if placeholder is not None:
+            return placeholder
+        if isinstance(value, dict):
+            if id(value) in active:
+                return "[RECURSIVE]"
+            active.add(id(value))
+            try:
+                out: dict[object, object] = {}
+                for key, item in value.items():
+                    if _is_sensitive_key(key):
+                        out[key] = "***REDACTED***"
+                    else:
+                        out[key] = walk(item, depth + 1)
+                return out
+            finally:
+                active.discard(id(value))
+        if isinstance(value, (list, tuple)):
+            if id(value) in active:
+                return "[RECURSIVE]"
+            active.add(id(value))
+            try:
+                return [walk(item, depth + 1) for item in value]
+            finally:
+                active.discard(id(value))
+        if isinstance(value, str):
+            redacted: str = sanitize_log_line(value)
+            return redacted
+        if isinstance(value, (int, float, bool)) or value is None:
+            return value
+        return sanitize_log_line(str(value))
+
+    return walk(obj)
+
+
+def safe_yaml_dump(data: object, max_bytes: int = 128 * 1024) -> str:
+    """Redact, then serialize to YAML; refuse to emit oversized output."""
+    projection = redact_public_tree(data)
+    rendered: str = yaml.safe_dump(
+        projection, allow_unicode=True, default_flow_style=False, sort_keys=False
+    )
+    if len(rendered.encode("utf-8")) > max_bytes:
+        raise RedactionLimitError("rendered yaml exceeds the public output budget")
+    return rendered
 
 
 def _build_history_url(

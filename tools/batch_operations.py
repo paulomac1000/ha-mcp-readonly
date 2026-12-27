@@ -21,21 +21,23 @@ from typing import Any
 
 import yaml
 
+from tools.automation_resolution import resolve as _contract_resolve
 from tools.automation_sources import (
     SOURCE_ERROR_STATUSES,
-    get_catalog_item,
     load_automation_catalog,
-    resolve_automation_owner,
 )
 from tools.automation_sources import (
     registry_snapshot as _registry_snapshot,
 )
+from tools.automations import _automation_observations
 from tools.utils import (
+    RedactionLimitError,
     _error_response,
     _success_response,
     get_registry_entities,
     load_registry,
     make_ha_request,
+    safe_yaml_dump,
     sanitize_response_data,
 )
 from tools.yaml_utils import load_yaml_file
@@ -607,24 +609,11 @@ async def _do_bulk_search_entities(
 
 async def _do_get_automation_codes_batch(config_path: str, automation_ids: str) -> str:
     """
-    BATCH - Get YAML code for multiple automations in one call.
+    BATCH - Get redacted YAML code for multiple automations in one call.
 
-    Loads the automation source catalog once and returns the code (without
-    the 'id' field) for each requested automation, with per-item source
-    provenance. Much more efficient than calling get_automation_code N times
-    in sequence.
-
-    Args:
-        config_path: Path to HA config directory
-        automation_ids: Comma-separated list of automation aliases or IDs
-
-    Returns:
-        JSON with results keyed by each input automation_id, plus summary and errors
-
-    Example:
-        automation_ids="Motion Light Kitchen,Powiadomienie o kodzie IR"
-
-    Token savings: ~70% vs N individual get_automation_code calls
+    Each selector is qualified through the central resolution contract;
+    per-item outcomes carry their own identity status and coverage so
+    incomplete discovery is never reported as a plain not-found.
     """
     start_time = time.time()
 
@@ -638,40 +627,58 @@ async def _do_get_automation_codes_batch(config_path: str, automation_ids: str) 
 
     catalog = load_automation_catalog(config_path)
     if catalog["status"] in SOURCE_ERROR_STATUSES:
-        # Keep the error field a plain string (existing contract) and expose
-        # machine-readable source status additively (issue #106 finding F11).
-        return json.dumps(
-            sanitize_response_data(
-                {
-                    "success": False,
-                    "error": f"Automation sources are {catalog['status']}",
-                    "source_status": catalog["status"],
-                    "unsupported_sources": catalog["unsupported"],
-                    "coverage": {
-                        "traversal_complete": bool(catalog["coverage"]["traversal_complete"]),
-                        "required_missing": list(catalog["coverage"]["required_missing"]),
-                        "limits_hit": list(catalog["coverage"]["limits_hit"]),
-                    },
-                }
-            ),
-            indent=2,
-            ensure_ascii=False,
-        )
+        # F11: keep the error field a plain string; typed status additively.
+        envelope = {
+            "success": False,
+            "error": f"Automation sources are {catalog['status']}; results cannot be qualified",
+            "source_status": catalog["status"],
+            "unsupported_sources": catalog["unsupported"],
+            "coverage": {
+                "traversal_complete": bool(catalog["coverage"]["traversal_complete"]),
+                "required_missing": list(catalog["coverage"]["required_missing"]),
+            },
+        }
+        return json.dumps(sanitize_response_data(envelope), indent=2, ensure_ascii=False)
+    registry_rows, registry_status, registry_malformed = _registry_snapshot(config_path)
+    observations = _automation_observations(
+        catalog,
+        registry_rows,
+        registry_status,
+        registry_malformed,
+        None,
+        "not_queried",
+    )
 
-    registry_entities, registry_status = _registry_snapshot(config_path)
-    results = {}
-    errors = []
+    coverage = {
+        "traversal_complete": bool(catalog["coverage"]["traversal_complete"]),
+        "required_missing": list(catalog["coverage"]["required_missing"]),
+    }
+
+    results: dict[str, dict[str, Any]] = {}
+    errors: list[dict[str, Any]] = []
     found_count = 0
 
     for automation_id in ids:
-        resolution = resolve_automation_owner(automation_id, catalog, registry_entities)
-        if resolution["identity_status"] == "conflict":
-            conflicts = resolution.get("conflicts", [])
+        outcome = _contract_resolve(automation_id, observations)
+
+        if outcome.identity_status.value == "invalid_identifier":
+            errors.append({"automation_id": automation_id, "error": "invalid identifier"})
+            results[automation_id] = {
+                "found": False,
+                "error": f"Invalid automation identifier: {automation_id!r}",
+                "identity_status": "invalid_identifier",
+            }
+            continue
+
+        if outcome.conflicts:
+            conflict_entries: list[dict[str, str]] = [
+                {"kind": c.kind.value, "detail": c.detail} for c in outcome.conflicts
+            ]
             errors.append(
                 {
                     "automation_id": automation_id,
                     "error": "identity conflict",
-                    "conflicts": conflicts,
+                    "conflicts": conflict_entries,
                 }
             )
             results[automation_id] = {
@@ -681,45 +688,57 @@ async def _do_get_automation_codes_batch(config_path: str, automation_ids: str) 
             }
             continue
 
-        item: dict[str, Any] | None = None
-        owner: dict[str, Any] = {}
-        if resolution["identity_status"] == "resolved" and resolution["owner"]:
-            owner = resolution["owner"]
-            item = get_catalog_item(catalog, owner)
+        item = outcome.record.item if outcome.record else None
+        owner = outcome.record
 
-        if not item:
-            if owner.get("source_path") is None and owner.get("entity_id"):
-                errors.append({"automation_id": automation_id, "error": "no local source"})
-                results[automation_id] = {
-                    "found": False,
-                    "error": "Registry-only owner; no accessible local source",
-                    "owner": owner,
-                }
+        if not item or not outcome.claims.can_claim_source_available:
+            if outcome.identity_status.value == "absence_unverified":
+                qualified_error = (
+                    "Automation not found; absence cannot be verified because "
+                    "discovery was incomplete"
+                )
+                catalog_status = str(catalog.get("status", "ok"))
+                source_status = (
+                    catalog_status if catalog_status in SOURCE_ERROR_STATUSES else "partial"
+                )
+            elif owner is None and outcome.entity_id:
+                qualified_error = "Registry-only owner; no accessible local source record"
+                source_status = None
             else:
-                errors.append({"automation_id": automation_id, "error": "not found"})
-                results[automation_id] = {
-                    "found": False,
-                    "error": "Automation not found",
-                }
-        else:
-            clean_item = item.copy()
-            auto_id_value = clean_item.pop("id", None)
-            code = yaml.dump(
-                clean_item,
-                allow_unicode=True,
-                default_flow_style=False,
-                sort_keys=False,
-            )
+                qualified_error = "Automation not found"
+                source_status = None
+            errors.append({"automation_id": automation_id, "error": "not found"})
+            results[automation_id] = {
+                "found": False,
+                "error": qualified_error,
+                "identity_status": outcome.identity_status.value,
+                "source_status": source_status,
+            }
+            continue
+
+        clean_item = dict(item)
+        auto_id_value = clean_item.pop("id", None)
+        try:
+            code = safe_yaml_dump(clean_item)
+        except RedactionLimitError as exc:
+            errors.append({"automation_id": automation_id, "error": f"output budget: {exc}"})
             results[automation_id] = {
                 "found": True,
-                "alias": item.get("alias"),
-                "automation_id": auto_id_value,
-                "code": code,
-                "source_type": owner.get("source_type"),
-                "source_path": owner.get("source_path"),
-                "package": owner.get("package"),
+                "error": f"Record exceeds the public output budget: {exc}",
+                "identity_status": outcome.identity_status.value,
             }
-            found_count += 1
+            continue
+        results[automation_id] = {
+            "found": True,
+            "alias": clean_item.get("alias"),
+            "automation_id": auto_id_value,
+            "code": code,
+            "identity_status": outcome.identity_status.value,
+            "source_type": owner.source_type if owner else None,
+            "source_path": owner.source_path if owner else None,
+            "package": owner.package if owner else None,
+        }
+        found_count += 1
 
     execution_time = (time.time() - start_time) * 1000
 
@@ -731,10 +750,7 @@ async def _do_get_automation_codes_batch(config_path: str, automation_ids: str) 
             "results": results,
             "errors": errors,
             "registry_status": registry_status,
-            "coverage": {
-                "traversal_complete": bool(catalog["coverage"]["traversal_complete"]),
-                "required_missing": list(catalog["coverage"]["required_missing"]),
-            },
+            "coverage": coverage,
             "metadata": {
                 "execution_time_ms": round(execution_time, 2),
                 "token_savings_vs_individual": f"~{min(70, 40 + len(ids) * 10)}%",
