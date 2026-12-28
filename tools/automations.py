@@ -789,13 +789,14 @@ def _do_search_automations(
                 res["code_truncated"] = True
 
         if include_entity_id and search_observations is not None:
-            # G12-F02/G14-F01: qualify with the record's OWN identity and
-            # attach the outcome only when it binds back to THIS row — the
-            # resolved record must match source path, yaml id AND alias. An
-            # alias that happens to look like an entity id (or any selector
-            # resolving a sibling row in the same file) stays unbound.
-            real_alias = item.get("alias")
-            selector_value = str(auto_id) if auto_id else (str(real_alias) if real_alias else "")
+            # G12-F02/G14-F01/G16-F02: qualify with the record's OWN identity
+            # and attach the outcome only when it binds back to THIS row —
+            # the resolved record must match source path, yaml id AND alias.
+            # An unbound row NEVER inherits the sibling's positive resolution
+            # (identity_status is not projected from the foreign outcome).
+            # G16-F03: empty/missing alias normalizes to None on both sides.
+            real_alias = str(item.get("alias")) if item.get("alias") else None
+            selector_value = str(auto_id) if auto_id else (real_alias or "")
             if selector_value:
                 item_outcome = _contract_resolve(selector_value, search_observations)
                 out_record = item_outcome.record
@@ -803,10 +804,17 @@ def _do_search_automations(
                     out_record is not None
                     and out_record.source_path == entry.get("source_path")
                     and out_record.yaml_id == (str(auto_id) or None)
-                    and (real_alias is None or out_record.alias == str(real_alias))
+                    and (real_alias is None or out_record.alias == real_alias)
                 )
-                res.update(_outcome_core_fields(item_outcome))
-                res["entity_id"] = item_outcome.entity_id if bound_to_row else None
+                if bound_to_row:
+                    res.update(_outcome_core_fields(item_outcome))
+                    res["entity_id"] = item_outcome.entity_id
+                else:
+                    res["entity_id"] = None
+                    res["identity_status"] = None
+                    res["identity_note"] = (
+                        "selector resolved a different record; identity not attributed to this row"
+                    )
             else:
                 res["entity_id"] = None
 
@@ -3295,6 +3303,19 @@ def _do_resolve_blueprint_automation(
     # typed conflict and never silently resolved by last-wins.
     conflicting_input_names: list[str] = []
 
+    def _public_input_name(name: Any) -> str:
+        """G16-F01: collapse a declaration name to its public text NOW.
+
+        HA-tagged names become inert placeholders at collection time — the
+        redactor recognizes tags by their ``.tag`` attribute, which plain
+        ``str()`` loses, so tag operands would otherwise survive into
+        diagnostics.
+        """
+        tag = getattr(name, "tag", None)
+        if tag is not None:
+            return f"[!{str(tag).lstrip('!')} unresolved]"
+        return str(name)
+
     def _collect_input_declarations(
         decls: dict[str, Any],
         section: str | None,
@@ -3312,12 +3333,13 @@ def _do_resolve_blueprint_automation(
         competing section.
         """
         for decl_name, decl in decls.items():
-            flat_name = f"{section}.{decl_name}" if section else str(decl_name)
+            public_name = _public_input_name(decl_name)
+            flat_name = f"{section}.{public_name}" if section else public_name
             if isinstance(decl, dict) and isinstance(decl.get("input"), dict):
                 if section is not None:
                     unsupported.append(f"{flat_name} (nested section)")
                     continue
-                _collect_input_declarations(decl["input"], str(decl_name), acc, unsupported)
+                _collect_input_declarations(decl["input"], public_name, acc, unsupported)
                 continue
             if not isinstance(decl, dict):
                 # G12-F04: malformed declarations still ENTER the grouping —
@@ -3325,9 +3347,9 @@ def _do_resolve_blueprint_automation(
                 # the same name must produce a conflict, not a silently
                 # applied valid default.
                 unsupported.append(f"{flat_name} (non-mapping declaration)")
-                acc.append((str(decl_name), decl, section))
+                acc.append((public_name, decl, section))
                 continue
-            acc.append((str(decl_name), decl, section))
+            acc.append((public_name, decl, section))
 
     input_decl_entries: list[tuple[str, Any, str | None]] = []
     _collect_input_declarations(
@@ -3361,14 +3383,6 @@ def _do_resolve_blueprint_automation(
             unsupported_input_forms.append(f"{decl_name} (non-mapping declaration)")
             continue
     effective_inputs = {**defaults_applied, **dict(user_inputs)}
-    inputs_source = {
-        # G12-F05: declaration names are source-derived — sanitized before
-        # they cross the public boundary as diagnostic keys.
-        sanitize_log_line(name) or name: (
-            "explicit_user" if name in user_inputs else "blueprint_default"
-        )
-        for name in effective_inputs
-    }
 
     # G5-F01: redact user_inputs BEFORE substitution so a credential-bearing
     # input can never flow into resolved_yaml under a non-sensitive key
@@ -3461,13 +3475,31 @@ def _do_resolve_blueprint_automation(
     # payload (inputs + resolved output + DIAGNOSTICS — all source-derived)
     # before the response is assembled; diagnostics pass the same tag-aware
     # bounded projection charged to the shared counter.
+    # G16-F04: inputs_source VALUES are fixed provenance labels, not input
+    # data — only the KEYS cross the sanitizer (tag placeholder + log
+    # sanitizer + collision suffixes), values stay intact.
+    inputs_source_public: dict[str, str] = {}
+    for raw_name in effective_inputs:
+        label = "explicit_user" if raw_name in user_inputs else "blueprint_default"
+        tag = getattr(raw_name, "tag", None)
+        if tag is not None:
+            key_public = f"[!{str(tag).lstrip('!')} unresolved]"
+        elif isinstance(raw_name, str):
+            key_public = sanitize_log_line(raw_name) or raw_name
+        else:
+            key_public = str(raw_name)
+        base_name = key_public
+        suffix = 2
+        while key_public in inputs_source_public:
+            key_public = f"{base_name}#{suffix}"
+            suffix += 1
+        inputs_source_public[key_public] = label
     try:
         diagnostics_public = redact_public_tree(
             {
                 "unresolved_inputs": sorted(set(unresolved_inputs)),
                 "conflicting_input_names": sorted(set(conflicting_input_names)),
                 "declared_inputs_unused": sorted(declared_inputs_unused),
-                "inputs_source": inputs_source,
             },
             max_bytes=_OUTPUT_BUDGET_BYTES,
             byte_state=shared_bytes,
@@ -3484,6 +3516,7 @@ def _do_resolve_blueprint_automation(
                 "user_inputs": inputs_public,
                 "resolved_yaml": resolved_public,
                 "diagnostics": diagnostics_public,
+                "inputs_source": inputs_source_public,
             }
         ).encode("utf-8")
     )
@@ -3503,7 +3536,7 @@ def _do_resolve_blueprint_automation(
         "is_blueprint": True,
         "blueprint_path": blueprint_path,
         "user_inputs": inputs_public,
-        "inputs_source": diagnostics_public.get("inputs_source"),
+        "inputs_source": inputs_source_public,
         "resolution_status": resolution_status,
         "unresolved_inputs": diagnostics_public.get("unresolved_inputs"),
         "conflicting_input_names": diagnostics_public.get("conflicting_input_names"),
