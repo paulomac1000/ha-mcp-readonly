@@ -638,3 +638,33 @@ class TestPackageIncludeFamilies:
         assert any("package_not_a_mapping" in str(u) for u in catalog["unsupported"]), catalog[
             "unsupported"
         ]
+
+
+class TestAggregateConstructionBudget:
+    """§5: the constructed-entry budget is DISCOVERY-WIDE, not per record."""
+
+    def _fixture(self, tmp_path):
+        (tmp_path / "configuration.yaml").write_text(
+            "automation: !include automations.yaml\n", encoding="utf-8"
+        )
+        recs = []
+        for i in range(6):
+            pad = ", ".join(f"k{j}: 1" for j in range(30))
+            recs.append(
+                f"- id: 'r{i}'\n  alias: 'R{i}'\n  trigger: []\n  action: []\n  data: {{{pad}}}\n"
+            )
+        (tmp_path / "automations.yaml").write_text("".join(recs), encoding="utf-8")
+
+    def test_aggregate_bound_trips_and_types_incomplete(self, tmp_path, monkeypatch):
+        import tools.automation_sources as src
+
+        self._fixture(tmp_path)
+        monkeypatch.setattr(src, "MAX_CONSTRUCT_ENTRIES", 100)
+        catalog = src.load_automation_catalog(str(tmp_path))
+        assert catalog["coverage"]["traversal_complete"] is False
+        assert any(
+            "max_construct_entries" in str(hit) for hit in catalog["coverage"]["limits_hit"]
+        ), catalog["coverage"]["limits_hit"]
+        assert any("exceeds 100 constructed entries" in str(u) for u in catalog["unsupported"]), (
+            catalog["unsupported"]
+        )

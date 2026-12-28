@@ -97,6 +97,20 @@ class DiscoveryBudget:
     entries_visited: int = 0
     include_edges: int = 0
     constructed_entries: int = 0
+
+    def charge_constructed(self, n: int) -> bool:
+        """Charge n constructed entries DISCOVERY-WIDE (aggregate bound).
+
+        Returns False when the cumulative constructed-entry budget is
+        exceeded — the caller must treat the whole catalog as typed
+        unsupported/incomplete rather than admitting a partial record.
+        """
+        self.constructed_entries += n
+        if self.constructed_entries > MAX_CONSTRUCT_ENTRIES:
+            self.limits_hit.append(f"max_construct_entries({MAX_CONSTRUCT_ENTRIES})")
+            return False
+        return True
+
     limits_hit: list[str] = field(default_factory=list)
 
     def charge_attempt(self) -> bool:
@@ -445,6 +459,7 @@ def _construct_with_loader(
     _depth: int = 0,
     _active: set[int] | None = None,
     _entries: list[int] | None = None,
+    budget: DiscoveryBudget | None = None,
 ) -> Any:
     """Bounded construction from a composed node snapshot.
 
@@ -456,13 +471,28 @@ def _construct_with_loader(
     """
     if _entries is None:
         _entries = [0]
+
+    from collections.abc import Callable
+
+    def _charge_local(n: int) -> bool:
+        _entries[0] += n
+        if _entries[0] > MAX_CONSTRUCT_ENTRIES:
+            _entries[0] = MAX_CONSTRUCT_ENTRIES + 1
+            return False
+        return True
+
+    charge: Callable[[int], bool] = (
+        (lambda n: budget.charge_constructed(n))
+        if budget is not None
+        else (lambda n: _charge_local(n))
+    )
+
     if _active is None:
         _active = set()
     if _depth > MAX_YAML_DEPTH:
         raise yaml.YAMLError(f"yaml document nesting exceeds {MAX_YAML_DEPTH} levels")
     if isinstance(node, yaml.ScalarNode):
-        _entries[0] += 1
-        if _entries[0] > MAX_CONSTRUCT_ENTRIES:
+        if not charge(1):
             raise yaml.YAMLError(
                 f"yaml document exceeds {MAX_CONSTRUCT_ENTRIES} constructed entries"
             )
@@ -475,8 +505,7 @@ def _construct_with_loader(
         except Exception as exc:
             raise yaml.YAMLError(str(exc)) from exc
     if isinstance(node, yaml.SequenceNode):
-        _entries[0] += len(node.value)
-        if _entries[0] > MAX_CONSTRUCT_ENTRIES:
+        if not charge(len(node.value)):
             raise yaml.YAMLError(
                 f"yaml document exceeds {MAX_CONSTRUCT_ENTRIES} constructed entries"
             )
@@ -487,18 +516,19 @@ def _construct_with_loader(
             _active.add(id(child))
             try:
                 items.append(
-                    _construct_with_loader(loader, child, spans, _depth + 1, _active, _entries)
+                    _construct_with_loader(
+                        loader, child, spans, _depth + 1, _active, _entries, budget
+                    )
                 )
             finally:
                 _active.discard(id(child))
         return items
     if isinstance(node, yaml.MappingNode):
-        result: dict[Any, Any] = {}
-        _entries[0] += len(node.value)
-        if _entries[0] > MAX_CONSTRUCT_ENTRIES:
+        if not charge(len(node.value)):
             raise yaml.YAMLError(
                 f"yaml document exceeds {MAX_CONSTRUCT_ENTRIES} constructed entries"
             )
+        result: dict[Any, Any] = {}
         start = node.start_mark.line + 1
         end = node.end_mark.line
         if node.end_mark.column > 0:
@@ -525,7 +555,7 @@ def _construct_with_loader(
             _active.add(id(value_node))
             try:
                 result[key] = _construct_with_loader(
-                    loader, value_node, spans, _depth + 1, _active, _entries
+                    loader, value_node, spans, _depth + 1, _active, _entries, budget
                 )
             finally:
                 _active.discard(id(value_node))
@@ -881,7 +911,11 @@ def _emit_record(
     """Construct one bounded record and append it to the state's output."""
     item_spans: dict[int, tuple[int, int]] = {}
     try:
-        item = _construct_with_loader(_record_loader(doc), mapping_node, item_spans)
+        # §5: construction charges the DISCOVERY-WIDE aggregate counter —
+        # each record no longer gets a fresh per-call allowance.
+        item = _construct_with_loader(
+            _record_loader(doc), mapping_node, item_spans, budget=state.budget
+        )
     except yaml.YAMLError as exc:
         _note_unsupported(state.unsupported, "malformed_record", f"{doc.rel_path}: {exc}")
         state.coverage_incomplete = True
