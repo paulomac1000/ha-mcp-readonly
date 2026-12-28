@@ -43,6 +43,7 @@ from tools.utils import (
     make_ha_request,
     redact_public_tree,
     safe_yaml_dump,
+    sanitize_log_line,
     sanitize_response_data,
     validate_entity_id,
 )
@@ -3486,7 +3487,11 @@ def _do_resolve_blueprint_automation(
     effective_inputs_sorted = sorted(effective_inputs, key=lambda n: (str(n), n in user_inputs))
     for raw_name in effective_inputs_sorted:
         label = "explicit_user" if raw_name in user_inputs else "blueprint_default"
-        key_public = _public_input_name(raw_name)
+        # Post-release reconciliation: the canonical KEY sanitizer
+        # (sanitize_log_line) applies to provenance keys too — a
+        # credential-shaped declaration name (e.g. `password=SYN`) must not
+        # carry its operand across the public boundary as a diagnostic key.
+        key_public = sanitize_log_line(_public_input_name(raw_name)) or raw_name
         base_name = key_public
         suffix = 2
         while key_public in inputs_source_public:

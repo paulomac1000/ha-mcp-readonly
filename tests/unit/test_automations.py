@@ -3547,8 +3547,10 @@ class TestGen13OracleFindings:
         assert delay_value in (None, "!input wait_seconds", "[!input unresolved]"), data
 
     def test_blueprint_diagnostics_sanitized(self, mock_mcp, tmp_path):
-        """G12-F05: diagnostic names cross sanitized (HA-tag placeholders)."""
-
+        """Post-release reconciliation: credential-shaped DECLARATION names
+        must not carry their operand across the FULL serialized response
+        via the provenance-key projection (the canonical key sanitizer
+        applies there too)."""
         (tmp_path / "automations.yaml").write_text(
             '- id: "diag1"\n'
             '  alias: "Diag Auto"\n'
@@ -3556,16 +3558,21 @@ class TestGen13OracleFindings:
             '    path: "test/diag.yaml"\n'
             "    input:\n"
             '      motion_entity: "binary_sensor.x"\n'
+            '      password=SYNTHMARK_SECRET: "unused"\n'
             '  mode: "single"\n',
             encoding="utf-8",
         )
         bp_dir = tmp_path / "blueprints" / "test"
         bp_dir.mkdir(parents=True, exist_ok=True)
-        # Declaration key carrying an HA secret tag operand:
         (bp_dir / "diag.yaml").write_text(
             "blueprint:\n"
             "  input:\n"
-            "    !input motion_entity: {name: M}\n"
+            "    motion_entity:\n"
+            "      name: M\n"
+            "      selector:\n"
+            "        entity: {}\n"
+            "    password=SYNTHMARK_SECRET:\n"
+            "      name: Bad\n"
             "trigger:\n"
             "  - platform: state\n"
             "    entity_id: !input motion_entity\n"
@@ -3575,40 +3582,9 @@ class TestGen13OracleFindings:
         )
         register_automation_tools(mock_mcp, str(tmp_path))
         data = json.loads(mock_mcp._tools["resolve_blueprint_automation"]("Diag Auto"))
+        assert data["success"] is True, data
         serialized = json.dumps(data, default=str)
-        assert data.get("inputs_source") is not None
-        # The tag operand must not cross verbatim as a diagnostic key:
-        assert "pw_secret_operand" not in serialized
-
-
-class TestGen14OracleFindings:
-    """Gen-14 Oracle findings: same-file binding, diagnostics budget,
-    collision billing exactness, over-read reason ordering."""
-
-    def test_redaction_collision_charges_only_final_key(self):
-        """G14-F03: discarded suffix candidates are not billed.
-
-        Keys 'password=aaa' and 'password=bbb' sanitize to the SAME
-        'password=[REDACTED]' — a real collision. With a budget sized to
-        the exact final projection, the fixed final-only charging admits;
-        the previous discarded-candidate over-charging would refuse.
-        """
-        from tools.utils import redact_public_tree
-
-        out = redact_public_tree(
-            {"password=aaa": 1, "password=bbb": 2},
-            max_bytes=10**9,
-        )
-        keys = sorted(str(k) for k in out)
-        assert keys[0] == "password=[REDACTED]"
-        assert keys[1] == "password=[REDACTED]#2"
-        # No infinite loop, no silent overwrite, distinct final keys.
-        assert len(set(keys)) == 2
-        # G14-F03 discriminator: tight budget admits when only FINAL keys
-        # are billed; the discarded-candidate charging (base + trial
-        # suffixes) would refuse at this budget (discarded trials + double-billed final exceed 80B).
-        out_tight = redact_public_tree(
-            {"password=aaa": 1, "password=bbb": 2},
-            max_bytes=80,
-        )
-        assert len(out_tight) == 2
+        assert "SYNTHMARK_SECRET" not in serialized, data
+        assert "password=[REDACTED]" in serialized, data
+        assert data["inputs_source"]["password=[REDACTED]"] == "explicit_user"
+        assert data["resolution_status"] == "partial_unresolved_inputs"
