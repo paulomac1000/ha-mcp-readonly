@@ -3205,3 +3205,121 @@ class TestGen9DependencyHistoryEvidence:
         assert data["success"] is True, data
         assert data["state_changes"] == []
         assert data["state_changes_evidence"] == "history_unavailable"
+
+
+class TestGen10BlueprintInputSections:
+    """§4A: HA 2024.6+ input SECTIONS resolve defaults like flat inputs."""
+
+    BP_SECTION = (
+        "blueprint:\n"
+        "  input:\n"
+        "    motion_entity:\n"
+        "      name: Motion\n"
+        "      selector:\n"
+        "        entity: {}\n"
+        "    timing:\n"
+        "      name: Timing\n"
+        "      input:\n"
+        "        wait_seconds:\n"
+        "          default: 60\n"
+        "          selector:\n"
+        "            number:\n"
+        "              min: 0\n"
+        "trigger:\n"
+        "  - platform: state\n"
+        "    entity_id: !input motion_entity\n"
+        "action:\n"
+        "  - delay: !input wait_seconds\n"
+    )
+
+    def _setup(self, mock_mcp, tmp_path, instance_input):
+        (tmp_path / "automations.yaml").write_text(
+            '- id: "bps1"\n'
+            '  alias: "Bp Sec"\n'
+            "  use_blueprint:\n"
+            '    path: "test/section.yaml"\n'
+            f"    input:\n{instance_input}"
+            '  mode: "single"\n',
+            encoding="utf-8",
+        )
+        bp_dir = tmp_path / "blueprints" / "test"
+        bp_dir.mkdir(parents=True, exist_ok=True)
+        (bp_dir / "section.yaml").write_text(self.BP_SECTION, encoding="utf-8")
+        register_automation_tools(mock_mcp, str(tmp_path))
+        return mock_mcp._tools["resolve_blueprint_automation"]
+
+    def test_section_default_resolves_when_omitted(self, mock_mcp, tmp_path):
+        tool = self._setup(mock_mcp, tmp_path, '      motion_entity: "binary_sensor.kitchen"\n')
+        data = json.loads(tool("Bp Sec"))
+        assert data["success"] is True, data
+        assert data["resolution_status"] == "fully_resolved"
+        assert data["inputs_source"]["wait_seconds"] == "blueprint_default"
+        assert data["resolved_yaml"]["action"][0]["delay"] == 60
+
+    def test_section_explicit_override_wins(self, mock_mcp, tmp_path):
+        tool = self._setup(
+            mock_mcp,
+            tmp_path,
+            '      motion_entity: "binary_sensor.kitchen"\n      wait_seconds: 7\n',
+        )
+        data = json.loads(tool("Bp Sec"))
+        assert data["success"] is True, data
+        assert data["resolved_yaml"]["action"][0]["delay"] == 7
+        assert data["inputs_source"]["wait_seconds"] == "explicit_user"
+
+    def test_section_required_missing_is_typed_partial(self, mock_mcp, tmp_path):
+        tool = self._setup(mock_mcp, tmp_path, "      wait_seconds: 3\n")
+        data = json.loads(tool("Bp Sec"))
+        assert data["success"] is True, data
+        assert data["resolution_status"] == "partial_unresolved_inputs"
+        assert "motion_entity" in data["unresolved_inputs"]
+
+
+class TestGen10BatchPositiveWitness:
+    """§4C: positive root witness beside an unrelated malformed include."""
+
+    def test_single_and_batch_qualify_same_owner_equivalently(self, mock_mcp, tmp_path):
+        import asyncio
+
+        from tools.automations import register_automation_tools as _reg_auto
+        from tools.batch_operations import register_batch_operations_tools
+
+        (tmp_path / "configuration.yaml").write_text(
+            "automation: !include automations.yaml\n"
+            "automation old: !include broken_required.yaml\n",
+            encoding="utf-8",
+        )
+        (tmp_path / "automations.yaml").write_text(
+            '- id: "root1"\n  alias: "Root Present"\n  trigger: []\n  action: []\n',
+            encoding="utf-8",
+        )
+        # A REQUIRED include with malformed YAML — unrelated to the root.
+        (tmp_path / "broken_required.yaml").write_text(
+            "automation:\n  - id: [unclosed\n", encoding="utf-8"
+        )
+        _reg_auto(mock_mcp, str(tmp_path))
+        single = json.loads(mock_mcp._tools["get_automation_code"]("Root Present"))
+        assert single["success"] is True, single
+        assert single["identity_status"] in ("resolved", "observed")
+        assert single["source_status"] == "malformed"
+        assert single["source_path"] == "automations.yaml"
+        assert single["coverage"]["traversal_complete"] is False
+
+        register_batch_operations_tools(mock_mcp, str(tmp_path), None, None)
+        batch = json.loads(
+            asyncio.run(
+                mock_mcp._tools["get_automation_codes_batch"]("Root Present,Ghost Selector")
+            )
+        )
+        assert batch["success"] is True, batch
+        found_item = batch["results"]["Root Present"]
+        assert found_item["found"] is True, batch
+        assert found_item["identity_status"] == single["identity_status"]
+        assert found_item["source_path"] == single["source_path"]
+        assert found_item["source_status"] == "malformed"
+        assert found_item["coverage"]["traversal_complete"] is False
+        missing_item = batch["results"]["Ghost Selector"]
+        assert missing_item["found"] is False
+        # No false absence under malformed evidence:
+        assert missing_item["identity_status"] == "absence_unverified"
+        assert missing_item["source_status"] == "malformed"

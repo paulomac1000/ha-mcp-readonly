@@ -804,11 +804,20 @@ class TestReviewRemediationMatrix:
         assert item["source_status"] == "malformed", data
 
     def test_usage_with_source_error_returns_typed_source_outcome(self, mock_mcp, tmp_path):
-        """Usage surfaces a typed source error instead of fabricated stats."""
+        """Usage surfaces a typed source error instead of fabricated stats.
+
+        §4D: /api/states observation is MOCKED — no external network access.
+        """
+        from unittest.mock import patch
+
         (tmp_path / "automations.yaml").write_text(MALFORMED_AUTOMATIONS_YAML, encoding="utf-8")
         register_automation_tools(mock_mcp, str(tmp_path), "http://test-ha", "test-token")
-        tool = mock_mcp._tools["get_automation_usage_stats"]
-        data = json.loads(tool("Anything", hours_back=24))
+        with patch(
+            "tools.automations.make_ha_request",
+            return_value={"success": False, "error": "isolated-test"},
+        ):
+            tool = mock_mcp._tools["get_automation_usage_stats"]
+            data = json.loads(tool("Anything", hours_back=24))
         assert data["success"] is False, data
         assert data["source_status"] == "malformed", data
 

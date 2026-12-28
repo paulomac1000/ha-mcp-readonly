@@ -3262,9 +3262,33 @@ def _do_resolve_blueprint_automation(
     blueprint_meta = blueprint_data.get("blueprint")
     if isinstance(blueprint_meta, dict) and isinstance(blueprint_meta.get("input"), dict):
         blueprint_input_decls = blueprint_meta["input"]
+
+    def _collect_input_declarations(
+        decls: dict[str, Any], section: str | None, acc: list[tuple[str, Any, str | None]]
+    ) -> None:
+        """Walk HA blueprint input declarations (flat AND sectioned, 2024.6+).
+
+        HA 2024.6+ allows grouping inputs into sections: each section is a
+        mapping with its own nested ``input`` mapping of per-name
+        declarations. Defaults are recorded per FLAT input name (users
+        always provide a flat ``input:`` mapping), with the owning section
+        tracked for provenance. Section sections (nested sections) and
+        non-mapping declarations are typed as unsupported forms.
+        """
+        for decl_name, decl in decls.items():
+            if isinstance(decl, dict) and isinstance(decl.get("input"), dict):
+                if section is not None:
+                    unsupported_input_forms.append(f"{section}.{decl_name} (nested section)")
+                    continue
+                _collect_input_declarations(decl["input"], str(decl_name), acc)
+                continue
+            acc.append((str(decl_name), decl, section))
+
+    input_decl_entries: list[tuple[str, Any, str | None]] = []
+    _collect_input_declarations(blueprint_input_decls, None, input_decl_entries)
     defaults_applied: dict[str, Any] = {}
     unsupported_input_forms: list[str] = []
-    for decl_name, decl in blueprint_input_decls.items():
+    for decl_name, decl, _section in input_decl_entries:
         if decl_name in user_inputs:
             continue  # explicit override wins (documented precedence)
         if isinstance(decl, dict) and "default" in decl:
@@ -3273,7 +3297,7 @@ def _do_resolve_blueprint_automation(
             # Declared, no default, not provided -> required, stays unresolved.
             continue
         else:
-            unsupported_input_forms.append(str(decl_name))
+            unsupported_input_forms.append(decl_name)
     effective_inputs = {**defaults_applied, **dict(user_inputs)}
     inputs_source = {
         name: ("explicit_user" if name in user_inputs else "blueprint_default")

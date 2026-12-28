@@ -470,3 +470,87 @@ class TestRootRelativeInclude:
         # non-automation document, so traversal incompleteness is expected.
         assert not any("restricted_directory" in str(u) for u in catalog["unsupported"])
         assert any(entry.get("item", {}).get("alias") == "One" for entry in catalog["items"])
+
+
+class TestFileAdmissionSafety:
+    """§4B: descriptor containment boundary under degraded platforms."""
+
+    def _config(self, tmp_path):
+        (tmp_path / "configuration.yaml").write_text(
+            "automation: !include automations.yaml\n", encoding="utf-8"
+        )
+        (tmp_path / "automations.yaml").write_text("- id: 'a'\n  alias: 'A'\n", encoding="utf-8")
+
+    def test_procfs_unavailable_still_reads_contained_file(self, tmp_path, monkeypatch):
+        import os as _os
+
+        import tools.automation_sources as src
+
+        self._config(tmp_path)
+        real_exists = _os.path.exists
+
+        def fake_exists(p, *a, **k):
+            if isinstance(p, str) and p.startswith("/proc/self/fd/"):
+                return False
+            return real_exists(p)
+
+        monkeypatch.setattr(src.os.path, "exists", fake_exists)
+        catalog = src.load_automation_catalog(str(tmp_path))
+        assert catalog["status"] == "ok", catalog["unsupported"]
+        assert len(catalog["items"]) == 1
+
+    def test_procfs_unavailable_intermediate_symlink_typed_refusal(self, tmp_path, monkeypatch):
+        import os as _os
+
+        import tools.automation_sources as src
+
+        self._config(tmp_path)
+        # Symlink whose REAL target hides behind a sensitive dot-component:
+        # even with the link resolved, the real path carries a restricted
+        # component and must be refused (fail-closed).
+        real_dir = tmp_path / ".storage_vault" / "pkgs"
+        real_dir.mkdir(parents=True)
+        (real_dir / "one.yaml").write_text("id: 'one'\nalias: 'One'\n", encoding="utf-8")
+        linked = tmp_path / "linked"
+        linked.symlink_to(real_dir)
+        (tmp_path / "configuration.yaml").write_text(
+            "automation: !include_dir_list linked/\n", encoding="utf-8"
+        )
+        real_exists = _os.path.exists
+
+        def fake_exists(p, *a, **k):
+            if isinstance(p, str) and p.startswith("/proc/self/fd/"):
+                return False
+            return real_exists(p)
+
+        monkeypatch.setattr(src.os.path, "exists", fake_exists)
+        catalog = src.load_automation_catalog(str(tmp_path))
+        assert catalog["coverage"]["traversal_complete"] is False
+        assert any("restricted" in str(u).lower() for u in catalog["unsupported"]), catalog[
+            "unsupported"
+        ]
+
+    def test_growth_between_admission_and_read_detected(self, tmp_path, monkeypatch):
+        import stat as _stat
+        import types
+
+        import tools.automation_sources as src
+
+        self._config(tmp_path)
+        real_stat = src.os.lstat
+
+        def small_fake_lstat(path, *a, **k):
+            st = real_stat(path)
+            if str(path).endswith("automations.yaml"):
+                fake = types.SimpleNamespace()
+                fake.st_mode = _stat.S_IFREG | 0o644
+                fake.st_size = 8
+                return fake
+            return st
+
+        monkeypatch.setattr(src.os, "lstat", small_fake_lstat)
+        catalog = src.load_automation_catalog(str(tmp_path))
+        # The truncated read must NOT be admitted as a complete source.
+        assert catalog["status"] != "ok"
+        assert catalog["items"] == []
+        assert catalog["unsupported"], catalog["unsupported"]

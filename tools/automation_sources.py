@@ -297,14 +297,39 @@ def _open_bounded(
             # Fix (CodeRabbit major, gen-9 reconcile): on platforms without
             # procfs the non-strict realpath below would return the
             # unresolved pathname itself and reject a VALID contained file
-            # as an escape. Detect descriptor-link availability explicitly
-            # and fall back to O_NOFOLLOW + the pre-open realpath check.
+            # as an escape. Detect descriptor-link availability explicitly.
             if os.path.exists(fd_link):
                 fd_path = os.path.realpath(fd_link)
                 if os.path.commonpath([config_root_real, fd_path]) != config_root_real:
                     return None, STATUS_UNSUPPORTED, "opened file escaped the config root"
                 if _is_sensitive_source_path(config_root_real, fd_path):
                     return None, STATUS_UNSUPPORTED, "restricted configuration path"
+            else:
+                # §4B: descriptor-bound containment is unavailable on this
+                # platform. Fail-closed fallback (NOT an equivalence claim):
+                # verify every intermediate component below the root is not
+                # a symlink; any substitution is a typed refusal. Residual
+                # race between this check and open(2) is documented —
+                # O_NOFOLLOW still guards the final component.
+                rel = os.path.relpath(real_path, config_root_real)
+                prefix = config_root_real
+                for part in rel.split(os.sep):
+                    prefix = os.path.join(prefix, part)
+                    try:
+                        comp_stat = os.lstat(prefix)
+                    except FileNotFoundError:
+                        return None, STATUS_ABSENT, None
+                    except OSError as exc:
+                        return None, STATUS_UNREADABLE, str(exc)
+                    if stat.S_ISLNK(comp_stat.st_mode):
+                        return (
+                            None,
+                            STATUS_UNSUPPORTED,
+                            (
+                                "intermediate symlink substitution cannot be "
+                                "descriptor-verified on this platform"
+                            ),
+                        )
         except (OSError, ValueError):
             pass
 
