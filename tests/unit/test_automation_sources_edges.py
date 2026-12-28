@@ -554,3 +554,32 @@ class TestFileAdmissionSafety:
         assert catalog["status"] != "ok"
         assert catalog["items"] == []
         assert catalog["unsupported"], catalog["unsupported"]
+
+
+class TestPackageDomainListForm:
+    """Gen-10 acceptance finding: packages top-level `automation:` LIST form."""
+
+    def test_merge_named_package_automation_list_discovered(self, tmp_path):
+        import tools.automation_sources as src
+
+        (tmp_path / "configuration.yaml").write_text(
+            "homeassistant:\n  packages: !include_dir_merge_named packages/\n",
+            encoding="utf-8",
+        )
+        pkg_dir = tmp_path / "packages"
+        pkg_dir.mkdir()
+        (pkg_dir / "security.yaml").write_text(
+            "automation:\n"
+            "  - id: 'pkg_night_lock'\n"
+            "    alias: 'Night Lock'\n"
+            "    trigger:\n"
+            "      - platform: time\n"
+            "        at: '22:00:00'\n"
+            "    action:\n"
+            "      - service: lock.lock\n",
+            encoding="utf-8",
+        )
+        catalog = src.load_automation_catalog(str(tmp_path))
+        assert catalog["status"] == "ok", catalog["unsupported"]
+        aliases = [i["item"].get("alias") for i in catalog["items"]]
+        assert "Night Lock" in aliases

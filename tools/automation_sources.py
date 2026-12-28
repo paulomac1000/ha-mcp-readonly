@@ -1379,6 +1379,29 @@ def _walk_packages(
                 state.coverage_incomplete = True
         for key_text in sorted(winners):
             winner_doc, winner_node = winners[key_text]
+            if _is_automation_key(key_text):
+                # Gen-10 (isolated-acceptance finding): a package top-level
+                # `automation*` key carries the DOMAIN CONFIGURATION — a
+                # list of automations or a single automation mapping — not
+                # a nested package payload. Route it through the automation
+                # section walker like every other automation section.
+                # Provenance: the PACKAGE is the blueprint FILE (stem), and
+                # source_type is "package" — not the domain key name.
+                _walk_automation_section(
+                    winner_node,
+                    winner_doc,
+                    state,
+                    frozenset({winner_doc.real_path, *chain}),
+                    {
+                        "config_key": key_text,
+                        "package": os.path.splitext(
+                            os.path.basename(winner_doc.rel_path)
+                        )[0],
+                        "source_type": "package",
+                    },
+                    1,
+                )
+                continue
             _walk_package_value(
                 winner_node,
                 key_text,
