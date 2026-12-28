@@ -796,6 +796,8 @@ def build_meta(tool_name: str, start_time: float) -> dict[str, object]:
     }
 
 
+_FIXED_PROVENANCE_LABELS = frozenset({"explicit_user", "blueprint_default"})
+
 _SENSITIVE_RESPONSE_KEYS = frozenset(
     {
         "password",
@@ -832,7 +834,10 @@ def sanitize_response_data(data: object) -> object:
     if isinstance(data, dict):
         sanitized: dict[Any, Any] = {}
         for key, value in data.items():
-            if isinstance(key, str) and key.lower() in _SENSITIVE_RESPONSE_KEYS:
+            key_str = key if isinstance(key, str) else str(key)
+            if key_str.lower() in _SENSITIVE_RESPONSE_KEYS and not (
+                isinstance(value, str) and value in _FIXED_PROVENANCE_LABELS
+            ):
                 sanitized[key] = "***REDACTED***"
             else:
                 sanitized[key] = sanitize_response_data(value)
@@ -955,9 +960,8 @@ def is_sensitive_key(key: object) -> bool:
     maps) apply the SAME sensitivity classification so both projections of
     one declaration stay consistent (post-release reconciliation #106).
     """
-    if not isinstance(key, str):
-        return False
-    lowered = key.lower()
+    key_str = key if isinstance(key, str) else str(key)
+    lowered = key_str.lower()
     return any(marker in lowered for marker in _REDACT_SUBSTRINGS)
 
 
@@ -996,9 +1000,8 @@ def redact_public_tree(
             raise RedactionLimitError("projected output exceeds the public byte budget")
 
     def _is_sensitive_key(key: object) -> bool:
-        if not isinstance(key, str):
-            return False
-        lowered = key.lower()
+        key_str = key if isinstance(key, str) else str(key)
+        lowered = key_str.lower()
         return any(marker in lowered for marker in _REDACT_SUBSTRINGS)
 
     def _ha_tag_placeholder(node: object) -> str | None:
@@ -1034,7 +1037,9 @@ def redact_public_tree(
                     elif isinstance(key, str):
                         public_key = sanitize_log_line(key) or key
                     else:
-                        public_key = str(key)
+                        # Parity: non-string keys cross the SAME credential
+                        # sanitizer as string keys before projection.
+                        public_key = sanitize_log_line(str(key)) or str(key)
                     base_name = str(public_key)
                     suffix = 2
                     # G14-F03: only the FINAL emitted key is charged —
