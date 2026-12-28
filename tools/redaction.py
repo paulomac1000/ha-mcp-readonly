@@ -85,7 +85,7 @@ def sanitize_response_data(value: Any, _depth: int = 0, _in_trusted: bool = Fals
                 out[key] = sanitize_response_data(item, _depth + 1, child_trusted)
         return out
     if isinstance(value, list):
-        return [sanitize_response_data(item, _depth, _in_trusted) for item in value]
+        return [sanitize_response_data(item, _depth + 1, _in_trusted) for item in value]
     if isinstance(value, tuple):
-        return tuple(sanitize_response_data(item, _depth, _in_trusted) for item in value)
+        return tuple(sanitize_response_data(item, _depth + 1, _in_trusted) for item in value)
     return value

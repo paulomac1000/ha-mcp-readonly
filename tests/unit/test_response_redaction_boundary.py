@@ -237,6 +237,24 @@ class TestTrustedProvenanceAtOperationBoundary:
             out = fn(json.loads(json.dumps(payload)))
             assert out["inputs_source"]["password"] == masked
 
+    def test_depth_guard_covers_list_nesting_and_nested_containers(self):
+        """Invariant 3c: list nesting COUNTS toward depth (a container named
+        inputs_source inside a list never qualifies), and a nested
+        all-enum container at depth >= 1 stays masked — distinguishing the
+        depth restriction from the enum restriction."""
+        from tools.redaction import REDACTED
+        from tools.redaction import sanitize_response_data as redaction_sanitize
+        from tools.utils import sanitize_response_data as utils_sanitize
+
+        in_list = [{"inputs_source": {"password": "blueprint_default"}}]
+        nested_all_enum = {"outer": {"inputs_source": {"password": "blueprint_default"}}}
+        expected = {redaction_sanitize: REDACTED, utils_sanitize: "***REDACTED***"}
+        for fn, masked in expected.items():
+            out = fn(json.loads(json.dumps(in_list)))
+            assert out[0]["inputs_source"]["password"] == masked
+            out = fn(json.loads(json.dumps(nested_all_enum)))
+            assert out["outer"]["inputs_source"]["password"] == masked
+
     def test_ordinary_substitution_and_disk_derived_runtime(self, boundary_response):
         """Invariants 8+9: substitution correct; disk-derived config never
         claims observed loaded runtime."""

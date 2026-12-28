@@ -873,7 +873,7 @@ def sanitize_response_data(data: object, _depth: int = 0, _in_trusted: bool = Fa
                 sanitized[key] = sanitize_response_data(value, _depth + 1, child_trusted)
         return sanitized
     if isinstance(data, list):
-        return [sanitize_response_data(item, _depth, _in_trusted) for item in data]
+        return [sanitize_response_data(item, _depth + 1, _in_trusted) for item in data]
     return data
 
 
