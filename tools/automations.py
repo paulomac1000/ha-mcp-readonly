@@ -3376,12 +3376,8 @@ def _do_resolve_blueprint_automation(
         decl = entries[0][0]
         if isinstance(decl, dict) and "default" in decl:
             defaults_applied[decl_name] = decl["default"]
-        elif isinstance(decl, dict):
-            # Declared, no default, not provided -> required, stays unresolved.
-            continue
-        else:
-            unsupported_input_forms.append(f"{decl_name} (non-mapping declaration)")
-            continue
+        # else: required-unbound or non-mapping — already typed by the
+        # walker; nothing to apply (NEW-3: no duplicate report).
     effective_inputs = {**defaults_applied, **dict(user_inputs)}
 
     # G5-F01: redact user_inputs BEFORE substitution so a credential-bearing
