@@ -43,6 +43,7 @@ from tools.utils import (
     make_ha_request,
     redact_public_tree,
     safe_yaml_dump,
+    sanitize_log_line,
     sanitize_response_data,
     validate_entity_id,
 )
@@ -788,11 +789,22 @@ def _do_search_automations(
                 res["code_truncated"] = True
 
         if include_entity_id and search_observations is not None:
-            selector_value = str(auto_id) if auto_id else (alias or "")
+            # G12-F02: qualify with the record's OWN identity only — the
+            # display fallback "Unnamed" is never a selector, and a positive
+            # outcome attaches only when it binds back to THIS catalog
+            # record (same source path and record index).
+            real_alias = item.get("alias")
+            selector_value = str(auto_id) if auto_id else (str(real_alias) if real_alias else "")
             if selector_value:
                 item_outcome = _contract_resolve(selector_value, search_observations)
+                out_record = item_outcome.record
+                bound_to_row = (
+                    out_record is not None
+                    and out_record.source_path == entry.get("source_path")
+                    and out_record.yaml_id == (str(auto_id) if auto_id else out_record.yaml_id)
+                )
                 res.update(_outcome_core_fields(item_outcome))
-                res["entity_id"] = item_outcome.entity_id
+                res["entity_id"] = item_outcome.entity_id if bound_to_row else None
             else:
                 res["entity_id"] = None
 
@@ -3258,21 +3270,28 @@ def _do_resolve_blueprint_automation(
     # DEFAULTS per installed HA semantics BEFORE substitution. Explicit
     # user values keep precedence; required inputs without defaults stay
     # explicitly unresolved (typed partial, never silent).
-    blueprint_input_decls: dict[str, Any] = {}
-    blueprint_meta = blueprint_data.get("blueprint")
-    if isinstance(blueprint_meta, dict) and isinstance(blueprint_meta.get("input"), dict):
-        blueprint_input_decls = blueprint_meta["input"]
-
     # §3A: initialize BEFORE the walker runs — the nested-section branch
     # records unsupported forms during traversal, and a later initialization
     # raised NameError inside the closure.
+    blueprint_input_decls: dict[str, Any] = {}
+    unsupported_input_forms: list[str] = []
+    blueprint_meta = blueprint_data.get("blueprint")
+    # G12-F04: a PRESENT but non-mapping blueprint.input (e.g. a list) is
+    # typed evidence — never silently treated as "no declarations".
+    if isinstance(blueprint_meta, dict) and "input" in blueprint_meta:
+        if isinstance(blueprint_meta.get("input"), dict):
+            blueprint_input_decls = blueprint_meta["input"]
+        else:
+            unsupported_input_forms.append(
+                "blueprint.input is present but not a mapping (invalid declaration container)"
+            )
+
     # §3: the FLAT name is the actual substitution key — uniqueness is
     # enforced on it across flat and sectioned declarations (HA global
     # flattened-input uniqueness, 2026.9.1). Section-qualified paths are
     # kept ONLY as diagnostic provenance; competing declarations are a
     # typed conflict and never silently resolved by last-wins.
     conflicting_input_names: list[str] = []
-    unsupported_input_forms: list[str] = []
 
     def _collect_input_declarations(
         decls: dict[str, Any],
@@ -3299,7 +3318,12 @@ def _do_resolve_blueprint_automation(
                 _collect_input_declarations(decl["input"], str(decl_name), acc, unsupported)
                 continue
             if not isinstance(decl, dict):
+                # G12-F04: malformed declarations still ENTER the grouping —
+                # a malformed declaration competing with a valid flat one of
+                # the same name must produce a conflict, not a silently
+                # applied valid default.
                 unsupported.append(f"{flat_name} (non-mapping declaration)")
+                acc.append((str(decl_name), decl, section))
                 continue
             acc.append((str(decl_name), decl, section))
 
@@ -3336,7 +3360,11 @@ def _do_resolve_blueprint_automation(
             continue
     effective_inputs = {**defaults_applied, **dict(user_inputs)}
     inputs_source = {
-        name: ("explicit_user" if name in user_inputs else "blueprint_default")
+        # G12-F05: declaration names are source-derived — sanitized before
+        # they cross the public boundary as diagnostic keys.
+        sanitize_log_line(name) or name: (
+            "explicit_user" if name in user_inputs else "blueprint_default"
+        )
         for name in effective_inputs
     }
 
@@ -3450,9 +3478,16 @@ def _do_resolve_blueprint_automation(
         "user_inputs": inputs_public,
         "inputs_source": inputs_source,
         "resolution_status": resolution_status,
-        "unresolved_inputs": sorted(set(unresolved_inputs)),
-        "conflicting_input_names": sorted(set(conflicting_input_names)),
-        "declared_inputs_unused": declared_inputs_unused,
+        # G12-F05: diagnostic names are source-derived — they cross the
+        # public boundary sanitized (HA-tag placeholders + log sanitizer)
+        # and charged to the same cumulative byte budget.
+        "unresolved_inputs": sorted({sanitize_log_line(u) or u for u in unresolved_inputs}),
+        "conflicting_input_names": sorted(
+            {sanitize_log_line(c) or c for c in conflicting_input_names}
+        ),
+        "declared_inputs_unused": sorted(
+            {sanitize_log_line(d) or d for d in declared_inputs_unused}
+        ),
         "projection": "disk_derived",
         "loaded_runtime": {"observed": False},
         "identity_status": outcome.identity_status.value,

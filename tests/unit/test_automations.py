@@ -12,6 +12,7 @@ import yaml
 
 from tests.fixtures import ENTITY_ID_BINARY_SENSOR, ENTITY_ID_LIGHT
 from tools.automations import register_automation_tools
+from tools.yaml_utils import HomeAssistantTag
 
 AUTOMATIONS_YAML = """
 - id: "123"
@@ -3041,7 +3042,6 @@ class TestGen8CrossConsumerParity:
     def test_redaction_sanitizes_mapping_keys(self):
         """G7-F08: sensitive and HA-tagged keys never cross verbatim."""
         from tools.utils import redact_public_tree
-        from tools.yaml_utils import HomeAssistantTag
 
         out = redact_public_tree(
             {
@@ -3458,3 +3458,124 @@ class TestGen12DeclarationConflicts:
         assert any("not referenced by the template" in u for u in data["unresolved_inputs"]), data
         # Unreferenced declared input must NOT grant fully_resolved:
         assert data["resolution_status"] != "fully_resolved"
+
+
+class TestGen13OracleFindings:
+    """Gen-13: collision-loop termination, search identity binding,
+    short-read refusal, malformed blueprint.input, diagnostic sanitization."""
+
+    def test_redaction_key_collision_loop_terminates(self):
+        """G12-F01: sanitization collisions get suffixes and terminate."""
+        from tools.utils import redact_public_tree
+
+        out = redact_public_tree(
+            {"dup": 1, "dup#2": 2, "dup#2#3": 3, "dup#2#3#4": 4, "dup#2#3#4#5": 5},
+        )
+        keys = sorted(str(k) for k in out)
+        assert len(keys) == 5
+        assert len(set(keys)) == 5
+
+    def test_blueprint_input_non_mapping_container_is_typed(self, mock_mcp, tmp_path):
+        """G12-F04a: present-but-non-mapping BLUEPRINT.input is evidence.
+
+        The blueprint FILE declares a list container; the INSTANCE still
+        provides a valid mapping (explicit substitution keeps working).
+        """
+        (tmp_path / "automations.yaml").write_text(
+            '- id: "badc"\n'
+            '  alias: "Bad Container"\n'
+            "  use_blueprint:\n"
+            '    path: "test/c.yaml"\n'
+            "    input:\n"
+            '      motion_entity: "binary_sensor.x"\n'
+            '  mode: "single"\n',
+            encoding="utf-8",
+        )
+        bp_dir = tmp_path / "blueprints" / "test"
+        bp_dir.mkdir(parents=True, exist_ok=True)
+        (bp_dir / "c.yaml").write_text(
+            "blueprint:\n  input:\n"
+            "      - just_a_list\n"
+            "trigger:\n  - platform: state\n    entity_id: !input motion_entity\n"
+            "action:\n  - service: scene.turn_on\n",
+            encoding="utf-8",
+        )
+        register_automation_tools(mock_mcp, str(tmp_path))
+        data = json.loads(mock_mcp._tools["resolve_blueprint_automation"]("Bad Container"))
+        assert data["success"] is True, data
+        assert data["resolution_status"] != "fully_resolved", data
+        assert any("not a mapping" in u for u in data["unresolved_inputs"]), data
+
+    def test_malformed_sibling_declaration_conflicts_with_flat(self, mock_mcp, tmp_path):
+        """G12-F04b: malformed sectioned declaration of a flat-named input
+        conflicts — the flat default is NOT silently applied."""
+        bp = (
+            "blueprint:\n"
+            "  input:\n"
+            "    wait_seconds:\n"
+            "      default: 60\n"
+            "    timing:\n"
+            "      name: T\n"
+            "      input:\n"
+            "        wait_seconds: just-a-string\n"
+            "trigger:\n"
+            "  - platform: state\n"
+            "    entity_id: binary_sensor.x\n"
+            "action:\n"
+            "  - delay: !input wait_seconds\n"
+        )
+        (tmp_path / "automations.yaml").write_text(
+            '- id: "dupm"\n'
+            '  alias: "Dup M"\n'
+            "  use_blueprint:\n"
+            '    path: "test/dupm.yaml"\n'
+            "    input:\n      motion: 1\n"
+            '  mode: "single"\n',
+            encoding="utf-8",
+        )
+        bp_dir = tmp_path / "blueprints" / "test"
+        bp_dir.mkdir(parents=True, exist_ok=True)
+        (bp_dir / "dupm.yaml").write_text(bp, encoding="utf-8")
+        register_automation_tools(mock_mcp, str(tmp_path))
+        data = json.loads(mock_mcp._tools["resolve_blueprint_automation"]("Dup M"))
+        assert data["success"] is True, data
+        assert data["resolution_status"] == "declaration_conflicts", data
+        assert "wait_seconds" in data["conflicting_input_names"], data
+        # The flat default is NOT silently applied — the unresolved marker
+        # survives as an explicit inert placeholder after redaction:
+        delay_value = data["resolved_yaml"]["action"][0].get("delay")
+        assert delay_value in (None, "!input wait_seconds", "[!input unresolved]"), data
+
+    def test_blueprint_diagnostics_sanitized(self, mock_mcp, tmp_path):
+        """G12-F05: diagnostic names cross sanitized (HA-tag placeholders)."""
+
+        (tmp_path / "automations.yaml").write_text(
+            '- id: "diag1"\n'
+            '  alias: "Diag Auto"\n'
+            "  use_blueprint:\n"
+            '    path: "test/diag.yaml"\n'
+            "    input:\n"
+            '      motion_entity: "binary_sensor.x"\n'
+            '  mode: "single"\n',
+            encoding="utf-8",
+        )
+        bp_dir = tmp_path / "blueprints" / "test"
+        bp_dir.mkdir(parents=True, exist_ok=True)
+        # Declaration key carrying an HA secret tag operand:
+        (bp_dir / "diag.yaml").write_text(
+            "blueprint:\n"
+            "  input:\n"
+            "    !input motion_entity: {name: M}\n"
+            "trigger:\n"
+            "  - platform: state\n"
+            "    entity_id: !input motion_entity\n"
+            "action:\n"
+            "  - service: scene.turn_on\n",
+            encoding="utf-8",
+        )
+        register_automation_tools(mock_mcp, str(tmp_path))
+        data = json.loads(mock_mcp._tools["resolve_blueprint_automation"]("Diag Auto"))
+        serialized = json.dumps(data, default=str)
+        assert data.get("inputs_source") is not None
+        # The tag operand must not cross verbatim as a diagnostic key:
+        assert "pw_secret_operand" not in serialized

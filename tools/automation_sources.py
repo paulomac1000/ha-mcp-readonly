@@ -339,8 +339,13 @@ def _open_bounded(
             # but-valid STATUS_OK read.
             post_size = os.fstat(fh.fileno()).st_size
         data = b"".join(chunks)
+        # G12-F03: an EARLY EOF short read must not pass either — the
+        # acquired snapshot has to match the admitted size exactly; a
+        # shorter-but-valid YAML prefix is still an incomplete admission.
         if post_size is not None and post_size != size:
             return None, STATUS_UNSUPPORTED, "source changed during read"
+        if len(data) != min(size, MAX_FILE_BYTES):
+            return None, STATUS_UNSUPPORTED, "source read truncated before admitted size"
         if len(data) > size:
             return None, STATUS_UNSUPPORTED, "source changed during read"
         if len(data) > MAX_FILE_BYTES:

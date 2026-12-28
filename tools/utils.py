@@ -1024,8 +1024,12 @@ def redact_public_tree(
                     _charge_bytes(str(public_key))
                     base_name = str(public_key)
                     suffix = 2
-                    while base_name in out:
+                    # G12-F01: test the EVOLVING candidate key, not the base
+                    # name — checking the base name never exits once
+                    # occupied, looping forever and bypassing the budget.
+                    while str(public_key) in out:
                         public_key = f"{base_name}#{suffix}"
+                        _charge_bytes(str(public_key))
                         suffix += 1
                     if _is_sensitive_key(key):
                         out[public_key] = "***REDACTED***"
