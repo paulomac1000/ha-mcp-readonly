@@ -3323,3 +3323,138 @@ class TestGen10BatchPositiveWitness:
         # No false absence under malformed evidence:
         assert missing_item["identity_status"] == "absence_unverified"
         assert missing_item["source_status"] == "malformed"
+
+
+class TestGen12DeclarationConflicts:
+    """§3: HA global flattened-input uniqueness; conflicts never silent."""
+
+    def _setup(self, mock_mcp, tmp_path, blueprint_yaml, instance_input):
+        (tmp_path / "automations.yaml").write_text(
+            '- id: "dup1"\n'
+            '  alias: "Dup Auto"\n'
+            "  use_blueprint:\n"
+            '    path: "test/dup.yaml"\n'
+            f"    input:\n{instance_input}"
+            '  mode: "single"\n',
+            encoding="utf-8",
+        )
+        bp_dir = tmp_path / "blueprints" / "test"
+        bp_dir.mkdir(parents=True, exist_ok=True)
+        (bp_dir / "dup.yaml").write_text(blueprint_yaml, encoding="utf-8")
+        register_automation_tools(mock_mcp, str(tmp_path))
+        return mock_mcp._tools["resolve_blueprint_automation"]
+
+    BP_DUP_SECTIONS = (
+        "blueprint:\n"
+        "  input:\n"
+        "    timing_a:\n"
+        "      name: A\n"
+        "      input:\n"
+        "        wait_seconds:\n"
+        "          default: 60\n"
+        "    timing_b:\n"
+        "      name: B\n"
+        "      input:\n"
+        "        wait_seconds:\n"
+        "          default: 5\n"
+        "trigger:\n"
+        "  - platform: state\n"
+        "    entity_id: binary_sensor.x\n"
+        "action:\n"
+        "  - delay: !input wait_seconds\n"
+    )
+
+    def test_duplicate_across_two_sections_is_conflict(self, mock_mcp, tmp_path):
+        tool = self._setup(mock_mcp, tmp_path, self.BP_DUP_SECTIONS, "      motion: 1\n")
+        data = json.loads(tool("Dup Auto"))
+        assert data["success"] is True, data
+        assert data["resolution_status"] == "declaration_conflicts", data
+        assert data["conflicting_input_names"] == ["wait_seconds"]
+        assert "duplicate flattened input name" in json.dumps(data["unresolved_inputs"])
+        # No competing default silently selected:
+        assert data["resolved_yaml"]["action"][0].get("delay") in (None, "!input wait_seconds") or (
+            "wait_seconds" not in data.get("inputs_source", {})
+        )
+
+    def test_duplicate_flat_vs_section_is_conflict(self, mock_mcp, tmp_path):
+        bp = (
+            "blueprint:\n"
+            "  input:\n"
+            "    wait_seconds:\n"
+            "      default: 60\n"
+            "    timing:\n"
+            "      name: T\n"
+            "      input:\n"
+            "        wait_seconds:\n"
+            "          default: 5\n"
+            "trigger:\n"
+            "  - platform: state\n"
+            "    entity_id: binary_sensor.x\n"
+            "action:\n"
+            "  - delay: !input wait_seconds\n"
+        )
+        tool = self._setup(mock_mcp, tmp_path, bp, "      motion: 1\n")
+        data = json.loads(tool("Dup Auto"))
+        assert data["resolution_status"] == "declaration_conflicts", data
+        assert "wait_seconds" in data["conflicting_input_names"]
+
+    def test_nested_section_is_typed_unsupported(self, mock_mcp, tmp_path):
+        bp = (
+            "blueprint:\n"
+            "  input:\n"
+            "    outer:\n"
+            "      name: O\n"
+            "      input:\n"
+            "        inner:\n"
+            "          name: I\n"
+            "          input:\n"
+            "            wait_seconds:\n"
+            "              default: 5\n"
+            "trigger:\n"
+            "  - platform: state\n"
+            "    entity_id: binary_sensor.x\n"
+            "action:\n"
+            "  - service: scene.turn_on\n"
+        )
+        tool = self._setup(mock_mcp, tmp_path, bp, "      motion: 1\n")
+        data = json.loads(tool("Dup Auto"))
+        assert data["success"] is True, data
+        assert any("nested section" in u for u in data["unresolved_inputs"]), data
+
+    def test_non_mapping_declaration_is_typed_unsupported(self, mock_mcp, tmp_path):
+        bp = (
+            "blueprint:\n"
+            "  input:\n"
+            "    broken_input: just-a-string\n"
+            "trigger:\n"
+            "  - platform: state\n"
+            "    entity_id: binary_sensor.x\n"
+            "action:\n"
+            "  - service: scene.turn_on\n"
+        )
+        tool = self._setup(mock_mcp, tmp_path, bp, "      motion: 1\n")
+        data = json.loads(tool("Dup Auto"))
+        assert data["success"] is True, data
+        assert any("non-mapping declaration" in u for u in data["unresolved_inputs"]), data
+
+    def test_declared_but_unreferenced_input_is_typed(self, mock_mcp, tmp_path):
+        bp = (
+            "blueprint:\n"
+            "  input:\n"
+            "    used_input:\n"
+            "      default: 1\n"
+            "    unused_input:\n"
+            "      default: 2\n"
+            "trigger:\n"
+            "  - platform: state\n"
+            "    entity_id: binary_sensor.x\n"
+            "action:\n"
+            "  - delay: !input used_input\n"
+        )
+        tool = self._setup(mock_mcp, tmp_path, bp, "      motion: 1\n")
+        data = json.loads(tool("Dup Auto"))
+        assert data["success"] is True, data
+        assert data["declared_inputs_unused"] == ["unused_input"], data
+        assert any("not referenced by the template" in u for u in data["unresolved_inputs"]), data
+        # Unreferenced declared input must NOT grant fully_resolved:
+        assert data["resolution_status"] != "fully_resolved"

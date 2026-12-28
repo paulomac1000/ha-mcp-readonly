@@ -3266,25 +3266,29 @@ def _do_resolve_blueprint_automation(
     # §3A: initialize BEFORE the walker runs — the nested-section branch
     # records unsupported forms during traversal, and a later initialization
     # raised NameError inside the closure.
+    # §3: the FLAT name is the actual substitution key — uniqueness is
+    # enforced on it across flat and sectioned declarations (HA global
+    # flattened-input uniqueness, 2026.9.1). Section-qualified paths are
+    # kept ONLY as diagnostic provenance; competing declarations are a
+    # typed conflict and never silently resolved by last-wins.
+    conflicting_input_names: list[str] = []
     unsupported_input_forms: list[str] = []
-    seen_input_names: set[str] = set()
 
     def _collect_input_declarations(
         decls: dict[str, Any],
         section: str | None,
         acc: list[tuple[str, Any, str | None]],
         unsupported: list[str],
-        seen: set[str],
     ) -> None:
         """Walk HA blueprint input declarations (flat AND sectioned, 2024.6+).
 
         HA 2024.6+ allows grouping inputs into sections: each section is a
         mapping with its own nested ``input`` mapping of per-name
-        declarations. Defaults are recorded per FLAT input name (users
-        always provide a flat ``input:`` mapping), with the owning section
-        tracked for provenance. Nested sections, non-mapping declarations
-        and duplicate flattened input names are typed as unsupported forms —
-        never silently flattened into a fully-resolved claim.
+        declarations. Entries are flattened to their substitution key;
+        nested sections and non-mapping declarations are typed as
+        unsupported forms. Duplicate flattened names are detected in the
+        consolidation pass (not here), so the conflict carries every
+        competing section.
         """
         for decl_name, decl in decls.items():
             flat_name = f"{section}.{decl_name}" if section else str(decl_name)
@@ -3292,32 +3296,44 @@ def _do_resolve_blueprint_automation(
                 if section is not None:
                     unsupported.append(f"{flat_name} (nested section)")
                     continue
-                _collect_input_declarations(decl["input"], str(decl_name), acc, unsupported, seen)
+                _collect_input_declarations(decl["input"], str(decl_name), acc, unsupported)
                 continue
             if not isinstance(decl, dict):
                 unsupported.append(f"{flat_name} (non-mapping declaration)")
                 continue
-            if flat_name in seen:
-                unsupported.append(f"{flat_name} (duplicate flattened input name)")
-                continue
-            seen.add(flat_name)
             acc.append((str(decl_name), decl, section))
 
     input_decl_entries: list[tuple[str, Any, str | None]] = []
     _collect_input_declarations(
-        blueprint_input_decls, None, input_decl_entries, unsupported_input_forms, seen_input_names
+        blueprint_input_decls, None, input_decl_entries, unsupported_input_forms
     )
+    entries_by_name: dict[str, list[tuple[Any, str | None]]] = {}
+    for decl_name, decl, section in input_decl_entries:
+        entries_by_name.setdefault(decl_name, []).append((decl, section))
+    for name, entries in entries_by_name.items():
+        if len(entries) > 1:
+            conflicting_input_names.append(name)
+            sections_seen = ", ".join(
+                sorted({f"[{s}]" if s else "[top-level]" for _, s in entries})
+            )
+            unsupported_input_forms.append(
+                f"{name} (duplicate flattened input name declared in {sections_seen})"
+            )
     defaults_applied: dict[str, Any] = {}
-    for decl_name, decl, _section in input_decl_entries:
+    for decl_name, entries in entries_by_name.items():
+        if decl_name in conflicting_input_names:
+            continue  # §3: never silently select one competing declaration
         if decl_name in user_inputs:
             continue  # explicit override wins (documented precedence)
+        decl = entries[0][0]
         if isinstance(decl, dict) and "default" in decl:
             defaults_applied[decl_name] = decl["default"]
         elif isinstance(decl, dict):
             # Declared, no default, not provided -> required, stays unresolved.
             continue
         else:
-            unsupported_input_forms.append(decl_name)
+            unsupported_input_forms.append(f"{decl_name} (non-mapping declaration)")
+            continue
     effective_inputs = {**defaults_applied, **dict(user_inputs)}
     inputs_source = {
         name: ("explicit_user" if name in user_inputs else "blueprint_default")
@@ -3364,9 +3380,33 @@ def _do_resolve_blueprint_automation(
 
     unresolved_inputs: list[str] = []
     _find_unresolved(resolved, unresolved_inputs)
+    # §3: declared-but-NOT-REFERENCED inputs are typed against actual HA
+    # semantics (a declared input the final template never uses is an
+    # authoring defect, not a resolvable default).
+    referenced_names: set[str] = set(unresolved_inputs)
+
+    def _collect_referenced(node: Any, acc: set[str]) -> None:
+        if isinstance(node, dict):
+            for v in node.values():
+                _collect_referenced(v, acc)
+        elif isinstance(node, list):
+            for v in node:
+                _collect_referenced(v, acc)
+        elif isinstance(node, str) and node.startswith("!input "):
+            acc.add(node[7:].strip())
+
+    raw_template: dict[str, Any] = {k: v for k, v in blueprint_data.items() if k != "blueprint"}
+    _collect_referenced(raw_template, referenced_names)
+    declared_inputs_unused = sorted(set(entries_by_name) - referenced_names)
+    for name in declared_inputs_unused:
+        unsupported_input_forms.append(f"{name} (declared input not referenced by the template)")
     if unsupported_input_forms:
         unresolved_inputs.extend(sorted(set(unsupported_input_forms)))
-    resolution_status = "fully_resolved" if not unresolved_inputs else "partial_unresolved_inputs"
+    resolution_status = (
+        "fully_resolved"
+        if not unresolved_inputs and not conflicting_input_names and not declared_inputs_unused
+        else ("declaration_conflicts" if conflicting_input_names else "partial_unresolved_inputs")
+    )
 
     # Merge automation-level fields from the blueprint instance
     # (alias, description, mode, max, max_exceeded) that may override template values.
@@ -3411,6 +3451,8 @@ def _do_resolve_blueprint_automation(
         "inputs_source": inputs_source,
         "resolution_status": resolution_status,
         "unresolved_inputs": sorted(set(unresolved_inputs)),
+        "conflicting_input_names": sorted(set(conflicting_input_names)),
+        "declared_inputs_unused": declared_inputs_unused,
         "projection": "disk_derived",
         "loaded_runtime": {"observed": False},
         "identity_status": outcome.identity_status.value,
