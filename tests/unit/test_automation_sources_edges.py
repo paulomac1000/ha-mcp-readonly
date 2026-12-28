@@ -481,7 +481,13 @@ class TestFileAdmissionSafety:
         )
         (tmp_path / "automations.yaml").write_text("- id: 'a'\n  alias: 'A'\n", encoding="utf-8")
 
-    def test_procfs_unavailable_still_reads_contained_file(self, tmp_path, monkeypatch):
+    def test_procfs_unavailable_fail_closed_refusal(self, tmp_path, monkeypatch):
+        """§3B: no descriptor containment -> typed refusal, zero bytes read.
+
+        Pathname observations are not proof of the acquired descriptor's
+        identity; the degraded branch must fail closed even for an
+        otherwise-valid contained file.
+        """
         import os as _os
 
         import tools.automation_sources as src
@@ -496,8 +502,11 @@ class TestFileAdmissionSafety:
 
         monkeypatch.setattr(src.os.path, "exists", fake_exists)
         catalog = src.load_automation_catalog(str(tmp_path))
-        assert catalog["status"] == "ok", catalog["unsupported"]
-        assert len(catalog["items"]) == 1
+        assert catalog["items"] == [], catalog["items"]
+        assert catalog["coverage"]["traversal_complete"] is False
+        assert any("descriptor containment" in str(u) for u in catalog["unsupported"]), catalog[
+            "unsupported"
+        ]
 
     def test_procfs_unavailable_intermediate_symlink_typed_refusal(self, tmp_path, monkeypatch):
         import os as _os
@@ -525,10 +534,15 @@ class TestFileAdmissionSafety:
 
         monkeypatch.setattr(src.os.path, "exists", fake_exists)
         catalog = src.load_automation_catalog(str(tmp_path))
+        # §3B: with procfs unavailable the root admission fails closed
+        # BEFORE any pathname-based component walk — the typed descriptor-
+        # containment gap travels (the sensitive symlink target is never
+        # read either way).
+        assert catalog["items"] == []
         assert catalog["coverage"]["traversal_complete"] is False
-        assert any("restricted" in str(u).lower() for u in catalog["unsupported"]), catalog[
-            "unsupported"
-        ]
+        assert any(
+            "descriptor containment cannot be verified" in str(u) for u in catalog["unsupported"]
+        ), catalog["unsupported"]
 
     def test_growth_between_admission_and_read_detected(self, tmp_path, monkeypatch):
         import stat as _stat
@@ -556,10 +570,57 @@ class TestFileAdmissionSafety:
         assert catalog["unsupported"], catalog["unsupported"]
 
 
-class TestPackageDomainListForm:
-    """Gen-10 acceptance finding: packages top-level `automation:` LIST form."""
+class TestPackageIncludeFamilies:
+    """§3C: include_dir_named vs include_dir_merge_named semantics."""
 
-    def test_merge_named_package_automation_list_discovered(self, tmp_path):
+    def _named(self, tmp_path):
+        (tmp_path / "configuration.yaml").write_text(
+            "homeassistant:\n  packages: !include_dir_named packages/\n",
+            encoding="utf-8",
+        )
+        pkg_dir = tmp_path / "packages"
+        pkg_dir.mkdir()
+        (pkg_dir / "security.yaml").write_text(
+            "automation:\n  - id: 'named_lock'\n    alias: 'Named Lock'\n",
+            encoding="utf-8",
+        )
+
+    def _merge_named(self, tmp_path):
+        (tmp_path / "configuration.yaml").write_text(
+            "homeassistant:\n  packages: !include_dir_merge_named packages/\n",
+            encoding="utf-8",
+        )
+        pkg_dir = tmp_path / "packages"
+        pkg_dir.mkdir()
+        (pkg_dir / "packs.yaml").write_text(
+            "security:\n  automation:\n    - id: 'merged_lock'\n      alias: 'Merged Lock'\n",
+            encoding="utf-8",
+        )
+
+    def test_named_package_filename_is_package_name(self, tmp_path):
+        import tools.automation_sources as src
+
+        self._named(tmp_path)
+        catalog = src.load_automation_catalog(str(tmp_path))
+        assert catalog["status"] == "ok", catalog["unsupported"]
+        item = [i for i in catalog["items"] if i["item"].get("alias") == "Named Lock"][0]
+        assert item["package"] == "security"
+        assert item["source_type"] == "package"
+        assert item["source_path"] == "packages/security.yaml"
+
+    def test_merge_named_package_key_is_package_name(self, tmp_path):
+        import tools.automation_sources as src
+
+        self._merge_named(tmp_path)
+        catalog = src.load_automation_catalog(str(tmp_path))
+        assert catalog["status"] == "ok", catalog["unsupported"]
+        item = [i for i in catalog["items"] if i["item"].get("alias") == "Merged Lock"][0]
+        assert item["package"] == "security"
+        assert item["source_type"] == "package"
+        assert item["source_path"] == "packages/packs.yaml"
+
+    def test_merge_named_invalid_payload_is_typed_gap(self, tmp_path):
+        """A top-level automation LIST under merge_named is NOT a package."""
         import tools.automation_sources as src
 
         (tmp_path / "configuration.yaml").write_text(
@@ -568,18 +629,12 @@ class TestPackageDomainListForm:
         )
         pkg_dir = tmp_path / "packages"
         pkg_dir.mkdir()
-        (pkg_dir / "security.yaml").write_text(
-            "automation:\n"
-            "  - id: 'pkg_night_lock'\n"
-            "    alias: 'Night Lock'\n"
-            "    trigger:\n"
-            "      - platform: time\n"
-            "        at: '22:00:00'\n"
-            "    action:\n"
-            "      - service: lock.lock\n",
+        (pkg_dir / "wrong.yaml").write_text(
+            "automation:\n  - id: 'never_owner'\n    alias: 'Never Owner'\n",
             encoding="utf-8",
         )
         catalog = src.load_automation_catalog(str(tmp_path))
-        assert catalog["status"] == "ok", catalog["unsupported"]
-        aliases = [i["item"].get("alias") for i in catalog["items"]]
-        assert "Night Lock" in aliases
+        assert catalog["items"] == [], catalog["items"]
+        assert any("package_not_a_mapping" in str(u) for u in catalog["unsupported"]), catalog[
+            "unsupported"
+        ]

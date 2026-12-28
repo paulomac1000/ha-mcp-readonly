@@ -3263,8 +3263,18 @@ def _do_resolve_blueprint_automation(
     if isinstance(blueprint_meta, dict) and isinstance(blueprint_meta.get("input"), dict):
         blueprint_input_decls = blueprint_meta["input"]
 
+    # §3A: initialize BEFORE the walker runs — the nested-section branch
+    # records unsupported forms during traversal, and a later initialization
+    # raised NameError inside the closure.
+    unsupported_input_forms: list[str] = []
+    seen_input_names: set[str] = set()
+
     def _collect_input_declarations(
-        decls: dict[str, Any], section: str | None, acc: list[tuple[str, Any, str | None]]
+        decls: dict[str, Any],
+        section: str | None,
+        acc: list[tuple[str, Any, str | None]],
+        unsupported: list[str],
+        seen: set[str],
     ) -> None:
         """Walk HA blueprint input declarations (flat AND sectioned, 2024.6+).
 
@@ -3272,22 +3282,32 @@ def _do_resolve_blueprint_automation(
         mapping with its own nested ``input`` mapping of per-name
         declarations. Defaults are recorded per FLAT input name (users
         always provide a flat ``input:`` mapping), with the owning section
-        tracked for provenance. Section sections (nested sections) and
-        non-mapping declarations are typed as unsupported forms.
+        tracked for provenance. Nested sections, non-mapping declarations
+        and duplicate flattened input names are typed as unsupported forms —
+        never silently flattened into a fully-resolved claim.
         """
         for decl_name, decl in decls.items():
+            flat_name = f"{section}.{decl_name}" if section else str(decl_name)
             if isinstance(decl, dict) and isinstance(decl.get("input"), dict):
                 if section is not None:
-                    unsupported_input_forms.append(f"{section}.{decl_name} (nested section)")
+                    unsupported.append(f"{flat_name} (nested section)")
                     continue
-                _collect_input_declarations(decl["input"], str(decl_name), acc)
+                _collect_input_declarations(decl["input"], str(decl_name), acc, unsupported, seen)
                 continue
+            if not isinstance(decl, dict):
+                unsupported.append(f"{flat_name} (non-mapping declaration)")
+                continue
+            if flat_name in seen:
+                unsupported.append(f"{flat_name} (duplicate flattened input name)")
+                continue
+            seen.add(flat_name)
             acc.append((str(decl_name), decl, section))
 
     input_decl_entries: list[tuple[str, Any, str | None]] = []
-    _collect_input_declarations(blueprint_input_decls, None, input_decl_entries)
+    _collect_input_declarations(
+        blueprint_input_decls, None, input_decl_entries, unsupported_input_forms, seen_input_names
+    )
     defaults_applied: dict[str, Any] = {}
-    unsupported_input_forms: list[str] = []
     for decl_name, decl, _section in input_decl_entries:
         if decl_name in user_inputs:
             continue  # explicit override wins (documented precedence)

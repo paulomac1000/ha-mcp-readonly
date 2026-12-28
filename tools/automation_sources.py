@@ -294,44 +294,32 @@ def _open_bounded(
             return None, STATUS_UNSUPPORTED, "non-regular file"
         try:
             fd_link = f"/proc/self/fd/{fd}"
-            # Fix (CodeRabbit major, gen-9 reconcile): on platforms without
-            # procfs the non-strict realpath below would return the
-            # unresolved pathname itself and reject a VALID contained file
-            # as an escape. Detect descriptor-link availability explicitly.
-            if os.path.exists(fd_link):
+            # §3B: descriptor containment is verified ONLY through the
+            # procfs descriptor link. Without it, NO pathname observation
+            # proves the identity or containment of the ACQUIRED descriptor
+            # (controlled experiment: pathname checks and size comparison
+            # passed while the descriptor referred to a file outside the
+            # root; O_NOFOLLOW guards only the final component). Fail
+            # closed with an accurate typed source gap — the read is
+            # refused on every platform that cannot descriptor-verify.
+            if not os.path.exists(fd_link):
+                return (
+                    None,
+                    STATUS_UNSUPPORTED,
+                    "descriptor containment cannot be verified on this platform",
+                )
+            try:
                 fd_path = os.path.realpath(fd_link)
                 if os.path.commonpath([config_root_real, fd_path]) != config_root_real:
                     return None, STATUS_UNSUPPORTED, "opened file escaped the config root"
                 if _is_sensitive_source_path(config_root_real, fd_path):
                     return None, STATUS_UNSUPPORTED, "restricted configuration path"
-            else:
-                # §4B: descriptor-bound containment is unavailable on this
-                # platform. Fail-closed fallback (NOT an equivalence claim):
-                # verify every intermediate component below the root is not
-                # a symlink; any substitution is a typed refusal. Residual
-                # race between this check and open(2) is documented —
-                # O_NOFOLLOW still guards the final component.
-                rel = os.path.relpath(real_path, config_root_real)
-                prefix = config_root_real
-                for part in rel.split(os.sep):
-                    prefix = os.path.join(prefix, part)
-                    try:
-                        comp_stat = os.lstat(prefix)
-                    except FileNotFoundError:
-                        return None, STATUS_ABSENT, None
-                    except OSError as exc:
-                        return None, STATUS_UNREADABLE, str(exc)
-                    if stat.S_ISLNK(comp_stat.st_mode):
-                        return (
-                            None,
-                            STATUS_UNSUPPORTED,
-                            (
-                                "intermediate symlink substitution cannot be "
-                                "descriptor-verified on this platform"
-                            ),
-                        )
-        except (OSError, ValueError):
-            pass
+            except (OSError, ValueError) as exc:
+                # §3B: a containment-verification FAILURE must never
+                # silently fall through to reading.
+                return None, STATUS_UNSUPPORTED, f"descriptor containment check failed: {exc}"
+        except (OSError, ValueError) as exc:
+            return None, STATUS_UNREADABLE, f"descriptor link probe failed: {exc}"
 
         allowed = min(size, MAX_FILE_BYTES) + 1
         chunks: list[bytes] = []
@@ -1106,6 +1094,13 @@ def load_automation_catalog(config_path: str | None) -> dict[str, Any]:
         if status == STATUS_ABSENT:
             pass
         elif status != STATUS_OK or doc is None:
+            # §3B: the root admission refusal carries its typed detail into
+            # the public unsupported evidence (same boundary as _read_doc).
+            _note_unsupported(
+                unsupported,
+                f"configuration_{status}",
+                f"configuration.yaml: {_detail or 'admission refused'}",
+            )
             state.coverage_incomplete = True
         else:
             doc.rel_path = "configuration.yaml"
@@ -1379,27 +1374,13 @@ def _walk_packages(
                 state.coverage_incomplete = True
         for key_text in sorted(winners):
             winner_doc, winner_node = winners[key_text]
-            if _is_automation_key(key_text):
-                # Gen-10 (isolated-acceptance finding): a package top-level
-                # `automation*` key carries the DOMAIN CONFIGURATION — a
-                # list of automations or a single automation mapping — not
-                # a nested package payload. Route it through the automation
-                # section walker like every other automation section.
-                # Provenance: the PACKAGE is the blueprint FILE (stem), and
-                # source_type is "package" — not the domain key name.
-                _walk_automation_section(
-                    winner_node,
-                    winner_doc,
-                    state,
-                    frozenset({winner_doc.real_path, *chain}),
-                    {
-                        "config_key": key_text,
-                        "package": os.path.splitext(os.path.basename(winner_doc.rel_path))[0],
-                        "source_type": "package",
-                    },
-                    1,
-                )
-                continue
+            # §3C: include_dir_merge_named packages provide PACKAGE-NAME
+            # KEYS whose values are the domain configuration (e.g.
+            # `security: {automation: [...]}`). The top-level `automation`
+            # key inside a FILE belongs to the include_dir_named family,
+            # not here. A non-mapping value under a package key is typed
+            # as an invalid package payload — never silently promoted to a
+            # valid configured owner.
             _walk_package_value(
                 winner_node,
                 key_text,
