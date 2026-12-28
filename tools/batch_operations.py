@@ -21,13 +21,27 @@ from typing import Any
 
 import yaml
 
-from tools.automations import _get_automation_by_id_or_alias, _load_automations
+from tools.automation_resolution import resolve as _contract_resolve
+from tools.automation_sources import (
+    SOURCE_ERROR_STATUSES,
+    load_automation_catalog,
+)
+from tools.automation_sources import (
+    registry_snapshot as _registry_snapshot,
+)
+from tools.automations import (
+    _automation_observations,
+    _outcome_core_fields,
+    _typed_source_gaps,
+)
 from tools.utils import (
+    RedactionLimitError,
     _error_response,
     _success_response,
     get_registry_entities,
     load_registry,
     make_ha_request,
+    safe_yaml_dump,
 )
 from tools.yaml_utils import load_yaml_file
 
@@ -598,23 +612,11 @@ async def _do_bulk_search_entities(
 
 async def _do_get_automation_codes_batch(config_path: str, automation_ids: str) -> str:
     """
-    BATCH - Get YAML code for multiple automations in one call.
+    BATCH - Get redacted YAML code for multiple automations in one call.
 
-    Loads automations.yaml once and returns the code (without 'id' field)
-    for each requested automation. Much more efficient than calling
-    get_automation_code N times in sequence.
-
-    Args:
-        config_path: Path to HA config directory
-        automation_ids: Comma-separated list of automation aliases or IDs
-
-    Returns:
-        JSON with results keyed by each input automation_id, plus summary and errors
-
-    Example:
-        automation_ids="Motion Light Kitchen,Powiadomienie o kodzie IR"
-
-    Token savings: ~70% vs N individual get_automation_code calls
+    Each selector is qualified through the central resolution contract;
+    per-item outcomes carry their own identity status and coverage so
+    incomplete discovery is never reported as a plain not-found.
     """
     start_time = time.time()
 
@@ -626,36 +628,131 @@ async def _do_get_automation_codes_batch(config_path: str, automation_ids: str) 
     if not ids:
         return _error_response("No automation IDs provided")
 
-    try:
-        data = _load_automations(config_path)
-    except Exception as e:
-        return _error_response(f"Failed to load automations.yaml: {e}")
+    catalog = load_automation_catalog(config_path)
+    # §5A: hard catalog errors no longer refuse the WHOLE batch — the
+    # single-code consumer qualifies a positive witness beside an unrelated
+    # malformed include through the central contract, and batch items now
+    # get the same per-item treatment (typed source gaps travel with every
+    # result; a selector that resolves is returned, one that cannot is
+    # qualified as not-found with the actual source status).
+    registry_rows, registry_status, registry_malformed = _registry_snapshot(config_path)
+    observations = _automation_observations(
+        catalog,
+        registry_rows,
+        registry_status,
+        registry_malformed,
+        None,
+        "not_queried",
+    )
 
-    results = {}
-    errors = []
+    coverage = {
+        "traversal_complete": bool(catalog["coverage"]["traversal_complete"]),
+        "required_missing": list(catalog["coverage"]["required_missing"]),
+        "limits_hit": list(catalog["coverage"].get("limits_hit", [])),
+    }
+    source_gaps = _typed_source_gaps(catalog)
+
+    results: dict[str, dict[str, Any]] = {}
+    errors: list[dict[str, Any]] = []
     found_count = 0
 
     for automation_id in ids:
-        item = _get_automation_by_id_or_alias(data, automation_id)
-        if not item:
-            errors.append({"automation_id": automation_id, "error": "not found"})
-            results[automation_id] = {"found": False, "error": "Automation not found"}
-        else:
-            clean_item = item.copy()
-            auto_id_value = clean_item.pop("id", None)
-            code = yaml.dump(
-                clean_item,
-                allow_unicode=True,
-                default_flow_style=False,
-                sort_keys=False,
+        outcome = _contract_resolve(automation_id, observations)
+
+        if outcome.identity_status.value == "invalid_identifier":
+            errors.append({"automation_id": automation_id, "error": "invalid identifier"})
+            results[automation_id] = {
+                "found": False,
+                "error": f"Invalid automation identifier: {automation_id!r}",
+                **_outcome_core_fields(outcome),
+                "coverage": coverage,
+                **source_gaps,
+            }
+            continue
+
+        if outcome.conflicts:
+            conflict_entries: list[dict[str, str]] = [
+                {"kind": c.kind.value, "detail": c.detail} for c in outcome.conflicts
+            ]
+            errors.append(
+                {
+                    "automation_id": automation_id,
+                    "error": "identity conflict",
+                    "conflicts": conflict_entries,
+                }
             )
             results[automation_id] = {
-                "found": True,
-                "alias": item.get("alias"),
-                "automation_id": auto_id_value,
-                "code": code,
+                "found": False,
+                "error": "Ambiguous automation identity; see conflicts",
+                **_outcome_core_fields(outcome),
+                "coverage": coverage,
+                # G7-F05: the COMPLETE typed source-gap fragment travels with
+                # conflict items too (source_status, unsupported, missing).
+                **source_gaps,
             }
-            found_count += 1
+            continue
+
+        item = outcome.record.item if outcome.record else None
+        owner = outcome.record
+
+        if not item or not outcome.claims.can_claim_source_available:
+            if outcome.identity_status.value == "absence_unverified":
+                qualified_error = (
+                    "Automation not found; absence cannot be verified because "
+                    "discovery was incomplete"
+                )
+                catalog_status = str(catalog.get("status", "ok"))
+                source_status = (
+                    catalog_status if catalog_status in SOURCE_ERROR_STATUSES else "partial"
+                )
+            elif owner is None and outcome.entity_id:
+                qualified_error = "Registry-only owner; no accessible local source record"
+                source_status = None
+            else:
+                qualified_error = "Automation not found"
+                source_status = None
+            errors.append({"automation_id": automation_id, "error": "not found"})
+            results[automation_id] = {
+                "found": False,
+                "error": qualified_error,
+                **_outcome_core_fields(outcome),
+                "coverage": coverage,
+                # G6-F03: per-item qualification wins over catalog defaults.
+                "source_status": source_status or source_gaps.get("source_status"),
+                "source_unsupported": source_gaps.get("source_unsupported"),
+                "required_missing": source_gaps.get("required_missing"),
+            }
+            continue
+
+        clean_item = dict(item)
+        auto_id_value = clean_item.pop("id", None)
+        try:
+            code = safe_yaml_dump(clean_item)
+        except RedactionLimitError as exc:
+            errors.append({"automation_id": automation_id, "error": f"output budget: {exc}"})
+            # G5-F04: an output-budget refusal is not a found record — keep
+            # found_count and found consistent with the error count.
+            results[automation_id] = {
+                "found": False,
+                "error": f"Record exceeds the public output budget: {exc}",
+                "identity_status": outcome.identity_status.value,
+                "coverage": coverage,
+                **source_gaps,
+            }
+            continue
+        results[automation_id] = {
+            "found": True,
+            "alias": clean_item.get("alias"),
+            "automation_id": auto_id_value,
+            "code": code,
+            "identity_status": outcome.identity_status.value,
+            "source_type": owner.source_type if owner else None,
+            "source_path": owner.source_path if owner else None,
+            "package": owner.package if owner else None,
+            "coverage": coverage,
+            **source_gaps,
+        }
+        found_count += 1
 
     execution_time = (time.time() - start_time) * 1000
 
@@ -666,6 +763,8 @@ async def _do_get_automation_codes_batch(config_path: str, automation_ids: str) 
             "error_count": len(errors),
             "results": results,
             "errors": errors,
+            "registry_status": registry_status,
+            "coverage": coverage,
             "metadata": {
                 "execution_time_ms": round(execution_time, 2),
                 "token_savings_vs_individual": f"~{min(70, 40 + len(ids) * 10)}%",

@@ -4,6 +4,7 @@ diagnostics (new), devices (new), storage (new), dev_tools (new).
 """
 
 import json
+import pathlib
 from datetime import UTC, datetime, timedelta
 from io import StringIO
 from unittest.mock import mock_open, patch
@@ -1162,11 +1163,10 @@ class TestSearchAutomationsByCategory:
         }
 
     def test_search_by_category_name(self, mock_mcp, config_path, ha_url, ha_token):
-        import yaml
 
-        from tools.yaml_utils import HomeAssistantLoader
-
-        parsed_autos = yaml.load(CATEGORY_AUTOS_YAML, Loader=HomeAssistantLoader) or []
+        (pathlib.Path(config_path) / "automations.yaml").write_text(
+            CATEGORY_AUTOS_YAML, encoding="utf-8"
+        )
         register_automation_tools(mock_mcp, config_path, ha_url, ha_token)
 
         def mock_load_registry(name, path_):
@@ -1177,7 +1177,6 @@ class TestSearchAutomationsByCategory:
             return {"data": {}}
 
         with (
-            patch("tools.automations._load_automations", return_value=parsed_autos),
             patch("tools.automations.load_registry", side_effect=mock_load_registry),
         ):
             tool = mock_mcp._tools["search_automations"]
@@ -1191,11 +1190,10 @@ class TestSearchAutomationsByCategory:
         assert "Security Alarm" not in aliases
 
     def test_search_by_category_id(self, mock_mcp, config_path, ha_url, ha_token):
-        import yaml
 
-        from tools.yaml_utils import HomeAssistantLoader
-
-        parsed_autos = yaml.load(CATEGORY_AUTOS_YAML, Loader=HomeAssistantLoader) or []
+        (pathlib.Path(config_path) / "automations.yaml").write_text(
+            CATEGORY_AUTOS_YAML, encoding="utf-8"
+        )
         register_automation_tools(mock_mcp, config_path, ha_url, ha_token)
 
         def mock_load_registry(name, path_):
@@ -1206,7 +1204,6 @@ class TestSearchAutomationsByCategory:
             return {"data": {}}
 
         with (
-            patch("tools.automations._load_automations", return_value=parsed_autos),
             patch("tools.automations.load_registry", side_effect=mock_load_registry),
         ):
             tool = mock_mcp._tools["search_automations"]
@@ -1217,11 +1214,10 @@ class TestSearchAutomationsByCategory:
         assert data["results"][0]["alias"] == "Security Alarm"
 
     def test_search_by_nonexistent_category(self, mock_mcp, config_path, ha_url, ha_token):
-        import yaml
 
-        from tools.yaml_utils import HomeAssistantLoader
-
-        parsed_autos = yaml.load(CATEGORY_AUTOS_YAML, Loader=HomeAssistantLoader) or []
+        (pathlib.Path(config_path) / "automations.yaml").write_text(
+            CATEGORY_AUTOS_YAML, encoding="utf-8"
+        )
         register_automation_tools(mock_mcp, config_path, ha_url, ha_token)
 
         def mock_load_registry(name, path_):
@@ -1232,7 +1228,6 @@ class TestSearchAutomationsByCategory:
             return {"data": {}}
 
         with (
-            patch("tools.automations._load_automations", return_value=parsed_autos),
             patch("tools.automations.load_registry", side_effect=mock_load_registry),
         ):
             tool = mock_mcp._tools["search_automations"]

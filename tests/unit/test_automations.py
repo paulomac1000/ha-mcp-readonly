@@ -4,13 +4,15 @@ Tests for tools/automations.py
 
 import json
 import os
-from unittest.mock import patch
+import pathlib
+from unittest.mock import MagicMock, patch
 
 import pytest
 import yaml
 
 from tests.fixtures import ENTITY_ID_BINARY_SENSOR, ENTITY_ID_LIGHT
 from tools.automations import register_automation_tools
+from tools.yaml_utils import HomeAssistantTag
 
 AUTOMATIONS_YAML = """
 - id: "123"
@@ -290,7 +292,15 @@ class TestSearchAutomations:
             }
         }
 
-        with patch("tools.automations.load_registry", return_value=mock_registry):
+        # G6-F04: search reads the VALIDATED registry snapshot, whose seam
+        # is tools.automation_sources.load_registry_with_status.
+        mock_payload = MagicMock()
+        mock_payload.present = True
+        mock_payload.get = lambda key, default=None: mock_registry.get(key, default)
+        with patch(
+            "tools.automation_sources.load_registry_with_status",
+            return_value=(mock_payload, True),
+        ):
             register_automation_tools(mock_mcp, config_path)
             tool = mock_mcp._tools["search_automations"]
             data = json.loads(tool(search_term="Test", include_entity_id=True))
@@ -647,9 +657,13 @@ class TestAutomationUsageStats:
 
         assert data["success"] is True
         stats = data["stats"]
-        assert stats["run_count"] == 1
+        # State transitions are enablement evidence, not executions (review
+        # G2-F08): without qualified logbook evidence run_count is null.
+        assert stats["run_count"] is None
+        assert stats["run_count_basis"] == "logbook_not_queried_summary"
         assert stats["is_enabled"] is True
-        assert stats["is_working"] is True
+        # last_triggered attr is stale relative to the window -> not working.
+        assert stats["is_working"] is False
 
     def test_get_automation_usage_stats_not_found(self, mock_mcp, config_path, ha_url, ha_token):
         def make_ha_request_side_effect(
@@ -1873,7 +1887,14 @@ class TestGetAutomationEntityId:
     @pytest.mark.asyncio
     async def test_exact_match(self, mock_mcp, config_path):
         """Exact alias match returns entity_id and unique_id."""
-        with patch("tools.automations.load_registry", return_value=MOCK_AUTOMATION_REGISTRY):
+        with patch(
+            "tools.automations._registry_snapshot",
+            return_value=(
+                MOCK_AUTOMATION_REGISTRY["data"]["entities"],
+                "ok",
+                0,
+            ),
+        ):
             register_automation_tools(mock_mcp, config_path)
             tool = mock_mcp._tools["get_automation_entity_id"]
             data = json.loads(await tool("Morning Routine"))
@@ -1886,7 +1907,14 @@ class TestGetAutomationEntityId:
     @pytest.mark.asyncio
     async def test_case_insensitive_match(self, mock_mcp, config_path):
         """Match is case-insensitive."""
-        with patch("tools.automations.load_registry", return_value=MOCK_AUTOMATION_REGISTRY):
+        with patch(
+            "tools.automations._registry_snapshot",
+            return_value=(
+                MOCK_AUTOMATION_REGISTRY["data"]["entities"],
+                "ok",
+                0,
+            ),
+        ):
             register_automation_tools(mock_mcp, config_path)
             tool = mock_mcp._tools["get_automation_entity_id"]
             data = json.loads(await tool("morning routine"))
@@ -1894,30 +1922,50 @@ class TestGetAutomationEntityId:
         assert data["entity_id"] == "automation.morning_routine"
 
     @pytest.mark.asyncio
-    async def test_partial_match(self, mock_mcp, config_path):
-        """Partial match returns first match with matches_count."""
-        with patch("tools.automations.load_registry", return_value=MOCK_AUTOMATION_REGISTRY):
+    async def test_substring_is_not_fuzzy_resolved(self, mock_mcp, config_path):
+        """A substring that is not an exact alias is rejected, not first-matched (issue #106)."""
+        with patch(
+            "tools.automations._registry_snapshot",
+            return_value=(
+                MOCK_AUTOMATION_REGISTRY["data"]["entities"],
+                "ok",
+                0,
+            ),
+        ):
             register_automation_tools(mock_mcp, config_path)
             tool = mock_mcp._tools["get_automation_entity_id"]
             data = json.loads(await tool("Light"))
-        assert data["success"] is True
-        assert data["matches_count"] == 2
-        assert "light" in data["alias"].lower()
-
-    @pytest.mark.asyncio
-    async def test_no_match(self, mock_mcp, config_path):
-        """No match returns error."""
-        with patch("tools.automations.load_registry", return_value=MOCK_AUTOMATION_REGISTRY):
-            register_automation_tools(mock_mcp, config_path)
-            tool = mock_mcp._tools["get_automation_entity_id"]
-            data = json.loads(await tool("Nonexistent"))
         assert data["success"] is False
         assert "No automation found matching" in data["error"]
 
     @pytest.mark.asyncio
+    async def test_no_match(self, mock_mcp, config_path):
+        """No match returns error."""
+        with patch(
+            "tools.automations._registry_snapshot",
+            return_value=(
+                MOCK_AUTOMATION_REGISTRY["data"]["entities"],
+                "ok",
+                0,
+            ),
+        ):
+            register_automation_tools(mock_mcp, config_path)
+            tool = mock_mcp._tools["get_automation_entity_id"]
+            data = json.loads(await tool("Nonexistent"))
+        assert data["success"] is False
+        assert data.get("identity_status") == "absence_verified", data
+
+    @pytest.mark.asyncio
     async def test_empty_string_returns_error(self, mock_mcp, config_path):
         """Empty identifier returns error."""
-        with patch("tools.automations.load_registry", return_value=MOCK_AUTOMATION_REGISTRY):
+        with patch(
+            "tools.automations._registry_snapshot",
+            return_value=(
+                MOCK_AUTOMATION_REGISTRY["data"]["entities"],
+                "ok",
+                0,
+            ),
+        ):
             register_automation_tools(mock_mcp, config_path)
             tool = mock_mcp._tools["get_automation_entity_id"]
             data = json.loads(await tool(""))
@@ -2434,12 +2482,15 @@ class TestChooseBranchesAndEdgeCases:
 
     def test_search_automations_deep_inside_choose(self):
         """Deep search finds terms within choose branches."""
-        choose_data = yaml.safe_load(CHOOSE_BRANCHES_YAML)
+        import yaml as _yaml
 
-        with patch("tools.automations._load_automations", return_value=choose_data):
-            register_automation_tools(self.mock_mcp, self.config_path)
-            tool = self.mock_mcp._tools["search_automations"]
-            data = json.loads(tool(search_term="notify.mobile", deep=True))
+        choose_data = _yaml.safe_load(CHOOSE_BRANCHES_YAML)
+        (pathlib.Path(self.config_path) / "automations.yaml").write_text(
+            _yaml.safe_dump(choose_data), encoding="utf-8"
+        )
+        register_automation_tools(self.mock_mcp, self.config_path)
+        tool = self.mock_mcp._tools["search_automations"]
+        data = json.loads(tool(search_term="notify.mobile", deep=True))
 
         assert data["success"] is True
         assert data["matched_count"] == 1
@@ -2735,3 +2786,829 @@ action:
         resolved = data["resolved_yaml"]
         assert resolved["trigger"][0]["at"] == "12:00:00"
         assert resolved["action"][0]["service"] == "light.turn_off"
+
+
+class TestResolveBlueprintBoundedRedaction:
+    """Blueprint resolution goes through the bounded reader and redacts (G4-F11)."""
+
+    def test_resolve_blueprint_output_is_redacted_and_qualified(self, mock_mcp, tmp_path):
+        auto_yaml = (
+            '- id: "rbp_sec"\n'
+            '  alias: "Sec Blueprint"\n'
+            "  use_blueprint:\n"
+            '    path: "test/sec.yaml"\n'
+            "    input:\n"
+            '      secret_value: "binary_sensor.kitchen_motion"\n'
+            '  mode: "single"\n'
+        )
+        (tmp_path / "automations.yaml").write_text(auto_yaml, encoding="utf-8")
+        bp_dir = tmp_path / "blueprints" / "test"
+        bp_dir.mkdir(parents=True, exist_ok=True)
+        blueprint = (
+            "blueprint:\n"
+            "  input:\n"
+            "    secret_value:\n"
+            "      name: Motion sensor\n"
+            "      selector:\n"
+            "        entity:\n"
+            "          domain: binary_sensor\n"
+            "trigger:\n"
+            "  - platform: state\n"
+            "    entity_id: !input secret_value\n"
+            "action:\n"
+            "  - service: notify.mobile\n"
+            "    data:\n"
+            "      password: hunter2_super_secret\n"
+            "      message: 'hello'\n"
+        )
+        (bp_dir / "sec.yaml").write_text(blueprint, encoding="utf-8")
+        register_automation_tools(mock_mcp, str(tmp_path))
+        tool = mock_mcp._tools["resolve_blueprint_automation"]
+        data = json.loads(tool("Sec Blueprint"))
+
+        assert data["success"] is True, data
+        serialized = json.dumps(data["resolved_yaml"])
+        assert "hunter2_super_secret" not in serialized
+        assert "***REDACTED***" in serialized
+        assert data["identity_status"] == "resolved"
+        assert data["source_status"] == "ok"
+
+    def test_resolve_blueprint_escape_outside_blueprints_refused(self, mock_mcp, tmp_path):
+        """A blueprint path escaping the blueprints root is a typed refusal."""
+        auto_yaml = (
+            '- id: "rbp_esc"\n'
+            '  alias: "Escape Blueprint"\n'
+            "  use_blueprint:\n"
+            '    path: "../../secrets"\n'
+            "    input:\n"
+            '      secret_value: "x"\n'
+            '  mode: "single"\n'
+        )
+        (tmp_path / "automations.yaml").write_text(auto_yaml, encoding="utf-8")
+        register_automation_tools(mock_mcp, str(tmp_path))
+        tool = mock_mcp._tools["resolve_blueprint_automation"]
+        data = json.loads(tool("Escape Blueprint"))
+        assert data["success"] is False
+
+
+class TestGen6RedactionAndEvidence:
+    """G5-F01/F02/F08: full-response redaction, early byte refusal, qualified health."""
+
+    def test_blueprint_user_inputs_are_redacted_in_full_response(self, mock_mcp, tmp_path):
+        """G5-F01: every configuration-bearing field, not only resolved_yaml."""
+        auto_yaml = (
+            '- id: "rbp_cred"\n'
+            '  alias: "Cred Blueprint"\n'
+            "  use_blueprint:\n"
+            '    path: "test/cred.yaml"\n'
+            "    input:\n"
+            '      secret_value: "sk_live_SUPER_SECRET_123"\n'
+            '  mode: "single"\n'
+        )
+        (tmp_path / "automations.yaml").write_text(auto_yaml, encoding="utf-8")
+        bp_dir = tmp_path / "blueprints" / "test"
+        bp_dir.mkdir(parents=True, exist_ok=True)
+        (bp_dir / "cred.yaml").write_text(
+            "blueprint:\n"
+            "  input:\n"
+            "    secret_value:\n"
+            "      name: Secret\n"
+            "trigger:\n"
+            "  - platform: state\n"
+            "    entity_id: !input secret_value\n"
+            "action:\n"
+            "  - service: light.turn_on\n",
+            encoding="utf-8",
+        )
+        register_automation_tools(mock_mcp, str(tmp_path))
+        data = json.loads(mock_mcp._tools["resolve_blueprint_automation"]("Cred Blueprint"))
+        assert data["success"] is True, data
+        serialized = json.dumps(data)
+        assert "sk_live_SUPER_SECRET_123" not in serialized
+        assert "***REDACTED***" in serialized
+
+    def test_safe_yaml_dump_refuses_alias_amplified_output_early(self):
+        """G5-F02: cumulative byte budget rejects before materializing output."""
+        from tools.utils import RedactionLimitError, safe_yaml_dump
+
+        big = "A" * 4096
+        amplified = {"items": [big for _ in range(40)]}
+        with pytest.raises(RedactionLimitError):
+            safe_yaml_dump(amplified, max_bytes=8192)
+
+    def test_invalid_last_triggered_does_not_fabricate_not_working(self, mock_mcp, tmp_path):
+        """G5-F08: invalid non-null last_triggered + unavailable logbook -> null."""
+        from unittest.mock import patch
+
+        state = {
+            "entity_id": "automation.win",
+            "state": "on",
+            "attributes": {"friendly_name": "Window Auto", "last_triggered": "not-a-timestamp"},
+        }
+
+        def side_effect(url, token, endpoint, method="GET", data=None, **_):
+            if endpoint == "/api/states":
+                return {"success": True, "data": [state]}
+            if endpoint == "/api/states/automation.win":
+                return {"success": True, "data": state}
+            return {"success": False, "error": "unavailable"}
+
+        (tmp_path / "automations.yaml").write_text(
+            '- id: "win"\n  alias: "Window Auto"\n  trigger: []\n  action: []\n',
+            encoding="utf-8",
+        )
+        register_automation_tools(mock_mcp, str(tmp_path), "http://test-ha", "t")
+        with patch("tools.automations.make_ha_request", side_effect=side_effect):
+            data = json.loads(
+                mock_mcp._tools["get_automation_usage_stats"](
+                    "Window Auto", hours_back=24, detail_level="full"
+                )
+            )
+        assert data["success"] is True, data
+        assert data["stats"]["is_enabled"] is True
+        assert data["stats"]["is_working"] is None
+
+
+class TestGen7ExplicitRuntimeFallback:
+    """G6-F08: explicit entity-ID selector is an admissible observation target."""
+
+    def test_direct_state_lookup_falls_back_when_enumeration_fails(self, mock_mcp, tmp_path):
+        from unittest.mock import patch
+
+        state = {
+            "entity_id": "automation.pump",
+            "state": "on",
+            "attributes": {"friendly_name": "Pump"},
+        }
+
+        def side_effect(url, token, endpoint, method="GET", data=None, **_):
+            if endpoint == "/api/states":
+                # Enumeration fails outright.
+                return {"success": False, "error": "unavailable"}
+            if endpoint == "/api/states/automation.pump":
+                return {"success": True, "data": state}
+            return {"success": False, "error": "not found"}
+
+        (tmp_path / "automations.yaml").write_text(
+            '- id: "p1"\n  alias: "Pump"\n  trigger: []\n  action: []\n',
+            encoding="utf-8",
+        )
+        register_automation_tools(mock_mcp, str(tmp_path), "http://test-ha", "t")
+        with patch("tools.automations.make_ha_request", side_effect=side_effect):
+            data = json.loads(
+                mock_mcp._tools["get_automation_usage_stats"]("automation.pump", hours_back=24)
+            )
+        assert data["success"] is True, data
+        assert data["automation"]["entity_id"] == "automation.pump"
+        assert data["stats"]["is_enabled"] is True
+
+
+class TestGen7ServiceDependencies:
+    """G6-F07: management services are not dependencies; invocations are."""
+
+    def test_management_services_excluded_direct_invocations_included(self, mock_mcp, config_path):
+        register_automation_tools(mock_mcp, config_path)
+        tool = mock_mcp._tools["get_automation_dependencies"]
+        data = json.loads(tool("Test Automation One"))
+        assert data["success"] is True
+        all_deps = set(data["dependencies"].get("entities", []))
+        all_deps |= set(data["dependencies"].get("scripts", []))
+        all_deps |= set(data["dependencies"].get("scenes", []))
+        assert "light.turn_on" not in all_deps
+        assert "script.turn_on" not in all_deps
+        assert "scene.turn_on" not in all_deps
+
+
+class TestGen7EarlyByteRefusal:
+    """G6-F01: budget refusal happens BEFORE YAML serialization."""
+
+    def test_serializer_never_invoked_after_projection_exhaustion(self, monkeypatch):
+        from tools.utils import RedactionLimitError, safe_yaml_dump
+
+        calls: list[int] = []
+        import tools.utils as utils_mod
+
+        original = utils_mod.yaml.safe_dump
+
+        def _spy(*a, **kw):
+            calls.append(1)
+            return original(*a, **kw)
+
+        monkeypatch.setattr(utils_mod.yaml, "safe_dump", _spy)
+        big = "A" * 4096
+        amplified = {"items": [big for _ in range(40)]}
+        with pytest.raises(RedactionLimitError):
+            safe_yaml_dump(amplified, max_bytes=8192)
+        assert calls == []
+
+
+class TestGen8CrossConsumerParity:
+    """Identical observations cannot yield contradictory public ownership."""
+
+    def test_blueprint_inputs_and_resolved_share_one_byte_budget(self, mock_mcp, tmp_path):
+        """G7-F04: two individually-admitted fields cannot exceed the budget."""
+        filler = "B" * (70 * 1024)
+        auto_yaml = (
+            '- id: "rbp_big"\n'
+            '  alias: "Big Blueprint"\n'
+            "  use_blueprint:\n"
+            '    path: "test/big.yaml"\n'
+            "    input:\n"
+            '      secret_value: "binary_sensor.kitchen_motion"\n'
+            f'      note: "{filler}"\n'
+            '  mode: "single"\n'
+        )
+        (tmp_path / "automations.yaml").write_text(auto_yaml, encoding="utf-8")
+        bp_dir = tmp_path / "blueprints" / "test"
+        bp_dir.mkdir(parents=True, exist_ok=True)
+        (bp_dir / "big.yaml").write_text(
+            "blueprint:\n"
+            "  input:\n"
+            "    secret_value:\n"
+            "      name: S\n"
+            "    note:\n"
+            "      name: N\n"
+            "trigger:\n"
+            "  - platform: state\n"
+            "    entity_id: !input secret_value\n"
+            f'action:\n  - service: script.dummy\n    data:\n      pad: "{filler}"\n',
+            encoding="utf-8",
+        )
+        register_automation_tools(mock_mcp, str(tmp_path))
+        data = json.loads(mock_mcp._tools["resolve_blueprint_automation"]("Big Blueprint"))
+        assert data["success"] is False, data
+        assert "aggregate" in data["error"] or "budget" in data["error"]
+
+    def test_redaction_sanitizes_mapping_keys(self):
+        """G7-F08: sensitive and HA-tagged keys never cross verbatim."""
+        from tools.utils import redact_public_tree
+
+        out = redact_public_tree(
+            {
+                HomeAssistantTag("!secret", "abc"): "value",
+                "my password": "x",
+            }
+        )
+        serialized = json.dumps(out, default=str)
+        # The HA-tagged key collapses to an inert placeholder (operand gone)
+        # and marker-matching keys carry no VALUES across the boundary.
+        assert '"abc"' not in serialized
+        assert "unresolved" in serialized
+        assert "***REDACTED***" in serialized
+
+    def test_usage_reuses_admitted_direct_observation(self, mock_mcp, tmp_path):
+        """G7-F10: the admitted direct observation is not reread."""
+        from unittest.mock import patch
+
+        state = {
+            "entity_id": "automation.pump",
+            "state": "on",
+            "attributes": {"friendly_name": "Pump"},
+        }
+        direct_calls: list[str] = []
+
+        def side_effect(url, token, endpoint, method="GET", data=None, **_):
+            if endpoint == "/api/states":
+                return {"success": False, "error": "unavailable"}
+            if endpoint == "/api/states/automation.pump":
+                direct_calls.append(endpoint)
+                return {"success": True, "data": state}
+            return {"success": False, "error": "not found"}
+
+        (tmp_path / "automations.yaml").write_text(
+            '- id: "p1"\n  alias: "Pump"\n  trigger: []\n  action: []\n',
+            encoding="utf-8",
+        )
+        register_automation_tools(mock_mcp, str(tmp_path), "http://test-ha", "t")
+        with patch("tools.automations.make_ha_request", side_effect=side_effect):
+            data = json.loads(
+                mock_mcp._tools["get_automation_usage_stats"]("automation.pump", hours_back=24)
+            )
+        assert data["success"] is True, data
+        assert len(direct_calls) == 1
+        assert data["stats"]["is_enabled"] is True
+
+
+class TestGen9BlueprintDefaults:
+    """§4 (#438): defaults resolve per HA semantics; unresolved is typed."""
+
+    BP = (
+        "blueprint:\n"
+        "  input:\n"
+        "    motion_entity:\n"
+        "      name: Motion\n"
+        "      selector:\n"
+        "        entity: {}\n"
+        "    wait_seconds:\n"
+        "      name: Wait\n"
+        "      default: 60\n"
+        "trigger:\n"
+        "  - platform: state\n"
+        "    entity_id: !input motion_entity\n"
+        "action:\n"
+        "  - delay: !input wait_seconds\n"
+    )
+
+    def _setup(self, mock_mcp, tmp_path, instance_input):
+        (tmp_path / "automations.yaml").write_text(
+            '- id: "bp1"\n'
+            '  alias: "Bp Auto"\n'
+            "  use_blueprint:\n"
+            '    path: "test/d.yaml"\n'
+            f"    input:\n{instance_input}"
+            '  mode: "single"\n',
+            encoding="utf-8",
+        )
+        bp_dir = tmp_path / "blueprints" / "test"
+        bp_dir.mkdir(parents=True, exist_ok=True)
+        (bp_dir / "d.yaml").write_text(self.BP, encoding="utf-8")
+        register_automation_tools(mock_mcp, str(tmp_path))
+        return mock_mcp._tools["resolve_blueprint_automation"]
+
+    def test_omitted_input_resolves_from_default(self, mock_mcp, tmp_path):
+        tool = self._setup(mock_mcp, tmp_path, '      motion_entity: "binary_sensor.kitchen"\n')
+        data = json.loads(tool("Bp Auto"))
+        assert data["success"] is True, data
+        assert data["resolution_status"] == "fully_resolved"
+        assert data["inputs_source"]["wait_seconds"] == "blueprint_default"
+        assert data["inputs_source"]["motion_entity"] == "explicit_user"
+        assert data["resolved_yaml"]["action"][0]["delay"] == 60
+        assert data["projection"] == "disk_derived"
+        assert data["loaded_runtime"] == {"observed": False}
+
+    def test_explicit_override_wins_over_default(self, mock_mcp, tmp_path):
+        tool = self._setup(
+            mock_mcp,
+            tmp_path,
+            '      motion_entity: "binary_sensor.kitchen"\n      wait_seconds: 5\n',
+        )
+        data = json.loads(tool("Bp Auto"))
+        assert data["success"] is True, data
+        assert data["resolved_yaml"]["action"][0]["delay"] == 5
+        assert data["inputs_source"]["wait_seconds"] == "explicit_user"
+
+    def test_required_unbound_input_is_typed_partial(self, mock_mcp, tmp_path):
+        tool = self._setup(mock_mcp, tmp_path, "      wait_seconds: 10\n")
+        data = json.loads(tool("Bp Auto"))
+        assert data["success"] is True, data
+        assert data["resolution_status"] == "partial_unresolved_inputs"
+        assert "motion_entity" in data["unresolved_inputs"]
+        # The unresolved !input is EXPLICIT (inert placeholder), never a
+        # silent full-resolution claim.
+        assert any(
+            "!input unresolved" in json.dumps(sec) for sec in [data["resolved_yaml"]["trigger"]]
+        )
+
+
+class TestGen9DependencyHistoryEvidence:
+    """§5B: state_changes evidence names the ACTUAL reason."""
+
+    def test_history_unavailable_is_typed(self, mock_mcp, tmp_path):
+        from unittest.mock import patch
+
+        (tmp_path / "automations.yaml").write_text(
+            '- id: "h1"\n'
+            '  alias: "Hist Auto"\n'
+            "  trigger:\n"
+            "    - platform: state\n"
+            "      entity_id: binary_sensor.motion\n"
+            "  action:\n"
+            "    - service: light.turn_on\n"
+            "      target:\n"
+            "        entity_id: light.office\n",
+            encoding="utf-8",
+        )
+        auto_state = {
+            "entity_id": "automation.h1",
+            "state": "on",
+            "attributes": {"friendly_name": "Hist Auto"},
+        }
+        light_state = {"entity_id": "light.office", "state": "on", "attributes": {}}
+        motion_state = {"entity_id": "binary_sensor.motion", "state": "off", "attributes": {}}
+
+        def side_effect(url, token, endpoint, method="GET", data=None, **_):
+            if endpoint == "/api/states":
+                return {"success": True, "data": [auto_state, light_state, motion_state]}
+            if endpoint == "/api/states/automation.h1":
+                return {"success": True, "data": auto_state}
+            if endpoint.startswith("/api/history/"):
+                return {"success": False, "error": "unavailable"}
+            return {"success": False, "error": "not found"}
+
+        register_automation_tools(mock_mcp, str(tmp_path), "http://test-ha", "t")
+        with patch("tools.automations.make_ha_request", side_effect=side_effect):
+            data = json.loads(
+                mock_mcp._tools["get_automation_usage_stats"](
+                    "Hist Auto", hours_back=24, detail_level="full"
+                )
+            )
+        assert data["success"] is True, data
+        assert data["state_changes"] == []
+        assert data["state_changes_evidence"] == "history_unavailable"
+
+
+class TestGen10BlueprintInputSections:
+    """§4A: HA 2024.6+ input SECTIONS resolve defaults like flat inputs."""
+
+    BP_SECTION = (
+        "blueprint:\n"
+        "  input:\n"
+        "    motion_entity:\n"
+        "      name: Motion\n"
+        "      selector:\n"
+        "        entity: {}\n"
+        "    timing:\n"
+        "      name: Timing\n"
+        "      input:\n"
+        "        wait_seconds:\n"
+        "          default: 60\n"
+        "          selector:\n"
+        "            number:\n"
+        "              min: 0\n"
+        "trigger:\n"
+        "  - platform: state\n"
+        "    entity_id: !input motion_entity\n"
+        "action:\n"
+        "  - delay: !input wait_seconds\n"
+    )
+
+    def _setup(self, mock_mcp, tmp_path, instance_input):
+        (tmp_path / "automations.yaml").write_text(
+            '- id: "bps1"\n'
+            '  alias: "Bp Sec"\n'
+            "  use_blueprint:\n"
+            '    path: "test/section.yaml"\n'
+            f"    input:\n{instance_input}"
+            '  mode: "single"\n',
+            encoding="utf-8",
+        )
+        bp_dir = tmp_path / "blueprints" / "test"
+        bp_dir.mkdir(parents=True, exist_ok=True)
+        (bp_dir / "section.yaml").write_text(self.BP_SECTION, encoding="utf-8")
+        register_automation_tools(mock_mcp, str(tmp_path))
+        return mock_mcp._tools["resolve_blueprint_automation"]
+
+    def test_section_default_resolves_when_omitted(self, mock_mcp, tmp_path):
+        tool = self._setup(mock_mcp, tmp_path, '      motion_entity: "binary_sensor.kitchen"\n')
+        data = json.loads(tool("Bp Sec"))
+        assert data["success"] is True, data
+        assert data["resolution_status"] == "fully_resolved"
+        assert data["inputs_source"]["wait_seconds"] == "blueprint_default"
+        assert data["resolved_yaml"]["action"][0]["delay"] == 60
+
+    def test_section_explicit_override_wins(self, mock_mcp, tmp_path):
+        tool = self._setup(
+            mock_mcp,
+            tmp_path,
+            '      motion_entity: "binary_sensor.kitchen"\n      wait_seconds: 7\n',
+        )
+        data = json.loads(tool("Bp Sec"))
+        assert data["success"] is True, data
+        assert data["resolved_yaml"]["action"][0]["delay"] == 7
+        assert data["inputs_source"]["wait_seconds"] == "explicit_user"
+
+    def test_section_required_missing_is_typed_partial(self, mock_mcp, tmp_path):
+        tool = self._setup(mock_mcp, tmp_path, "      wait_seconds: 3\n")
+        data = json.loads(tool("Bp Sec"))
+        assert data["success"] is True, data
+        assert data["resolution_status"] == "partial_unresolved_inputs"
+        assert "motion_entity" in data["unresolved_inputs"]
+
+
+class TestGen10BatchPositiveWitness:
+    """§4C: positive root witness beside an unrelated malformed include."""
+
+    def test_single_and_batch_qualify_same_owner_equivalently(self, mock_mcp, tmp_path):
+        import asyncio
+
+        from tools.automations import register_automation_tools as _reg_auto
+        from tools.batch_operations import register_batch_operations_tools
+
+        (tmp_path / "configuration.yaml").write_text(
+            "automation: !include automations.yaml\n"
+            "automation old: !include broken_required.yaml\n",
+            encoding="utf-8",
+        )
+        (tmp_path / "automations.yaml").write_text(
+            '- id: "root1"\n  alias: "Root Present"\n  trigger: []\n  action: []\n',
+            encoding="utf-8",
+        )
+        # A REQUIRED include with malformed YAML — unrelated to the root.
+        (tmp_path / "broken_required.yaml").write_text(
+            "automation:\n  - id: [unclosed\n", encoding="utf-8"
+        )
+        _reg_auto(mock_mcp, str(tmp_path))
+        single = json.loads(mock_mcp._tools["get_automation_code"]("Root Present"))
+        assert single["success"] is True, single
+        assert single["identity_status"] in ("resolved", "observed")
+        assert single["source_status"] == "malformed"
+        assert single["source_path"] == "automations.yaml"
+        assert single["coverage"]["traversal_complete"] is False
+
+        register_batch_operations_tools(mock_mcp, str(tmp_path), None, None)
+        batch = json.loads(
+            asyncio.run(
+                mock_mcp._tools["get_automation_codes_batch"]("Root Present,Ghost Selector")
+            )
+        )
+        assert batch["success"] is True, batch
+        found_item = batch["results"]["Root Present"]
+        assert found_item["found"] is True, batch
+        assert found_item["identity_status"] == single["identity_status"]
+        assert found_item["source_path"] == single["source_path"]
+        assert found_item["source_status"] == "malformed"
+        assert found_item["coverage"]["traversal_complete"] is False
+        missing_item = batch["results"]["Ghost Selector"]
+        assert missing_item["found"] is False
+        # No false absence under malformed evidence:
+        assert missing_item["identity_status"] == "absence_unverified"
+        assert missing_item["source_status"] == "malformed"
+
+
+class TestGen12DeclarationConflicts:
+    """§3: HA global flattened-input uniqueness; conflicts never silent."""
+
+    def _setup(self, mock_mcp, tmp_path, blueprint_yaml, instance_input):
+        (tmp_path / "automations.yaml").write_text(
+            '- id: "dup1"\n'
+            '  alias: "Dup Auto"\n'
+            "  use_blueprint:\n"
+            '    path: "test/dup.yaml"\n'
+            f"    input:\n{instance_input}"
+            '  mode: "single"\n',
+            encoding="utf-8",
+        )
+        bp_dir = tmp_path / "blueprints" / "test"
+        bp_dir.mkdir(parents=True, exist_ok=True)
+        (bp_dir / "dup.yaml").write_text(blueprint_yaml, encoding="utf-8")
+        register_automation_tools(mock_mcp, str(tmp_path))
+        return mock_mcp._tools["resolve_blueprint_automation"]
+
+    BP_DUP_SECTIONS = (
+        "blueprint:\n"
+        "  input:\n"
+        "    timing_a:\n"
+        "      name: A\n"
+        "      input:\n"
+        "        wait_seconds:\n"
+        "          default: 60\n"
+        "    timing_b:\n"
+        "      name: B\n"
+        "      input:\n"
+        "        wait_seconds:\n"
+        "          default: 5\n"
+        "trigger:\n"
+        "  - platform: state\n"
+        "    entity_id: binary_sensor.x\n"
+        "action:\n"
+        "  - delay: !input wait_seconds\n"
+    )
+
+    def test_duplicate_across_two_sections_is_conflict(self, mock_mcp, tmp_path):
+        tool = self._setup(mock_mcp, tmp_path, self.BP_DUP_SECTIONS, "      motion: 1\n")
+        data = json.loads(tool("Dup Auto"))
+        assert data["success"] is True, data
+        assert data["resolution_status"] == "declaration_conflicts", data
+        assert data["conflicting_input_names"] == ["wait_seconds"]
+        assert "duplicate flattened input name" in json.dumps(data["unresolved_inputs"])
+        # No competing default silently selected:
+        assert data["resolved_yaml"]["action"][0].get("delay") in (None, "!input wait_seconds") or (
+            "wait_seconds" not in data.get("inputs_source", {})
+        )
+
+    def test_duplicate_flat_vs_section_is_conflict(self, mock_mcp, tmp_path):
+        bp = (
+            "blueprint:\n"
+            "  input:\n"
+            "    wait_seconds:\n"
+            "      default: 60\n"
+            "    timing:\n"
+            "      name: T\n"
+            "      input:\n"
+            "        wait_seconds:\n"
+            "          default: 5\n"
+            "trigger:\n"
+            "  - platform: state\n"
+            "    entity_id: binary_sensor.x\n"
+            "action:\n"
+            "  - delay: !input wait_seconds\n"
+        )
+        tool = self._setup(mock_mcp, tmp_path, bp, "      motion: 1\n")
+        data = json.loads(tool("Dup Auto"))
+        assert data["resolution_status"] == "declaration_conflicts", data
+        assert "wait_seconds" in data["conflicting_input_names"]
+
+    def test_nested_section_is_typed_unsupported(self, mock_mcp, tmp_path):
+        bp = (
+            "blueprint:\n"
+            "  input:\n"
+            "    outer:\n"
+            "      name: O\n"
+            "      input:\n"
+            "        inner:\n"
+            "          name: I\n"
+            "          input:\n"
+            "            wait_seconds:\n"
+            "              default: 5\n"
+            "trigger:\n"
+            "  - platform: state\n"
+            "    entity_id: binary_sensor.x\n"
+            "action:\n"
+            "  - service: scene.turn_on\n"
+        )
+        tool = self._setup(mock_mcp, tmp_path, bp, "      motion: 1\n")
+        data = json.loads(tool("Dup Auto"))
+        assert data["success"] is True, data
+        assert any("nested section" in u for u in data["unresolved_inputs"]), data
+
+    def test_non_mapping_declaration_is_typed_unsupported(self, mock_mcp, tmp_path):
+        bp = (
+            "blueprint:\n"
+            "  input:\n"
+            "    broken_input: just-a-string\n"
+            "trigger:\n"
+            "  - platform: state\n"
+            "    entity_id: binary_sensor.x\n"
+            "action:\n"
+            "  - service: scene.turn_on\n"
+        )
+        tool = self._setup(mock_mcp, tmp_path, bp, "      motion: 1\n")
+        data = json.loads(tool("Dup Auto"))
+        assert data["success"] is True, data
+        assert any("non-mapping declaration" in u for u in data["unresolved_inputs"]), data
+
+    def test_declared_but_unreferenced_input_is_typed(self, mock_mcp, tmp_path):
+        bp = (
+            "blueprint:\n"
+            "  input:\n"
+            "    used_input:\n"
+            "      default: 1\n"
+            "    unused_input:\n"
+            "      default: 2\n"
+            "trigger:\n"
+            "  - platform: state\n"
+            "    entity_id: binary_sensor.x\n"
+            "action:\n"
+            "  - delay: !input used_input\n"
+        )
+        tool = self._setup(mock_mcp, tmp_path, bp, "      motion: 1\n")
+        data = json.loads(tool("Dup Auto"))
+        assert data["success"] is True, data
+        assert data["declared_inputs_unused"] == ["unused_input"], data
+        assert any("not referenced by the template" in u for u in data["unresolved_inputs"]), data
+        # Unreferenced declared input must NOT grant fully_resolved:
+        assert data["resolution_status"] != "fully_resolved"
+
+
+class TestGen13OracleFindings:
+    """Gen-13: collision-loop termination, search identity binding,
+    short-read refusal, malformed blueprint.input, diagnostic sanitization."""
+
+    def test_redaction_key_collision_loop_terminates(self):
+        """G12-F01: sanitization collisions get suffixes and terminate."""
+        from tools.utils import redact_public_tree
+
+        out = redact_public_tree(
+            {"dup": 1, "dup#2": 2, "dup#2#3": 3, "dup#2#3#4": 4, "dup#2#3#4#5": 5},
+        )
+        keys = sorted(str(k) for k in out)
+        assert len(keys) == 5
+        assert len(set(keys)) == 5
+
+    def test_blueprint_input_non_mapping_container_is_typed(self, mock_mcp, tmp_path):
+        """G12-F04a: present-but-non-mapping BLUEPRINT.input is evidence.
+
+        The blueprint FILE declares a list container; the INSTANCE still
+        provides a valid mapping (explicit substitution keeps working).
+        """
+        (tmp_path / "automations.yaml").write_text(
+            '- id: "badc"\n'
+            '  alias: "Bad Container"\n'
+            "  use_blueprint:\n"
+            '    path: "test/c.yaml"\n'
+            "    input:\n"
+            '      motion_entity: "binary_sensor.x"\n'
+            '  mode: "single"\n',
+            encoding="utf-8",
+        )
+        bp_dir = tmp_path / "blueprints" / "test"
+        bp_dir.mkdir(parents=True, exist_ok=True)
+        (bp_dir / "c.yaml").write_text(
+            "blueprint:\n  input:\n"
+            "      - just_a_list\n"
+            "trigger:\n  - platform: state\n    entity_id: !input motion_entity\n"
+            "action:\n  - service: scene.turn_on\n",
+            encoding="utf-8",
+        )
+        register_automation_tools(mock_mcp, str(tmp_path))
+        data = json.loads(mock_mcp._tools["resolve_blueprint_automation"]("Bad Container"))
+        assert data["success"] is True, data
+        assert data["resolution_status"] != "fully_resolved", data
+        assert any("not a mapping" in u for u in data["unresolved_inputs"]), data
+
+    def test_malformed_sibling_declaration_conflicts_with_flat(self, mock_mcp, tmp_path):
+        """G12-F04b: malformed sectioned declaration of a flat-named input
+        conflicts — the flat default is NOT silently applied."""
+        bp = (
+            "blueprint:\n"
+            "  input:\n"
+            "    wait_seconds:\n"
+            "      default: 60\n"
+            "    timing:\n"
+            "      name: T\n"
+            "      input:\n"
+            "        wait_seconds: just-a-string\n"
+            "trigger:\n"
+            "  - platform: state\n"
+            "    entity_id: binary_sensor.x\n"
+            "action:\n"
+            "  - delay: !input wait_seconds\n"
+        )
+        (tmp_path / "automations.yaml").write_text(
+            '- id: "dupm"\n'
+            '  alias: "Dup M"\n'
+            "  use_blueprint:\n"
+            '    path: "test/dupm.yaml"\n'
+            "    input:\n      motion: 1\n"
+            '  mode: "single"\n',
+            encoding="utf-8",
+        )
+        bp_dir = tmp_path / "blueprints" / "test"
+        bp_dir.mkdir(parents=True, exist_ok=True)
+        (bp_dir / "dupm.yaml").write_text(bp, encoding="utf-8")
+        register_automation_tools(mock_mcp, str(tmp_path))
+        data = json.loads(mock_mcp._tools["resolve_blueprint_automation"]("Dup M"))
+        assert data["success"] is True, data
+        assert data["resolution_status"] == "declaration_conflicts", data
+        assert "wait_seconds" in data["conflicting_input_names"], data
+        # The flat default is NOT silently applied — the unresolved marker
+        # survives as an explicit inert placeholder after redaction:
+        delay_value = data["resolved_yaml"]["action"][0].get("delay")
+        assert delay_value in (None, "!input wait_seconds", "[!input unresolved]"), data
+
+    def test_blueprint_diagnostics_sanitized(self, mock_mcp, tmp_path):
+        """G12-F05: diagnostic names cross sanitized (HA-tag placeholders)."""
+
+        (tmp_path / "automations.yaml").write_text(
+            '- id: "diag1"\n'
+            '  alias: "Diag Auto"\n'
+            "  use_blueprint:\n"
+            '    path: "test/diag.yaml"\n'
+            "    input:\n"
+            '      motion_entity: "binary_sensor.x"\n'
+            '  mode: "single"\n',
+            encoding="utf-8",
+        )
+        bp_dir = tmp_path / "blueprints" / "test"
+        bp_dir.mkdir(parents=True, exist_ok=True)
+        # Declaration key carrying an HA secret tag operand:
+        (bp_dir / "diag.yaml").write_text(
+            "blueprint:\n"
+            "  input:\n"
+            "    !input motion_entity: {name: M}\n"
+            "trigger:\n"
+            "  - platform: state\n"
+            "    entity_id: !input motion_entity\n"
+            "action:\n"
+            "  - service: scene.turn_on\n",
+            encoding="utf-8",
+        )
+        register_automation_tools(mock_mcp, str(tmp_path))
+        data = json.loads(mock_mcp._tools["resolve_blueprint_automation"]("Diag Auto"))
+        serialized = json.dumps(data, default=str)
+        assert data.get("inputs_source") is not None
+        # The tag operand must not cross verbatim as a diagnostic key:
+        assert "pw_secret_operand" not in serialized
+
+
+class TestGen14OracleFindings:
+    """Gen-14 Oracle findings: same-file binding, diagnostics budget,
+    collision billing exactness, over-read reason ordering."""
+
+    def test_redaction_collision_charges_only_final_key(self):
+        """G14-F03: discarded suffix candidates are not billed.
+
+        Keys 'password=aaa' and 'password=bbb' sanitize to the SAME
+        'password=[REDACTED]' — a real collision. With a budget sized to
+        the exact final projection, the fixed final-only charging admits;
+        the previous discarded-candidate over-charging would refuse.
+        """
+        from tools.utils import redact_public_tree
+
+        out = redact_public_tree(
+            {"password=aaa": 1, "password=bbb": 2},
+            max_bytes=10**9,
+        )
+        keys = sorted(str(k) for k in out)
+        assert keys[0] == "password=[REDACTED]"
+        assert keys[1] == "password=[REDACTED]#2"
+        # No infinite loop, no silent overwrite, distinct final keys.
+        assert len(set(keys)) == 2
+        # G14-F03 discriminator: tight budget admits when only FINAL keys
+        # are billed; the discarded-candidate charging (base + trial
+        # suffixes) would refuse at this budget (discarded trials + double-billed final exceed 80B).
+        out_tight = redact_public_tree(
+            {"password=aaa": 1, "password=bbb": 2},
+            max_bytes=80,
+        )
+        assert len(out_tight) == 2

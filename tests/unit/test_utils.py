@@ -1194,3 +1194,143 @@ class TestCleartextTransportGuard:
         result, session = self._allowed("http://ha.example.com:8123/api/states")
         assert result["success"] is True
         assert session.get.call_args[0][0].startswith("http://10.0.0.8:8123")
+
+
+class TestValidateEntityId:
+    """Entity id grammar gate: validate, never coerce."""
+
+    def test_accepts_valid_and_returns_input_unchanged(self):
+        from tools.utils import validate_entity_id
+
+        assert validate_entity_id("light.living_room") == "light.living_room"
+        assert validate_entity_id("sensor.temperature_2") == "sensor.temperature_2"
+
+    def test_rejects_non_string(self):
+        from tools.utils import validate_entity_id
+
+        for bad in (123, None, ["light.a"], ("light.a",)):
+            with pytest.raises(ValueError):
+                validate_entity_id(bad)
+
+    def test_rejects_over_255_characters(self):
+        from tools.utils import validate_entity_id
+
+        with pytest.raises(ValueError, match="255"):
+            validate_entity_id("light." + "a" * 300)
+
+    def test_rejects_bad_grammar(self):
+        from tools.utils import validate_entity_id
+
+        for bad in (
+            "Light.LivingRoom",
+            "light.a__b",
+            "light._a",
+            "light_a",
+            "light.",
+            ".light.a",
+            "light.a b",
+            "light.a/b",
+            "",
+        ):
+            with pytest.raises(ValueError):
+                validate_entity_id(bad)
+
+
+class TestHaApiUrlBuilders:
+    """Validated HA REST API URL builders; raw path segments, no quoting."""
+
+    def test_state_url(self):
+        from tools.utils import ha_state_url
+
+        assert ha_state_url(ENTITY_ID_LIGHT) == f"/api/states/{ENTITY_ID_LIGHT}"
+
+    def test_state_url_rejects_bad_entity(self):
+        from tools.utils import ha_state_url
+
+        with pytest.raises(ValueError):
+            ha_state_url("light/../admin")
+
+    def test_logbook_url_raw_path_and_query_window(self):
+        from tools.utils import ha_logbook_url
+
+        url = ha_logbook_url(
+            "2026-12-27T10:00:00+00:00",
+            ENTITY_ID_LIGHT,
+            "2026-12-28T10:00:00+00:00",
+        )
+        assert url.startswith("/api/logbook/2026-12-27T10:00:00+00:00?")
+        # Raw path segment: no encoding artifacts in the path itself.
+        assert "%3A" not in url.split("?", 1)[0]
+        assert f"entity={ENTITY_ID_LIGHT}" in url
+        assert "end_time=2026-12-28T10%3A00%3A00%2B00%3A00" in url
+
+    def test_logbook_url_rejects_bad_entity(self):
+        from tools.utils import ha_logbook_url
+
+        with pytest.raises(ValueError):
+            ha_logbook_url("2026-12-27T10:00:00", "bad id", "2026-12-28T10:00:00")
+
+    def test_logbook_url_rejects_bad_timestamp(self):
+        from tools.utils import ha_logbook_url
+
+        for ts in ("not-a-time", "", "../../etc", "2026-12-27"):
+            with pytest.raises(ValueError):
+                ha_logbook_url(ts, ENTITY_ID_LIGHT, "2026-12-28T10:00:00")
+
+    def test_history_url_joined_ids_and_minimal_flag(self):
+        from tools.utils import ha_history_url
+
+        url = ha_history_url("2026-12-27T10:00:00Z", ["light.a", "sensor.b"], True)
+        assert url.startswith("/api/history/period/2026-12-27T10:00:00Z?")
+        assert "%3A" not in url.split("?", 1)[0]
+        assert "filter_entity_id=light.a%2Csensor.b" in url
+        assert "minimal_response=true" in url
+
+    def test_history_url_minimal_false(self):
+        from tools.utils import ha_history_url
+
+        url = ha_history_url("2026-12-27T10:00:00", [ENTITY_ID_LIGHT], False)
+        assert "minimal_response=false" in url
+
+    def test_history_url_rejects_bad_entity_in_list(self):
+        from tools.utils import ha_history_url
+
+        with pytest.raises(ValueError):
+            ha_history_url("2026-12-27T10:00:00", [ENTITY_ID_LIGHT, "no dot"], False)
+
+    def test_history_url_rejects_bad_timestamp(self):
+        from tools.utils import ha_history_url
+
+        with pytest.raises(ValueError):
+            ha_history_url("yesterday", [ENTITY_ID_LIGHT], False)
+
+
+class TestPathTimestampGate:
+    """ISO-8601 path-segment gate used by the URL builders."""
+
+    def test_accepts_iso_variants(self):
+        from tools.utils import _validated_path_timestamp
+
+        accepted = (
+            "2026-12-27T10:00:00",
+            "2026-12-27 10:00:00",
+            "2026-12-27T10:00:00.123456",
+            "2026-12-27T10:00:00.123456+02:00",
+            "2026-12-27T10:00:00Z",
+            "2026-12-27T10:00:00z",
+        )
+        for ts in accepted:
+            assert _validated_path_timestamp(ts) == ts
+
+    def test_rejects_non_string(self):
+        from tools.utils import _validated_path_timestamp
+
+        with pytest.raises(ValueError, match="string"):
+            _validated_path_timestamp(1735284000)
+
+    def test_rejects_non_iso_shapes(self):
+        from tools.utils import _validated_path_timestamp
+
+        for bad in ("", "2026-12-27", "10:00:00", "?x=1", "2026-12-27#frag"):
+            with pytest.raises(ValueError):
+                _validated_path_timestamp(bad)

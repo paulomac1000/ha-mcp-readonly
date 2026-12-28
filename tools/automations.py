@@ -13,19 +13,47 @@ from typing import Any, cast
 
 import yaml
 
+from tools.automation_resolution import (
+    Basis as _RBasis,
+)
+from tools.automation_resolution import resolve as _contract_resolve
+from tools.automation_sources import (
+    SOURCE_ERROR_STATUSES,
+    STATUS_MALFORMED,
+    STATUS_OK,
+    STATUS_PARTIAL,
+    STATUS_UNREADABLE,
+    DiscoveryBudget,
+    _open_bounded,
+    construct_document_bounded,
+    load_automation_catalog,
+)
+from tools.automation_sources import (
+    registry_snapshot as _registry_snapshot,
+)
 from tools.manifests import make_manifest, register_manifest
 from tools.utils import (
+    RedactionLimitError,
     _build_history_url,
     _error_response,
     _success_response,
+    ha_logbook_url,
+    ha_state_url,
     load_registry,
     make_ha_request,
+    redact_public_tree,
+    safe_yaml_dump,
+    sanitize_response_data,
+    validate_entity_id,
 )
 from tools.yaml_utils import HomeAssistantLoader
 
 _logger = logging.getLogger(__name__)
 
 TOOLS_VERSION = "1.0.0"
+
+# G6-F01: public output budget (bytes) for configuration-bearing projections.
+_OUTPUT_BUDGET_BYTES = 128 * 1024
 
 
 # ========================================
@@ -60,6 +88,441 @@ def _get_automation_by_id_or_alias(data: list[dict], identifier: str) -> dict | 
     return None
 
 
+def _str_or_none(value: Any) -> str | None:
+    if isinstance(value, (str, int, float)) and not isinstance(value, bool):
+        return str(value) or None
+    return None
+
+
+def _automation_observations(
+    catalog: dict[str, Any],
+    registry_rows: list[dict[str, Any]],
+    registry_status: str,
+    registry_malformed_rows: int,
+    runtime_states: list[dict[str, Any]] | None,
+    runtime_coverage: str,
+) -> Any:
+    """Build the contract's observation layer from collected evidence."""
+    from tools.automation_resolution import (
+        Coverage as _RCov,
+    )
+    from tools.automation_resolution import (
+        Gap as _RGap,
+    )
+    from tools.automation_resolution import (
+        GapKind as _RGapKind,
+    )
+    from tools.automation_resolution import (
+        Observations as _RObservations,
+    )
+    from tools.automation_resolution import (
+        Plane as _RPlane,
+    )
+    from tools.automation_resolution import (
+        Read as _RRead,
+    )
+    from tools.automation_resolution import (
+        RegistryRow as _RRegistryRow,
+    )
+    from tools.automation_resolution import (
+        RuntimeState as _RRuntimeState,
+    )
+    from tools.automation_resolution import (
+        Source as _RSource,
+    )
+    from tools.automation_resolution import (
+        YamlRecord as _RYamlRecord,
+    )
+
+    sources = tuple(
+        _RSource(
+            type=str(s.get("type", "")),
+            path=str(s.get("path", "")),
+            package=s.get("package"),
+            status=_RRead(str(s.get("status", "ok"))),
+            referenced=bool(s.get("referenced", True)),
+        )
+        for s in catalog.get("sources", [])
+    )
+    records = tuple(
+        _RYamlRecord(
+            source_path=str(entry.get("source_path") or ""),
+            package=entry.get("package"),
+            source_type=str(entry.get("source_type") or ""),
+            record_index=int(entry.get("record_index", index)),
+            yaml_id=_str_or_none(entry.get("item", {}).get("id")),
+            alias=_str_or_none(entry.get("item", {}).get("alias")),
+            item=entry.get("item", {}),
+            span=entry.get("span"),
+            referenced=bool(entry.get("referenced", True)),
+        )
+        for index, entry in enumerate(catalog.get("items", []))
+    )
+    rows = tuple(
+        _RRegistryRow(
+            entity_id=str(row.get("entity_id", "")),
+            unique_id=str(row.get("unique_id", "")),
+            name=(row.get("name") if isinstance(row.get("name"), str) else None),
+            original_name=(
+                row.get("original_name") if isinstance(row.get("original_name"), str) else None
+            ),
+            row_index=index,
+        )
+        for index, row in enumerate(registry_rows)
+        if isinstance(row, dict)
+    )
+    states = tuple(
+        _RRuntimeState(
+            entity_id=str(s.get("entity_id", "")),
+            state=str(s.get("state", "")),
+            friendly_name=(
+                s.get("attributes", {}).get("friendly_name")
+                if isinstance(s.get("attributes"), dict)
+                and isinstance(s["attributes"].get("friendly_name"), str)
+                else None
+            ),
+            last_triggered=(
+                s.get("attributes", {}).get("last_triggered")
+                if isinstance(s.get("attributes"), dict)
+                and isinstance(s["attributes"].get("last_triggered"), str)
+                else None
+            ),
+        )
+        for s in (runtime_states or [])
+        if isinstance(s, dict) and isinstance(s.get("entity_id"), str)
+    )
+    gaps: list[_RGap] = []
+    coverage = catalog.get("coverage", {})
+    for missing in coverage.get("required_missing", []):
+        gaps.append(_RGap(_RPlane.SOURCE, _RGapKind.REQUIRED_MISSING, str(missing), ""))
+    for limit in coverage.get("limits_hit", []):
+        gaps.append(_RGap(_RPlane.SOURCE, _RGapKind.LIMIT, str(limit), ""))
+    for entry in catalog.get("unsupported", [])[:32]:
+        gaps.append(
+            _RGap(
+                _RPlane.SOURCE,
+                _RGapKind.UNSUPPORTED,
+                entry.get("reason"),
+                str(entry.get("detail", "")),
+            )
+        )
+    if registry_status == "unreadable":
+        gaps.append(
+            _RGap(
+                _RPlane.REGISTRY,
+                _RGapKind.READ_FAILURE,
+                "core.entity_registry",
+                "unreadable",
+            )
+        )
+    if registry_malformed_rows:
+        gaps.append(
+            _RGap(
+                _RPlane.REGISTRY,
+                _RGapKind.MALFORMED_ROW,
+                "core.entity_registry",
+                f"{registry_malformed_rows} malformed rows",
+            )
+        )
+    if runtime_coverage == "unavailable":
+        gaps.append(_RGap(_RPlane.RUNTIME, _RGapKind.READ_FAILURE, "/api/states", "fetch failed"))
+    status = str(catalog.get("status", STATUS_OK))
+    traversal = bool(coverage.get("traversal_complete", False))
+    if status in (STATUS_MALFORMED, STATUS_UNREADABLE):
+        source_coverage = _RCov.UNAVAILABLE
+    elif traversal and status not in SOURCE_ERROR_STATUSES:
+        source_coverage = _RCov.COMPLETE
+    else:
+        source_coverage = _RCov.PARTIAL
+    if status == STATUS_MALFORMED:
+        gaps.append(_RGap(_RPlane.SOURCE, _RGapKind.READ_FAILURE, "sources", "malformed"))
+    if runtime_coverage == "complete":
+        runtime_cov = _RCov.COMPLETE
+    elif runtime_coverage == "unavailable":
+        runtime_cov = _RCov.UNAVAILABLE
+    else:
+        runtime_cov = _RCov.PARTIAL
+    return _RObservations(
+        sources=sources,
+        records=records,
+        registry_rows=rows,
+        registry_read=_RRead(registry_status),
+        registry_malformed_rows=registry_malformed_rows,
+        runtime_states=states,
+        runtime_coverage=runtime_cov,
+        source_coverage=source_coverage,
+        gaps=tuple(gaps),
+    )
+
+
+def _resolve_through_contract(
+    identifier: str,
+    config_path: str | None,
+    runtime_states: list[dict[str, Any]] | None = None,
+    runtime_coverage: str = "not_queried",
+) -> tuple[dict[str, Any], Any, str, int]:
+    """Collect evidence and qualify through the central contract."""
+    catalog = load_automation_catalog(config_path)
+    registry_rows, registry_status, registry_malformed = _registry_snapshot(config_path)
+    observations = _automation_observations(
+        catalog,
+        registry_rows,
+        registry_status,
+        registry_malformed,
+        runtime_states,
+        runtime_coverage,
+    )
+    from tools.automation_resolution import resolve as _contract_resolve
+
+    outcome = _contract_resolve(identifier, observations)
+    return catalog, outcome, registry_status, registry_malformed
+
+
+def _outcome_negative(
+    outcome: Any,
+    catalog: dict[str, Any],
+    registry_status: str,
+    not_found_message: str = "Automation not found",
+) -> dict[str, Any]:
+    """Render a qualified negative from a contract outcome (projection only)."""
+    payload: dict[str, Any] = {
+        # G7-F02: single consumers reuse the SAME canonical projector as
+        # batch — no independent reconstruction of qualification fields.
+        **_outcome_core_fields(outcome),
+        "coverage": _coverage_block(catalog),
+        "registry_status": registry_status,
+        # G6-F05: typed source evidence travels with EVERY negative outcome,
+        # including the conflict branch that returned early before.
+        **_typed_source_gaps(catalog),
+    }
+    if outcome.conflicts:
+        payload["error"] = (
+            "Automation identity is ambiguous; multiple candidates qualify "
+            "and no first-match selection is performed"
+        )
+        return payload
+    if outcome.identity_status.value == "absence_verified":
+        scope = sorted(plane.value for plane in outcome.scope)
+        payload["error"] = not_found_message
+        payload["absence_verified_scope"] = scope
+        if "runtime" in scope:
+            payload["runtime"] = {
+                "entity_observed": False,
+                "authority": "state_engine",
+                "absence_scope": scope,
+            }
+        return payload
+    if outcome.identity_status.value == "absence_unverified":
+        selector_value = outcome.selector.value if outcome.selector else "requested identity"
+        payload["error"] = (
+            f"Automation '{selector_value}' absence cannot be verified because "
+            "discovery or lookups were incomplete"
+        )
+        catalog_status = str(catalog.get("status", STATUS_OK))
+        payload["source_status"] = (
+            catalog_status if catalog_status in SOURCE_ERROR_STATUSES else "partial"
+        )
+        if any(gap.plane.value == "runtime" for gap in outcome.gaps):
+            payload["runtime"] = {
+                "entity_observed": False,
+                "authority": "none",
+                "evidence": "unavailable",
+            }
+        return payload
+    if outcome.record is None and outcome.runtime_state is None and outcome.entity_id is None:
+        payload["error"] = not_found_message
+        return payload
+    payload["error"] = (
+        "Automation owner observed at the runtime/registry only; no "
+        "accessible local source record exists"
+    )
+    if outcome.runtime_state is not None:
+        payload["runtime"] = {
+            "entity_observed": True,
+            "entity_id": outcome.entity_id,
+            "authority": "state_engine",
+        }
+    return payload
+
+
+def _coverage_block(catalog: dict[str, Any]) -> dict[str, Any]:
+    """Compact additive coverage projection for public responses."""
+    coverage = catalog.get("coverage", {})
+    return {
+        "traversal_complete": bool(coverage.get("traversal_complete", False)),
+        "required_missing": list(coverage.get("required_missing", [])),
+        "limits_hit": list(coverage.get("limits_hit", [])),
+    }
+
+
+def _outcome_core_fields(outcome: Any) -> dict[str, Any]:
+    """Canonical outcome projection shared by single and batch consumers.
+
+    G6-F03: conflict/absence qualification semantics live in ONE projector —
+    consumers add domain fields but never reimplement qualification.
+    """
+    core: dict[str, Any] = {
+        "identity_status": outcome.identity_status.value,
+        "selector_kind": outcome.selector.kind.value if outcome.selector else None,
+    }
+    if outcome.conflicts:
+        core["identity_conflict"] = True
+        core["conflicts"] = [{"kind": c.kind.value, "detail": c.detail} for c in outcome.conflicts]
+        core["candidates"] = [
+            {
+                "plane": c.plane.value,
+                "identity": c.identity,
+                "yaml_id": c.yaml_id,
+                "source_path": c.source_path,
+                "entity_id": c.entity_id,
+            }
+            for c in outcome.candidates
+        ]
+    # G7-F02: examined scope is NOT verified-absence scope — the label is
+    # published only when the contract actually certifies absence.
+    if outcome.claims.can_claim_absence and outcome.scope:
+        core["absence_verified_scope"] = sorted(plane.value for plane in outcome.scope)
+    return core
+
+
+def _typed_source_gaps(catalog: dict[str, Any]) -> dict[str, Any]:
+    """Typed source-gap fragment every consumer response must carry (G4-F09).
+
+    Consumers may add domain fields but must not drop the central contract's
+    qualifications: the source status and the typed gap lists travel with
+    every successful projection, so partial discovery is never indistinguish-
+    able from complete discovery in a public response.
+    """
+    gaps: dict[str, Any] = {"source_status": catalog.get("status")}
+    unsupported = catalog.get("unsupported") or []
+    if unsupported:
+        gaps["source_unsupported"] = list(unsupported)[:8]
+    required_missing = (catalog.get("coverage") or {}).get("required_missing") or []
+    if required_missing:
+        gaps["required_missing"] = list(required_missing)[:8]
+    return gaps
+
+
+def _partial_source_error(catalog: dict[str, Any]) -> dict[str, Any]:
+    """Typed outcome when discovery is incomplete: absence is not verified."""
+    return {
+        "success": False,
+        "error": (
+            "Automation sources were only partially discovered; a not-found "
+            "result cannot be trusted as verified absence"
+        ),
+        "source_status": STATUS_PARTIAL,
+        "coverage": _coverage_block(catalog),
+    }
+
+
+def _read_source_lines(config_path: str, source_path: str) -> list[str] | None:
+    """Read a resolved source file through the bounded discovery reader."""
+    root_real = os.path.realpath(config_path)
+    real_file = os.path.realpath(os.path.join(root_real, source_path))
+    text, status, _detail = _open_bounded(real_file, root_real, DiscoveryBudget())
+    if status != STATUS_OK or text is None:
+        return None
+    return text.splitlines(keepends=True)
+
+
+def _source_error(catalog: dict[str, Any]) -> dict[str, Any]:
+    """Typed error payload for a catalog whose sources are not readable."""
+    return {
+        "success": False,
+        "error": f"Automation sources are {catalog['status']} and cannot be trusted as empty",
+        "source_status": catalog["status"],
+        "unsupported_sources": catalog["unsupported"],
+        "coverage": _coverage_block(catalog),
+    }
+
+
+def _conflict_error(resolution: dict[str, Any]) -> dict[str, Any]:
+    """Typed error payload for an ambiguous automation identity."""
+    return {
+        "success": False,
+        "error": (
+            "Automation identity is ambiguous; multiple candidates qualify "
+            "and no first-match selection is performed"
+        ),
+        "identity_conflict": True,
+        "selector_kind": resolution.get("selector_kind"),
+        "conflicts": resolution.get("conflicts", []),
+    }
+
+
+_TYPED_ERROR_FIELDS = (
+    "identity_conflict",
+    "identity_status",
+    "selector_kind",
+    "conflicts",
+    "source_status",
+    "unsupported_sources",
+    "owner",
+    "candidates",
+    "coverage",
+    "registry_status",
+    "absence_verified_scope",
+    "runtime",
+    "dispatched",
+    "source_path",
+    "source_unsupported",
+    "required_missing",
+)
+
+
+def _tool_result_response(result: dict[str, Any]) -> str:
+    """Serialize a ``_do_*`` result, preserving typed fields on failure.
+
+    The ``error`` field stays a plain string (backward-compatible) while
+    structured identity, provenance and source-status fields are surfaced at
+    the top level instead of being discarded by the wrapper.
+    """
+    if result.get("success"):
+        return _success_response(result)
+    payload: dict[str, Any] = {
+        "success": False,
+        "error": result.get("error", "Unknown error"),
+    }
+    for key in _TYPED_ERROR_FIELDS:
+        if key in result:
+            payload[key] = result[key]
+    return json.dumps(sanitize_response_data(payload), indent=2, ensure_ascii=False)
+
+
+def _qualified_trigger_time(
+    entry: dict[str, Any],
+    entity_id: str,
+    start_dt: datetime,
+    end_dt: datetime,
+) -> datetime | None:
+    """Qualify one logbook entry as an attributed, in-window trigger event.
+
+    G4-F08: attribution (the exact owning entity), a parseable
+    timezone-qualified timestamp and an inclusive ``[start_dt, end_dt]``
+    window are all required; an entry missing any of these is not execution
+    evidence.
+    """
+    if str(entry.get("domain", "")) != "automation":
+        return None
+    if entry.get("entity_id") != entity_id:
+        return None
+    if "triggered" not in str(entry.get("message", "")).lower():
+        return None
+    when = entry.get("when")
+    if not isinstance(when, str):
+        return None
+    try:
+        moment = datetime.fromisoformat(when.replace("Z", "+00:00"))
+    except (ValueError, TypeError):
+        return None
+    if moment.tzinfo is None:
+        return None
+    if moment < start_dt or moment > end_dt:
+        return None
+    return moment
+
+
 def _extract_entities_recursive(data: Any, found: set[str], _visited: set[int] | None = None):  # type: ignore[no-untyped-def]
     """Recursively extracts entities from dictionary/list structures.
 
@@ -81,13 +544,40 @@ def _extract_entities_recursive(data: Any, found: set[str], _visited: set[int] |
 
     if isinstance(data, dict):
         for key, value in data.items():
-            if key in ["entity_id", "service", "scene"]:
+            # G5-F07: "service" values are action targets (light.turn_on),
+            # not entity dependencies — collecting them fabricated missing
+            # entities. Only script/scene service invocations are real
+            # dependencies; "entity_id" and "scene" values are entities.
+            if key in ["entity_id", "scene"]:
                 if isinstance(value, str):
                     found.update(pattern.findall(value))
                 elif isinstance(value, list):
                     for v in value:
                         if isinstance(v, str):
                             found.update(pattern.findall(v))
+            # G7-F07: modern HA also writes `action:` where legacy YAML
+            # writes `service:` — both are action targets and get the same
+            # script/scene-vs-management-service treatment.
+            elif key in ("service", "action") and isinstance(value, str):
+                # G6-F07: only DIRECT script/scene invocations are
+                # dependencies. Management service names (script.turn_on,
+                # script.turn_off, script.reload, scene.turn_on, ...) are
+                # not entities; the actual invoked scene/script arrives via
+                # target.entity_id or its own key.
+                found.update(
+                    name
+                    for name in re.findall(r"\b(?:script|scene)\.[a-z0-9_]+\b", value)
+                    if name.split(".", 1)[1]
+                    not in {
+                        "turn_on",
+                        "turn_off",
+                        "reload",
+                        "create",
+                        "apply",
+                        "activate",
+                        "delete",
+                    }
+                )
 
             if isinstance(value, str) and ("{{" in value or "{%" in value):
                 found.update(pattern.findall(value))
@@ -171,22 +661,37 @@ def _do_search_automations(
     include_entity_id: bool = False,
     config_path: str | None = None,
 ) -> dict[str, Any]:
-    data = _load_automations(config_path)  # type: ignore[arg-type]
+    """Search over the bounded catalog with coverage evidence attached."""
+    catalog = load_automation_catalog(config_path)
+    coverage = {
+        "traversal_complete": bool(catalog["coverage"]["traversal_complete"]),
+        "required_missing": list(catalog["coverage"]["required_missing"]),
+        # G6-F04: limits_hit travels with search coverage like everywhere else.
+        "limits_hit": list(catalog["coverage"].get("limits_hit", [])),
+    }
+    records = [entry for entry in catalog.get("items", []) if isinstance(entry.get("item"), dict)]
     results = []
 
-    # Pre-load entity registry for entity_id resolution if needed
-    entity_map: dict[str, str] = {}
+    # G7-F01: entity identity attached to search results is qualified by
+    # the SAME canonical resolver used by single and batch consumers —
+    # search builds the observations once and resolves each matched record;
+    # it never reconstructs its own registry identity map.
+    search_observations = None
+    registry_status: str | None = None
+    registry_malformed = 0
     if include_entity_id and config_path:
-        entity_entries = load_registry("core.entity_registry", config_path)
-        if entity_entries:
-            entities = entity_entries.get("data", {}).get("entities", [])
-            for ent in entities:
-                ent_eid = ent.get("entity_id", "")
-                if ent_eid.startswith("automation."):
-                    ent_uid = ent.get("unique_id", "")
-                    if ent_uid:
-                        entity_map[ent_uid] = ent_eid
+        registry_rows, registry_status, registry_malformed = _registry_snapshot(config_path)
+        search_observations = _automation_observations(
+            catalog,
+            registry_rows,
+            registry_status,
+            registry_malformed,
+            None,
+            "not_queried",
+        )
 
+    # Category filter (legacy contract): resolve the requested category to
+    # its id, then keep only automations whose registry entity carries it.
     category_id: str | None = None
     if category and config_path:
         cat_registry = load_registry("core.category_registry", config_path)
@@ -203,19 +708,27 @@ def _do_search_automations(
                 if cat_entry.get("name", "").lower() == category.lower():
                     category_id = cat_entry.get("category_id")
                     break
-        if (
-            category_id
-            and cat_entries is not None
-            and not any(c.get("category_id") == category_id for c in cat_entries)
-        ):
-            category_id = None
 
-    for item in data:
+    category_entity_ids: set[str] = set()
+    if category_id and config_path:
+        entity_entries = load_registry("core.entity_registry", config_path)
+        if entity_entries:
+            entities = entity_entries.get("data", {}).get("entities", [])
+            for ent in entities:
+                ent_uid = ent.get("unique_id", "")
+                cats = ent.get("categories", {})
+                if isinstance(cats, dict) and cats.get("automation") == category_id:
+                    if ent_uid:
+                        category_entity_ids.add(ent_uid)
+
+    for entry in records:
+        item = entry["item"]
         if search_term:
             term = search_term.lower()
-            text_corpus = f"{item.get('id', '')} {item.get('alias', '')} {item.get('description', '')}".lower()
+            text_corpus = (
+                f"{item.get('id', '')} {item.get('alias', '')} {item.get('description', '')}"
+            ).lower()
             shallow_match = term in text_corpus
-
             if not shallow_match:
                 if deep:
                     deep_paths = _find_deep_match_paths(item, term)
@@ -236,18 +749,7 @@ def _do_search_automations(
         alias = item.get("alias", "Unnamed")
 
         if category_id:
-            auto_unique_id = str(auto_id) if auto_id else ""
-            auto_entity_id = f"automation.{re.sub(r'[^a-z0-9_]+', '_', str(auto_id or alias or '').lower()).strip('_')}"
-            entity_entries = load_registry("core.entity_registry", config_path)
-            entities = entity_entries.get("data", {}).get("entities", []) if entity_entries else []
-            matched_categories: dict[str, str] | None = None
-            for ent in entities:
-                ent_eid = ent.get("entity_id", "")
-                ent_uid = ent.get("unique_id", "")
-                if (ent_uid and ent_uid == auto_unique_id) or ent_eid == auto_entity_id:
-                    matched_categories = ent.get("categories", {})
-                    break
-            if not (matched_categories and matched_categories.get("automation") == category_id):
+            if not auto_id or str(auto_id) not in category_entity_ids:
                 continue
 
         res = {
@@ -268,6 +770,9 @@ def _do_search_automations(
             else 1
             if item.get("action")
             else 0,
+            "source_type": entry.get("source_type"),
+            "source_path": entry.get("source_path"),
+            "package": entry.get("package"),
         }
 
         if deep and search_term:
@@ -276,17 +781,45 @@ def _do_search_automations(
                 res["match_paths"] = deep_paths
 
         if include_code:
-            clean_item = item.copy()
-            clean_item.pop("id", None)
-            res["code"] = yaml.dump(clean_item, sort_keys=False, allow_unicode=True)
+            try:
+                res["code"] = safe_yaml_dump({k: v for k, v in item.items() if k != "id"})
+            except RedactionLimitError:
+                res["code"] = None
+                res["code_truncated"] = True
 
-        if include_entity_id:
-            auto_unique_id = str(auto_id) if auto_id else ""
-            res["entity_id"] = entity_map.get(auto_unique_id, None)
+        if include_entity_id and search_observations is not None:
+            # G12-F02/G14-F01/G16-F02: qualify with the record's OWN identity
+            # and attach the outcome only when it binds back to THIS row —
+            # the resolved record must match source path, yaml id AND alias.
+            # An unbound row NEVER inherits the sibling's positive resolution
+            # (identity_status is not projected from the foreign outcome).
+            # G16-F03: empty/missing alias normalizes to None on both sides.
+            real_alias = str(item.get("alias")) if item.get("alias") else None
+            selector_value = str(auto_id) if auto_id else (real_alias or "")
+            if selector_value:
+                item_outcome = _contract_resolve(selector_value, search_observations)
+                out_record = item_outcome.record
+                bound_to_row = (
+                    out_record is not None
+                    and out_record.source_path == entry.get("source_path")
+                    and out_record.yaml_id == (str(auto_id) or None)
+                    and (real_alias is None or out_record.alias == real_alias)
+                )
+                if bound_to_row:
+                    res.update(_outcome_core_fields(item_outcome))
+                    res["entity_id"] = item_outcome.entity_id
+                else:
+                    res["entity_id"] = None
+                    res["identity_status"] = None
+                    res["identity_note"] = (
+                        "selector resolved a different record; identity not attributed to this row"
+                    )
+            else:
+                res["entity_id"] = None
 
         results.append(res)
 
-    def _sort_key(r):  # type: ignore[no-untyped-def]
+    def _sort_key(r: dict[str, Any]) -> tuple[int, str]:
         is_disabled = 1 if r.get("disabled_by") else 0
         return (is_disabled, r.get("alias", "").lower())
 
@@ -294,21 +827,33 @@ def _do_search_automations(
 
     return {
         "success": True,
-        "total_automations": len(data),
+        "total_automations": len(records),
         "matched_count": len(results),
         "results": results,
+        "coverage": coverage,
+        # G6-F04: registry qualification evidence for attached identities.
+        "registry_status": registry_status,
+        "registry_malformed_rows": registry_malformed,
+        "source_status": catalog.get("status"),
     }
 
 
 def _do_list_automations(config_path: str, detail_level: str = "full") -> dict[str, Any]:
-    data = _load_automations(config_path)
     if detail_level not in ("summary", "full"):
         return {
             "success": False,
             "error": f"Invalid detail_level '{detail_level}'. Must be 'summary' or 'full'.",
         }
-    summary = [
-        {
+    catalog = load_automation_catalog(config_path)
+    if catalog["status"] in SOURCE_ERROR_STATUSES:
+        return _source_error(catalog)
+    if catalog["coverage"]["traversal_complete"] is False:
+        return _partial_source_error(catalog)
+    items = catalog["items"]
+    summary = []
+    for entry in items:
+        item = entry["item"]
+        row: dict[str, Any] = {
             "id": item.get("id"),
             "alias": item.get("alias", "No Name"),
             "mode": item.get("mode", "single"),
@@ -316,28 +861,35 @@ def _do_list_automations(config_path: str, detail_level: str = "full") -> dict[s
             "blueprint_path": item.get("use_blueprint", {}).get("path")
             if "use_blueprint" in item
             else None,
-            **(
-                {}
-                if detail_level == "summary"
-                else {
-                    "description": item.get("description", ""),
-                    "trigger_count": len(item.get("trigger", []))
-                    if isinstance(item.get("trigger"), list)
-                    else 1
-                    if item.get("trigger")
-                    else 0,
-                    "action_count": len(item.get("action", []))
-                    if isinstance(item.get("action"), list)
-                    else 1
-                    if item.get("action")
-                    else 0,
-                }
-            ),
         }
-        for item in data
-    ]
+        if detail_level == "full":
+            row["description"] = item.get("description", "")
+            row["trigger_count"] = (
+                len(item.get("trigger", []))
+                if isinstance(item.get("trigger"), list)
+                else 1
+                if item.get("trigger")
+                else 0
+            )
+            row["action_count"] = (
+                len(item.get("action", []))
+                if isinstance(item.get("action"), list)
+                else 1
+                if item.get("action")
+                else 0
+            )
+            row["source_type"] = entry.get("source_type")
+            row["source_path"] = entry.get("source_path")
+            row["package"] = entry.get("package")
+        summary.append(row)
 
-    return {"success": True, "total_count": len(summary), "automations": summary}
+    return {
+        "success": True,
+        "total_count": len(summary),
+        "automations": summary,
+        "source_status": catalog["status"],
+        "coverage": _coverage_block(catalog),
+    }
 
 
 def _do_get_automation_entity_id(
@@ -346,107 +898,118 @@ def _do_get_automation_entity_id(
     ha_url: str | None = None,
     ha_token: str | None = None,
 ) -> dict[str, Any]:
-    """Resolve automation alias to entity_id via entity registry.
+    """Resolve an automation identifier to its exact entity_id via the contract.
 
-    Searches the HA entity registry for automation.* entities matching by
-    alias (friendly_name). Finds BOTH YAML and UI-created automations.
-
-    Args:
-        identifier: Automation alias or partial name to search for.
-        config_path: Path to HA config directory.
-        ha_url: Optional HA URL (for future use).
-        ha_token: Optional HA token (for future use).
-
-    Returns:
-        Dict with alias, entity_id, unique_id on match, or error on no match.
+    Conclusion comes from the central resolution contract only: consumers
+    project the outcome and never classify evidence themselves.
     """
     if not identifier or not isinstance(identifier, str) or not identifier.strip():
         return {
             "success": False,
             "error": "identifier is required and must be a non-empty string",
         }
-
-    identifier = identifier.strip()
-
-    entity_entries = load_registry("core.entity_registry", config_path)
-    entities = entity_entries.get("data", {}).get("entities", []) if entity_entries else []
-
-    exact_match: dict[str, Any] | None = None
-    partial_matches: list[dict[str, Any]] = []
-
-    for entity in entities:
-        entity_id: str = entity.get("entity_id", "")
-        if not entity_id.startswith("automation."):
-            continue
-
-        alias: str = entity.get("name") or entity.get("original_name", entity_id)
-        unique_id: str = entity.get("unique_id", "")
-
-        if alias and identifier.lower() == alias.lower():
-            exact_match = {
-                "alias": alias,
-                "entity_id": entity_id,
-                "unique_id": unique_id,
-            }
-            break
-
-        if alias and identifier.lower() in alias.lower():
-            partial_matches.append(
-                {
-                    "alias": alias,
-                    "entity_id": entity_id,
-                    "unique_id": unique_id,
-                }
-            )
-
-    if exact_match:
+    catalog, outcome, registry_status, _malformed = _resolve_through_contract(
+        identifier.strip(), config_path
+    )
+    if outcome.identity_status.value == "invalid_identifier":
+        return {
+            "success": False,
+            "error": f"Invalid entity identifier: {identifier!r}",
+            "identity_status": "invalid_identifier",
+        }
+    if outcome.conflicts:
+        return _outcome_negative(outcome, catalog, registry_status)
+    if outcome.claims.can_claim_entity_id and outcome.entity_id:
+        record = outcome.record
         return {
             "success": True,
-            **exact_match,
+            "alias": (
+                record.alias
+                if record
+                else (
+                    outcome.registry_name
+                    or (outcome.runtime_state.friendly_name if outcome.runtime_state else None)
+                )
+            ),
+            "entity_id": outcome.entity_id,
+            "unique_id": outcome.unique_id or "",
+            "selector_kind": outcome.selector.kind.value if outcome.selector else None,
+            "identity_status": outcome.identity_status.value,
+            "source_type": (
+                record.source_type
+                if record
+                else "registry_only"
+                if _RBasis.REGISTRY in outcome.entity_id_basis
+                else None
+            ),
+            "source_path": record.source_path if record else None,
+            "package": record.package if record else None,
+            "entity_id_basis": sorted(b.value for b in outcome.entity_id_basis),
+            "registry_status": registry_status,
+            **_typed_source_gaps(catalog),
+            "runtime": {
+                "entity_observed": outcome.runtime_state is not None,
+                "authority": ("state_engine" if outcome.runtime_state is not None else "registry"),
+                "loaded_config_generation": "unknown",
+            },
+            "coverage": _coverage_block(catalog),
         }
-
-    if partial_matches:
-        first = partial_matches[0]
-        return {
-            "success": True,
-            "alias": first["alias"],
-            "entity_id": first["entity_id"],
-            "unique_id": first["unique_id"],
-            "matches_count": len(partial_matches),
-        }
-
-    return {
-        "success": False,
-        "error": f"No automation found matching '{identifier}'",
-    }
+    return _outcome_negative(
+        outcome,
+        catalog,
+        registry_status,
+        f"No automation found matching '{identifier}'",
+    )
 
 
 def _do_get_automation_code(automation_id: str, config_path: str) -> dict[str, Any]:
+    """Return the redacted YAML projection of the exact resolved record."""
     if not automation_id or not isinstance(automation_id, str) or not automation_id.strip():
         return {
             "success": False,
             "error": "automation_id is required and must be a non-empty string",
         }
-
-    data = _load_automations(config_path)
-    item = _get_automation_by_id_or_alias(data, automation_id)
-
-    if not item:
-        return {"success": False, "error": f"Automation '{automation_id}' not found"}
-
-    clean_item = item.copy()
+    catalog, outcome, registry_status, _malformed = _resolve_through_contract(
+        automation_id.strip(), config_path
+    )
+    if outcome.identity_status.value == "invalid_identifier":
+        return {
+            "success": False,
+            "error": f"Invalid automation identifier: {automation_id!r}",
+            "identity_status": "invalid_identifier",
+        }
+    if outcome.conflicts:
+        return _outcome_negative(outcome, catalog, registry_status)
+    record = outcome.record
+    if record is None or not outcome.claims.can_claim_source_available:
+        return _outcome_negative(
+            outcome,
+            catalog,
+            registry_status,
+            f"Automation '{automation_id}' not found",
+        )
+    clean_item = dict(record.item)
     automation_id_value = clean_item.pop("id", None)
-
+    try:
+        code = safe_yaml_dump(clean_item)
+    except RedactionLimitError as exc:
+        return {
+            "success": False,
+            "error": f"Record exceeds the public output budget: {exc}",
+            "source_path": record.source_path,
+        }
     return {
         "success": True,
-        "alias": item.get("alias"),
+        "alias": clean_item.get("alias"),
         "automation_id": automation_id_value,
-        "code": yaml.dump(
-            clean_item,
-            allow_unicode=True,
-            default_flow_style=False,
-            sort_keys=False,
-        ),
+        "identity_status": outcome.identity_status.value,
+        "source_type": record.source_type,
+        "source_path": record.source_path,
+        "package": record.package,
+        "registry_status": registry_status,
+        "coverage": _coverage_block(catalog),
+        **_typed_source_gaps(catalog),
+        "code": code,
     }
 
 
@@ -1322,6 +1885,7 @@ def _do_get_automation_usage_stats(
     ha_token: str | None = None,
     detail_level: str = "summary",
 ) -> dict[str, Any]:
+    """Usage evidence for the exact resolved owner, qualified by the contract."""
     if not ha_url or not ha_token:
         return {"success": False, "error": "HA API not configured (ha_url/ha_token missing)"}
 
@@ -1331,207 +1895,362 @@ def _do_get_automation_usage_stats(
             "error": f"Invalid detail_level '{detail_level}'. Must be 'summary' or 'full'.",
         }
 
-    data = _load_automations(config_path)  # type: ignore[arg-type]
-    automation = _get_automation_by_id_or_alias(data, automation_id)
-    from_api = False
-
-    if not automation:
-        states_result = make_ha_request(ha_url, ha_token, "/api/states")
-        if states_result.get("success"):
-            for state in states_result.get("data", []):
-                eid = state.get("entity_id", "")
-                if eid.startswith("automation."):
-                    attrs = state.get("attributes", {})
-                    state_alias = attrs.get("friendly_name", "")
-                    if (
-                        state_alias.lower() == automation_id.lower()
-                        or eid == f"automation.{automation_id}"
-                        or automation_id.lower() in state_alias.lower()
-                    ):
-                        entity_id = eid
-                        ha_state = state
-                        from_api = True
-                        break
-
-        if not from_api:
+    # Entity-form selectors are grammar-checked BEFORE any dispatch (G3-F07).
+    if automation_id.startswith("automation."):
+        try:
+            validate_entity_id(automation_id)
+        except ValueError as exc:
             return {
                 "success": False,
-                "error": f"Automation '{automation_id}' not found in automations.yaml or HA states",
+                "error": f"Invalid entity identifier: {exc}",
+                "identity_status": "invalid_identifier",
+                "dispatched": False,
             }
 
-    if not from_api:
-        auto_id = automation.get("id") or automation.get("alias") or "no_id"  # type: ignore[union-attr]
-        slug = re.sub(r"[^a-z0-9_]+", "_", str(auto_id).lower()).strip("_")
-        entity_id = f"automation.{slug}"
+    # Runtime observation plane: one bounded /api/states enumeration.
+    states_result = make_ha_request(ha_url, ha_token, "/api/states")
+    runtime_states: list[dict[str, Any]] = []
+    # G4-F07: the FULL validated state inventory is kept separately from the
+    # automation-domain subset — dependency existence is evaluated against
+    # every observed entity, not only automation entities.
+    state_inventory: dict[str, dict[str, Any]] = {}
+    runtime_coverage = "complete"
+    runtime_invalid_ids = 0
+    if states_result.get("success") and isinstance(states_result.get("data"), list):
+        for state in states_result["data"]:
+            if not isinstance(state, dict):
+                continue
+            eid = state.get("entity_id")
+            if not isinstance(eid, str):
+                continue
+            try:
+                validate_entity_id(eid)
+            except ValueError:
+                if eid.startswith("automation."):
+                    runtime_invalid_ids += 1
+                continue
+            state_inventory[eid] = state
+            if eid.startswith("automation."):
+                runtime_states.append(state)
+    else:
+        runtime_coverage = "unavailable"
+        # G6-F08: for a syntactically valid explicit entity-ID selector the
+        # direct per-entity endpoint is an admissible observation target
+        # even when the enumeration failed. The observation is fed back
+        # into the canonical qualification contract (it is evidence for the
+        # resolution, never by itself proof of ownership).
+        if automation_id.startswith("automation."):
+            try:
+                validate_entity_id(automation_id)
+                direct_state = make_ha_request(ha_url, ha_token, ha_state_url(automation_id))
+                if (
+                    direct_state.get("success")
+                    and isinstance(direct_state.get("data"), dict)
+                    and direct_state["data"].get("entity_id") == automation_id
+                ):
+                    runtime_states.append(direct_state["data"])
+                    state_inventory[automation_id] = direct_state["data"]
+            except ValueError:
+                pass
 
-        state_result = make_ha_request(ha_url, ha_token, f"/api/states/{entity_id}")
-        ha_state = state_result["data"] if state_result["success"] else None
+    catalog, outcome, registry_status, registry_malformed = _resolve_through_contract(
+        automation_id, config_path, runtime_states, runtime_coverage
+    )[:4]
 
-    entities = set()  # type: ignore[var-annotated]
-    if not from_api and automation:
-        _extract_entities_recursive(automation, entities)
+    if outcome.identity_status.value == "invalid_identifier":
+        return {
+            "success": False,
+            "error": f"Invalid entity identifier: {automation_id!r}",
+            "identity_status": "invalid_identifier",
+            "dispatched": False,
+        }
+    if outcome.conflicts:
+        return _outcome_negative(outcome, catalog, registry_status)
 
-    missing_entities = []
-    if entities:
-        all_states_result = make_ha_request(ha_url, ha_token, "/api/states")
-        if all_states_result["success"]:
-            states_dict = {s["entity_id"]: s for s in all_states_result["data"]}
-            for eid in sorted(entities):
-                if eid not in states_dict:
-                    missing_entities.append(eid)
+    entity_id = outcome.entity_id
+    record = outcome.record
+    ha_state: dict[str, Any] | None = None
+    states_status = "not_queried"
 
-    start_dt = datetime.now(UTC) - timedelta(hours=hours_back)
-    start_time = start_dt.isoformat()
-    history_result = make_ha_request(
-        ha_url,
-        ha_token,
-        _build_history_url(start_dt, entity_id=entity_id, minimal=False),
-    )
-
-    last_run = None
-    run_count = 0
-
-    if history_result["success"] and history_result["data"]:
-        try:
-            series = history_result["data"][0] if history_result["data"] else []
-        except (TypeError, IndexError):
-            series = []
-
-        prev_state = None
-        for point in series:
-            state_val = point.get("state")
-            last_changed = point.get("last_changed")
+    if entity_id:
+        # Directly observe the qualified entity (registry binding or explicit
+        # request); never re-select by alias.
+        # G7-F10: the fallback may already have admitted a direct observation
+        # for THIS exact entity — reuse it instead of rereading, so a later
+        # refresh failure cannot silently discard admitted evidence.
+        admitted = next((s for s in runtime_states if s.get("entity_id") == entity_id), None)
+        if admitted is not None:
+            ha_state = admitted
+            states_status = "ok"
+        else:
+            state_result = make_ha_request(ha_url, ha_token, ha_state_url(entity_id))
+            state_data = state_result.get("data")
             if (
-                prev_state is not None
-                and prev_state in ("off", "idle")
-                and state_val in ("on", "triggered")
+                state_result.get("success")
+                and isinstance(state_data, dict)
+                and state_data.get("entity_id") == entity_id
             ):
-                run_count += 1
-                last_run = last_changed or last_run
-            prev_state = state_val
+                ha_state = state_data
+                states_status = "ok"
+            else:
+                states_status = "unavailable"
 
-        if run_count == 0 and series:
-            for point in reversed(series):
-                if point.get("state") in ("on", "triggered"):
-                    last_run = point.get("last_changed") or point.get("last_updated")
-                    break
+    # Execution evidence: qualified logbook triggered entries only, and only
+    # when the entity id itself is established (G3-F10). The window carries an
+    # explicit end_time: HA otherwise caps the query at one day.
+    now = datetime.now(UTC)
+    start_dt = now - timedelta(hours=hours_back)
+    start_time = start_dt.isoformat()
+    run_count: int | None = None
+    run_count_basis: str | None = None
+    logbook_raw: list[dict[str, Any]] = []
+    logbook_fetch_ok = False
 
+    if detail_level == "full" and outcome.claims.can_claim_entity_id and entity_id:
+        logbook_result = make_ha_request(
+            ha_url,
+            ha_token,
+            ha_logbook_url(start_time, entity_id, end_time=now.isoformat()),
+        )
+        if logbook_result.get("success") and isinstance(logbook_result.get("data"), list):
+            logbook_fetch_ok = True
+            logbook_raw = [entry for entry in logbook_result["data"] if isinstance(entry, dict)]
+            # G4-F08: only attributed, parseable, timezone-qualified, in-window
+            # trigger events count as execution evidence.
+            triggered = [
+                entry
+                for entry in logbook_raw
+                if _qualified_trigger_time(entry, entity_id, start_dt, now) is not None
+            ]
+            run_count = len(triggered)
+            run_count_basis = "logbook_triggered_entries"
+        else:
+            run_count_basis = "logbook_unavailable"
+    else:
+        run_count_basis = "logbook_not_queried_summary"
+
+    # Enablement requires affirmative state observation; unknown/unavailable
+    # states are never silently enabled (G3-F10).
     last_triggered_attr = None
-    is_enabled = None
+    is_enabled: bool | None = None
     current_state = None
-    if ha_state:
+    if ha_state is not None:
         attrs = ha_state.get("attributes", {})
         current_state = ha_state.get("state")
         last_triggered_attr = attrs.get("last_triggered")
-        is_enabled = current_state != "off"
+        if current_state == "on":
+            is_enabled = True
+        elif current_state == "off":
+            is_enabled = False
+        else:
+            is_enabled = None
 
-        def _parse_dt(v):  # type: ignore[no-untyped-def]
-            if not v:
-                return None
-            try:
-                return datetime.fromisoformat(str(v).replace("Z", "+00:00"))
-            except Exception:
-                return None
-
-        dt_hist = _parse_dt(last_run)  # type: ignore[no-untyped-call]
-        dt_attr = _parse_dt(last_triggered_attr)  # type: ignore[no-untyped-call]
-
-        if dt_attr and (not dt_hist or dt_attr > dt_hist):
-            last_run = last_triggered_attr
-
-    is_working = False
-    if ha_state:
-        recently_triggered = False
-        if last_run:
-            try:
-                lr_dt = datetime.fromisoformat(str(last_run).replace("Z", "+00:00"))
-                if lr_dt >= datetime.now(lr_dt.tzinfo) - timedelta(hours=hours_back):
+    # A trigger timestamp inside the window is qualified runtime evidence.
+    last_run = None
+    recently_triggered = False
+    # G5-F08: evidence availability derives from QUALIFIED observations —
+    # a raw non-null attribute that fails to parse (malformed,
+    # timezone-naive) or is semantically invalid (a future timestamp) is
+    # not evidence of failure.
+    last_triggered_valid = False
+    if last_triggered_attr:
+        try:
+            lr_dt = datetime.fromisoformat(str(last_triggered_attr).replace("Z", "+00:00"))
+            if lr_dt.tzinfo is not None and lr_dt <= now:
+                last_triggered_valid = True
+                # G4-F08: the window is inclusive on BOTH bounds — a future
+                # timestamp is not qualified evidence.
+                if start_dt <= lr_dt <= now:
                     recently_triggered = True
-            except Exception:
-                pass
+                    if not last_run or last_triggered_attr > last_run:
+                        last_run = last_triggered_attr
+        except (ValueError, TypeError):
+            pass
 
-        is_working = bool(is_enabled and (run_count > 0 or recently_triggered))
+    is_working: bool | None = None
+    if ha_state is not None and is_enabled is not None:
+        if not is_enabled:
+            is_working = False
+        else:
+            evidence = bool((run_count or 0) > 0 or recently_triggered)
+            evidence_available = (
+                run_count_basis == "logbook_triggered_entries" or last_triggered_valid
+            )
+            # G4-F08: enabled with no available evidence basis is unknown,
+            # not broken.
+            is_working = True if evidence else (None if not evidence_available else False)
+
+    # Dependency entities come only from the canonical record (G3-F13).
+    entities: set[str] = set()
+    if record is not None and outcome.claims.can_claim_source_available:
+        _extract_entities_recursive(record.item, entities)
+    missing_entities: list[str] = []
+    missing_entities_evidence = "not_evaluated"
+    if entities:
+        if runtime_coverage == "complete":
+            missing_entities_evidence = "states_available"
+            # G4-F07: dependency existence is evaluated against the FULL
+            # validated state inventory, not the automation-domain subset —
+            # an available light.office dependency is not "missing".
+            states_by_id = state_inventory
+            for eid in sorted(entities):
+                try:
+                    validate_entity_id(eid)
+                except ValueError:
+                    continue
+                if eid not in states_by_id:
+                    missing_entities.append(eid)
+        else:
+            missing_entities_evidence = "states_unavailable"
+
+    # Negative qualification gate: no owner established anywhere -> typed
+    # negative, never a success envelope (G3-F07/F09).
+    if outcome.record is None and outcome.entity_id is None:
+        return _outcome_negative(
+            outcome,
+            catalog,
+            registry_status,
+            f"Automation '{automation_id}' not found",
+        )
 
     response: dict[str, Any] = {
         "success": True,
         "automation": {
-            "alias": automation.get("alias")  # type: ignore[union-attr]
-            if not from_api
-            else ha_state.get("attributes", {}).get("friendly_name"),
+            "alias": (
+                record.alias
+                if record is not None
+                else (ha_state or {}).get("attributes", {}).get("friendly_name")
+                if ha_state is not None
+                else None
+            ),
             "entity_id": entity_id,
-            "mode": automation.get("mode", "single") if not from_api else "single",  # type: ignore[union-attr]
+            "mode": record.item.get("mode", "single") if record is not None else None,
+            "identity_source": (
+                "source"
+                if record is not None
+                else "runtime_registry"
+                if outcome.entity_id_basis
+                else "runtime_only"
+            ),
+            "source_type": (
+                record.source_type
+                if record is not None
+                else "registry_only"
+                if outcome.entity_id_basis and _RBasis.REGISTRY in outcome.entity_id_basis
+                else None
+            ),
+            "source_path": (record.source_path if record is not None else None),
+            "package": (record.package if record is not None else None),
         },
         "stats": {
             "hours_back": hours_back,
             "run_count": run_count,
+            "run_count_basis": run_count_basis,
             "last_run": last_run,
             "last_triggered_attr": last_triggered_attr,
             "current_state": current_state,
             "is_enabled": is_enabled,
             "is_working": is_working,
+            "states_status": states_status,
         },
+        "identity_status": outcome.identity_status.value,
+        "registry_status": registry_status,
+        # G7-F05: canonical typed gaps (e.g. runtime_name_impostor) are
+        # projected, not discarded by the consumer.
+        "identity_gaps": [
+            {"plane": g.plane.value, "kind": g.kind.value, "key": g.key, "detail": g.detail}
+            for g in outcome.gaps
+        ],
         "missing_entities": missing_entities,
+        "missing_entities_evidence": missing_entities_evidence,
+        "coverage": _coverage_block(catalog),
+        "runtime": {
+            "entity_observed": ha_state is not None,
+            "state": current_state,
+            "authority": (
+                "state_engine"
+                if ha_state is not None
+                else "registry"
+                if _RBasis.REGISTRY in outcome.entity_id_basis
+                else "none"
+            ),
+            "loaded_config_generation": "unknown",
+            "trace_access": "not_admitted",
+            "runtime_invalid_ids_skipped": runtime_invalid_ids,
+        },
     }
 
     if detail_level == "full":
         try:
-            logbook_result = make_ha_request(
-                ha_url, ha_token, f"/api/logbook/{start_time}?entity={entity_id}"
-            )
             recent_activity: list[dict[str, Any]] = []
-            if logbook_result.get("success") and isinstance(logbook_result.get("data"), list):
-                for entry in logbook_result["data"][-10:]:
-                    recent_activity.append(
-                        {
-                            "when": entry.get("when"),
-                            "message": entry.get("message"),
-                            "context_id": entry.get("context_id"),
-                            "domain": entry.get("domain"),
-                        }
-                    )
+            for entry in logbook_raw[-10:]:
+                recent_activity.append(
+                    {
+                        "when": entry.get("when"),
+                        "message": entry.get("message"),
+                        "context_id": entry.get("context_id"),
+                        "domain": entry.get("domain"),
+                    }
+                )
             response["recent_activity"] = recent_activity
+            response["recent_activity_evidence"] = (
+                "logbook_fetched" if logbook_fetch_ok else "logbook_unavailable"
+            )
 
             state_changes: list[dict[str, Any]] = []
-            entity_candidates = set(entities)
-            if not entity_candidates and not from_api:
-                deps_result = _do_get_automation_dependencies(automation_id, config_path)  # type: ignore[arg-type]
-                if deps_result.get("success"):
-                    for ent in deps_result.get("dependencies", {}).get("entities", []):
-                        if isinstance(ent, str) and not ent.startswith("script."):
-                            entity_candidates.add(ent)
-
-            sample_entities = sorted(entity_candidates)[:5]
-            if sample_entities:
-                history_filter = ",".join(sample_entities)
-                entity_hist_result = make_ha_request(
-                    ha_url,
-                    ha_token,
-                    _build_history_url(start_dt, entity_id=history_filter, minimal=False),
-                )
-                if entity_hist_result.get("success") and isinstance(
-                    entity_hist_result.get("data"), list
-                ):
-                    for series in entity_hist_result["data"]:
-                        if not isinstance(series, list) or len(series) < 2:
-                            continue
-                        eid = series[0].get("entity_id", "unknown") if series else "unknown"
-                        for point in series[-5:]:
-                            idx = series.index(point)
-                            prev_point = series[idx - 1] if idx > 0 else None
-                            state_changes.append(
-                                {
-                                    "entity_id": eid,
-                                    "from": prev_point.get("state") if prev_point else None,
-                                    "to": point.get("state"),
-                                    "when": point.get("last_changed") or point.get("last_updated"),
-                                }
-                            )
-            response["state_changes"] = state_changes
+            # §5B: name the ACTUAL reason — observed-empty, unavailable
+            # history, no applicable dependencies, unqualified source record
+            # or incomplete runtime coverage are distinct outcomes.
+            if record is None:
+                state_changes_evidence = "source_record_unavailable"
+            elif not outcome.claims.can_claim_source_available:
+                state_changes_evidence = "source_record_unqualified"
+            elif not entities:
+                state_changes_evidence = "no_applicable_dependencies"
+            elif runtime_coverage != "complete":
+                state_changes_evidence = "runtime_coverage_incomplete"
+            else:
+                state_changes_evidence = "history_unavailable"
+            if entities and runtime_coverage == "complete":
+                sample_entities = sorted(entities)[:5]
+                if sample_entities:
+                    history_filter = ",".join(sample_entities)
+                    entity_hist_result = make_ha_request(
+                        ha_url,
+                        ha_token,
+                        _build_history_url(start_dt, entity_id=history_filter, minimal=False),
+                    )
+                    if entity_hist_result.get("success") and isinstance(
+                        entity_hist_result.get("data"), list
+                    ):
+                        state_changes_evidence = "observed"
+                        for series in entity_hist_result["data"]:
+                            if not isinstance(series, list) or len(series) < 2:
+                                continue
+                            eid = series[0].get("entity_id", "unknown") if series else "unknown"
+                            for point in series[-5:]:
+                                idx = series.index(point)
+                                prev_point = series[idx - 1] if idx > 0 else None
+                                state_changes.append(
+                                    {
+                                        "entity_id": eid,
+                                        "from": prev_point.get("state") if prev_point else None,
+                                        "to": point.get("state"),
+                                        "when": (
+                                            point.get("last_changed") or point.get("last_updated")
+                                        ),
+                                    }
+                                )
+                response["state_changes"] = state_changes
+                response["state_changes_evidence"] = state_changes_evidence
+            else:
+                response["state_changes"] = []
+                response["state_changes_evidence"] = state_changes_evidence
 
             context_chain: list[dict[str, Any]] = []
-            if logbook_result.get("success") and isinstance(logbook_result.get("data"), list):
+            if logbook_fetch_ok:
                 context_ids_seen: dict[str, dict[str, Any]] = {}
-                for entry in logbook_result["data"]:
+                for entry in logbook_raw:
                     ctx_id = entry.get("context_id")
                     if ctx_id and ctx_id not in context_ids_seen:
                         context_ids_seen[ctx_id] = {
@@ -1547,6 +2266,7 @@ def _do_get_automation_usage_stats(
         except Exception:
             response.setdefault("recent_activity", [])
             response.setdefault("state_changes", [])
+            response.setdefault("state_changes_evidence", "observation_error")
             response.setdefault("context_chain", [])
 
     return response
@@ -1755,69 +2475,74 @@ def _do_automation_validate_triggers(
 
 
 def _do_get_automation_file_location(automation_id: str, config_path: str) -> dict[str, Any]:
+    """Bind the location to the exact resolved record's node marks."""
     if not automation_id or not isinstance(automation_id, str):
         return {"success": False, "error": "automation_id is required and must be a string"}
 
     if not automation_id.strip():
         return {"success": False, "error": "automation_id is required"}
 
-    data = _load_automations(config_path)
-    if not data:
+    catalog, outcome, registry_status, _malformed = _resolve_through_contract(
+        automation_id.strip(), config_path
+    )
+    if outcome.identity_status.value == "invalid_identifier":
         return {
             "success": False,
-            "error": f"No automations found in {config_path}/automations.yaml",
+            "error": f"Invalid automation identifier: {automation_id!r}",
+            "identity_status": "invalid_identifier",
+        }
+    if outcome.conflicts:
+        return _outcome_negative(outcome, catalog, registry_status)
+
+    record = outcome.record
+    if record is None or not outcome.claims.can_claim_source_available:
+        return _outcome_negative(
+            outcome,
+            catalog,
+            registry_status,
+            f"Automation '{automation_id}' not found",
+        )
+
+    span = record.span
+    if not span:
+        return {
+            "success": False,
+            "error": (
+                f"Resolved record '{automation_id}' carries no source marks; "
+                "location cannot be reported exactly"
+            ),
+            "source_path": record.source_path,
+            "identity_status": outcome.identity_status.value,
         }
 
-    item = _get_automation_by_id_or_alias(data, automation_id)
-    if not item:
-        return {"success": False, "error": f"Automation '{automation_id}' not found"}
-
-    auto_id = str(item.get("id", ""))
-    file_path = os.path.join(config_path, "automations.yaml")
-
+    line_start, line_end = span
     try:
-        with open(file_path, encoding="utf-8") as f:
-            lines = f.readlines()
-    except OSError as e:
-        return {"success": False, "error": f"Cannot read automations.yaml: {e}"}
-
-    line_start = None
-    line_end = None
-    found_current = False
-
-    for i, line in enumerate(lines, start=1):
-        stripped = line.strip()
-        if stripped.startswith("- "):
-            if found_current:
-                line_end = i - 1
-                break
-            id_str = f"id: '{auto_id}'" if auto_id else ""
-            id_str_dq = f'id: "{auto_id}"' if auto_id else ""
-            id_str_nq = f"id: {auto_id}" if auto_id else ""
-            if (
-                (auto_id and id_str in stripped)
-                or (auto_id and id_str_dq in stripped)
-                or (auto_id and id_str_nq in stripped)
-            ):
-                found_current = True
-                line_start = i
-
-    if line_start is None:
-        return {"success": False, "error": f"Could not locate automation '{auto_id}' in file lines"}
-
-    if line_end is None:
-        line_end = len(lines)
-
-    surrounding = "".join(lines[line_start - 1 : line_end])
+        # Legacy contract: surrounding_yaml is a YAML LIST fragment (one
+        # record), so wrap the projection in a one-element sequence.
+        surrounding_yaml = safe_yaml_dump([record.item])
+    except RedactionLimitError as exc:
+        return {
+            "success": False,
+            "error": f"Record exceeds the public output budget: {exc}",
+            "source_path": record.source_path,
+        }
 
     return {
         "success": True,
-        "automation_id": auto_id,
-        "alias": item.get("alias"),
-        "file_path": "automations.yaml",
+        "automation_id": str(record.yaml_id or ""),
+        "alias": record.alias,
+        "identity_status": outcome.identity_status.value,
+        "file_path": record.source_path,
+        "source_type": record.source_type,
+        "package": record.package,
+        "registry_status": registry_status,
+        "coverage": _coverage_block(catalog),
+        **_typed_source_gaps(catalog),
         "line_start": line_start,
         "line_end": line_end,
-        "surrounding_yaml": surrounding.rstrip(),
+        "span_method": "yaml_node_marks",
+        "surrounding_yaml": surrounding_yaml.rstrip(),
+        "surrounding_yaml_rendering": "redacted_projection",
     }
 
 
@@ -2427,29 +3152,71 @@ def _do_resolve_blueprint_automation(
             "error": "automation_id is required and must be a non-empty string",
         }
 
-    data = _load_automations(config_path)
-    item = _get_automation_by_id_or_alias(data, automation_id)
+    catalog, outcome, registry_status, _malformed = _resolve_through_contract(
+        automation_id.strip(), config_path
+    )
+    if outcome.identity_status.value == "invalid_identifier":
+        return {
+            "success": False,
+            "error": f"Invalid automation identifier: {automation_id!r}",
+            "identity_status": "invalid_identifier",
+        }
+    if outcome.conflicts:
+        return _outcome_negative(outcome, catalog, registry_status)
+
+    item = outcome.record.item if outcome.record else None
 
     if not item:
-        return {"success": False, "error": f"Automation '{automation_id}' not found"}
+        return _outcome_negative(
+            outcome,
+            catalog,
+            registry_status,
+            f"Automation '{automation_id}' not found",
+        )
 
     automation_id_value = item.get("id")
+    blueprint_owner = outcome.record
     use_blueprint = item.get("use_blueprint")
 
     if not use_blueprint:
         clean_item = item.copy()
         clean_item.pop("id", None)
+        # G4-F09: the non-blueprint projection is redacted under the same
+        # bounded public-output contract as the code tool.
+        try:
+            # G6-F01: byte-budget enforcement is mandatory, not optional.
+            clean_item = redact_public_tree(clean_item, max_bytes=_OUTPUT_BUDGET_BYTES)
+        except RedactionLimitError as exc:
+            return {
+                "success": False,
+                "error": f"Record exceeds the public output budget: {exc}",
+                "source_path": blueprint_owner.source_path if blueprint_owner else None,
+            }
         return {
             "success": True,
             "alias": item.get("alias"),
             "automation_id": automation_id_value,
             "is_blueprint": False,
+            "identity_status": outcome.identity_status.value,
+            "projection": "disk_derived",
+            "loaded_runtime": {"observed": False},
+            "source_type": blueprint_owner.source_type if blueprint_owner else None,
+            "source_path": blueprint_owner.source_path if blueprint_owner else None,
+            "package": blueprint_owner.package if blueprint_owner else None,
+            "registry_status": registry_status,
+            "coverage": _coverage_block(catalog),
+            **_typed_source_gaps(catalog),
             "resolved_yaml": clean_item,
         }
 
     # Blueprint automation — resolve
     blueprint_path = use_blueprint.get("path")
-    user_inputs = use_blueprint.get("input", {})
+    user_inputs = use_blueprint.get("input", {}) or {}
+    if not isinstance(user_inputs, dict):
+        return {
+            "success": False,
+            "error": "use_blueprint.input must be a mapping of input names to values",
+        }
 
     if not blueprint_path:
         return {
@@ -2479,18 +3246,159 @@ def _do_resolve_blueprint_automation(
         blueprint_file = fallback_file
 
     try:
-        with open(blueprint_file, encoding="utf-8") as f:
-            blueprint_data = yaml.load(f, Loader=HomeAssistantLoader)  # nosec B506
-    except Exception as e:
+        # G4-F11: the blueprint is read through the same bounded admission
+        # chain as discovery — one admitted read, restricted-path policy,
+        # O_NOFOLLOW, descriptor validation — and constructed under hard
+        # budgets (no second filesystem read, G4-F02).
+        root_real = os.path.realpath(config_path)
+        text, status, detail = _open_bounded(blueprint_file, root_real, DiscoveryBudget())
+        if status != STATUS_OK or text is None:
+            return {
+                "success": False,
+                "error": (
+                    f"Blueprint source {status}: "
+                    f"{detail or 'not readable through the bounded reader'}"
+                ),
+                "source_status": status,
+            }
+        blueprint_data = construct_document_bounded(text)
+    except yaml.YAMLError as exc:
         return {
             "success": False,
-            "error": f"Failed to load blueprint '{blueprint_path}': {str(e)}",
+            "error": f"Failed to load blueprint '{blueprint_path}': {exc}",
+            "source_status": "malformed",
         }
 
     if not isinstance(blueprint_data, dict):
         return {
             "success": False,
             "error": f"Blueprint '{blueprint_path}' is not a valid mapping",
+        }
+
+    # §4 (#438 refinement): resolve omitted inputs from blueprint.input
+    # DEFAULTS per installed HA semantics BEFORE substitution. Explicit
+    # user values keep precedence; required inputs without defaults stay
+    # explicitly unresolved (typed partial, never silent).
+    # §3A: initialize BEFORE the walker runs — the nested-section branch
+    # records unsupported forms during traversal, and a later initialization
+    # raised NameError inside the closure.
+    blueprint_input_decls: dict[str, Any] = {}
+    unsupported_input_forms: list[str] = []
+    blueprint_meta = blueprint_data.get("blueprint")
+    # G12-F04: a PRESENT but non-mapping blueprint.input (e.g. a list) is
+    # typed evidence — never silently treated as "no declarations".
+    if isinstance(blueprint_meta, dict) and "input" in blueprint_meta:
+        if isinstance(blueprint_meta.get("input"), dict):
+            blueprint_input_decls = blueprint_meta["input"]
+        else:
+            unsupported_input_forms.append(
+                "blueprint.input is present but not a mapping (invalid declaration container)"
+            )
+
+    # §3: the FLAT name is the actual substitution key — uniqueness is
+    # enforced on it across flat and sectioned declarations (HA global
+    # flattened-input uniqueness, 2026.9.1). Section-qualified paths are
+    # kept ONLY as diagnostic provenance; competing declarations are a
+    # typed conflict and never silently resolved by last-wins.
+    conflicting_input_names: list[str] = []
+
+    def _public_input_name(name: Any) -> str:
+        """G16-F01: collapse a declaration name to its public text NOW.
+
+        HA-tagged names become inert placeholders at collection time — the
+        redactor recognizes tags by their ``.tag`` attribute, which plain
+        ``str()`` loses, so tag operands would otherwise survive into
+        diagnostics.
+        """
+        tag = getattr(name, "tag", None)
+        if tag is not None:
+            return f"[!{str(tag).lstrip('!')} unresolved]"
+        return str(name)
+
+    def _collect_input_declarations(
+        decls: dict[str, Any],
+        section: str | None,
+        acc: list[tuple[str, Any, str | None]],
+        unsupported: list[str],
+    ) -> None:
+        """Walk HA blueprint input declarations (flat AND sectioned, 2024.6+).
+
+        HA 2024.6+ allows grouping inputs into sections: each section is a
+        mapping with its own nested ``input`` mapping of per-name
+        declarations. Entries are flattened to their substitution key;
+        nested sections and non-mapping declarations are typed as
+        unsupported forms. Duplicate flattened names are detected in the
+        consolidation pass (not here), so the conflict carries every
+        competing section.
+        """
+        for decl_name, decl in decls.items():
+            public_name = _public_input_name(decl_name)
+            flat_name = f"{section}.{public_name}" if section else public_name
+            if isinstance(decl, dict) and isinstance(decl.get("input"), dict):
+                if section is not None:
+                    unsupported.append(f"{flat_name} (nested section)")
+                    continue
+                _collect_input_declarations(decl["input"], public_name, acc, unsupported)
+                continue
+            if not decl_name:
+                # D2: an empty declaration key is typed — it can never name
+                # a substitution operand and would surface as an empty
+                # public key downstream.
+                unsupported.append(f"{flat_name or '<section>'} (empty input name)")
+                continue
+            if not isinstance(decl, dict):
+                # G12-F04: malformed declarations still ENTER the grouping —
+                # a malformed declaration competing with a valid flat one of
+                # the same name must produce a conflict, not a silently
+                # applied valid default.
+                unsupported.append(f"{flat_name} (non-mapping declaration)")
+                acc.append((public_name, decl, section))
+                continue
+            acc.append((public_name, decl, section))
+
+    input_decl_entries: list[tuple[str, Any, str | None]] = []
+    _collect_input_declarations(
+        blueprint_input_decls, None, input_decl_entries, unsupported_input_forms
+    )
+    entries_by_name: dict[str, list[tuple[Any, str | None]]] = {}
+    for decl_name, decl, section in input_decl_entries:
+        entries_by_name.setdefault(decl_name, []).append((decl, section))
+    for name, entries in entries_by_name.items():
+        if len(entries) > 1:
+            conflicting_input_names.append(name)
+            sections_seen = ", ".join(
+                sorted({f"[{s}]" if s else "[top-level]" for _, s in entries})
+            )
+            unsupported_input_forms.append(
+                f"{name} (duplicate flattened input name declared in {sections_seen})"
+            )
+    defaults_applied: dict[str, Any] = {}
+    for decl_name, entries in entries_by_name.items():
+        if decl_name in conflicting_input_names:
+            continue  # §3: never silently select one competing declaration
+        if decl_name in user_inputs:
+            continue  # explicit override wins (documented precedence)
+        decl = entries[0][0]
+        if isinstance(decl, dict) and "default" in decl:
+            defaults_applied[decl_name] = decl["default"]
+        # else: required-unbound or non-mapping — already typed by the
+        # walker; nothing to apply (NEW-3: no duplicate report).
+    effective_inputs = {**defaults_applied, **dict(user_inputs)}
+
+    # G5-F01: redact user_inputs BEFORE substitution so a credential-bearing
+    # input can never flow into resolved_yaml under a non-sensitive key
+    # (e.g. entity_id). One bounded redaction boundary covers both fields.
+    # G7-F04: inputs and resolved output charge ONE cumulative budget.
+    shared_bytes: dict[str, int] = {"nodes": 0, "bytes": 0}
+    try:
+        inputs_public = redact_public_tree(
+            dict(effective_inputs), max_bytes=_OUTPUT_BUDGET_BYTES, byte_state=shared_bytes
+        )
+    except RedactionLimitError as exc:
+        return {
+            "success": False,
+            "error": f"Blueprint inputs exceed the public output budget: {exc}",
+            "source_path": blueprint_owner.source_path,
         }
 
     # Build the resolved automation from the blueprint template.
@@ -2501,7 +3409,49 @@ def _do_resolve_blueprint_automation(
 
     resolved: dict[str, Any] = {}
     for key in template_keys:
-        resolved[key] = _deep_substitute_inputs(blueprint_data[key], user_inputs)
+        resolved[key] = _deep_substitute_inputs(blueprint_data[key], inputs_public)
+
+    # §4: unresolved !input markers are DETECTED, never silent — typed
+    # partial outcome lists them explicitly.
+    def _find_unresolved(node: Any, acc: list[str]) -> None:
+        if isinstance(node, dict):
+            for v in node.values():
+                _find_unresolved(v, acc)
+        elif isinstance(node, list):
+            for v in node:
+                _find_unresolved(v, acc)
+        elif isinstance(node, str) and node.startswith("!input "):
+            acc.append(node[7:].strip())
+
+    unresolved_inputs: list[str] = []
+    _find_unresolved(resolved, unresolved_inputs)
+    # §3: declared-but-NOT-REFERENCED inputs are typed against actual HA
+    # semantics (a declared input the final template never uses is an
+    # authoring defect, not a resolvable default).
+    referenced_names: set[str] = set(unresolved_inputs)
+
+    def _collect_referenced(node: Any, acc: set[str]) -> None:
+        if isinstance(node, dict):
+            for v in node.values():
+                _collect_referenced(v, acc)
+        elif isinstance(node, list):
+            for v in node:
+                _collect_referenced(v, acc)
+        elif isinstance(node, str) and node.startswith("!input "):
+            acc.add(node[7:].strip())
+
+    raw_template: dict[str, Any] = {k: v for k, v in blueprint_data.items() if k != "blueprint"}
+    _collect_referenced(raw_template, referenced_names)
+    declared_inputs_unused = sorted(set(entries_by_name) - referenced_names)
+    for name in declared_inputs_unused:
+        unsupported_input_forms.append(f"{name} (declared input not referenced by the template)")
+    if unsupported_input_forms:
+        unresolved_inputs.extend(sorted(set(unsupported_input_forms)))
+    resolution_status = (
+        "fully_resolved"
+        if not unresolved_inputs and not conflicting_input_names and not declared_inputs_unused
+        else ("declaration_conflicts" if conflicting_input_names else "partial_unresolved_inputs")
+    )
 
     # Merge automation-level fields from the blueprint instance
     # (alias, description, mode, max, max_exceeded) that may override template values.
@@ -2509,14 +3459,97 @@ def _do_resolve_blueprint_automation(
         if override_key in item:
             resolved[override_key] = item[override_key]
 
+    # G4-F11/G5-F01/G4-F09: inputs were redacted before substitution; the
+    # resolved template is redacted here as well, so every
+    # configuration-bearing response field is bounded and sanitized.
+    try:
+        resolved_public = redact_public_tree(
+            resolved, max_bytes=_OUTPUT_BUDGET_BYTES, byte_state=shared_bytes
+        )
+    except RedactionLimitError as exc:
+        return {
+            "success": False,
+            "error": f"Resolved blueprint exceeds the public output budget: {exc}",
+            "source_path": blueprint_owner.source_path,
+        }
+    # G7-F04/G14-F02: exact aggregate backstop over the serialized public
+    # payload (inputs + resolved output + DIAGNOSTICS — all source-derived)
+    # before the response is assembled; diagnostics pass the same tag-aware
+    # bounded projection charged to the shared counter.
+    # G16-F04: inputs_source VALUES are fixed provenance labels, not input
+    # data — only the KEYS cross the sanitizer (tag placeholder + log
+    # sanitizer + collision suffixes), values stay intact.
+    inputs_source_public: dict[str, str] = {}
+    # D1: deterministic collision assignment — colliding raw names are
+    # sorted, so suffix assignment is a stable function of the input set,
+    # independent of dict iteration order.
+    effective_inputs_sorted = sorted(effective_inputs, key=lambda n: (str(n), n in user_inputs))
+    for raw_name in effective_inputs_sorted:
+        label = "explicit_user" if raw_name in user_inputs else "blueprint_default"
+        key_public = _public_input_name(raw_name)
+        base_name = key_public
+        suffix = 2
+        while key_public in inputs_source_public:
+            key_public = f"{base_name}#{suffix}"
+            suffix += 1
+        inputs_source_public[key_public] = label
+    try:
+        diagnostics_public = redact_public_tree(
+            {
+                "unresolved_inputs": sorted(set(unresolved_inputs)),
+                "conflicting_input_names": sorted(set(conflicting_input_names)),
+                "declared_inputs_unused": sorted(declared_inputs_unused),
+            },
+            max_bytes=_OUTPUT_BUDGET_BYTES,
+            byte_state=shared_bytes,
+        )
+    except RedactionLimitError as exc:
+        return {
+            "success": False,
+            "error": f"Blueprint diagnostics exceed the public output budget: {exc}",
+            "source_path": blueprint_owner.source_path,
+        }
+    aggregate = len(
+        json.dumps(
+            {
+                "user_inputs": inputs_public,
+                "resolved_yaml": resolved_public,
+                "diagnostics": diagnostics_public,
+                "inputs_source": inputs_source_public,
+            }
+        ).encode("utf-8")
+    )
+    if aggregate > _OUTPUT_BUDGET_BYTES:
+        return {
+            "success": False,
+            "error": (
+                "Resolved blueprint exceeds the aggregate public output budget "
+                f"({aggregate} > {_OUTPUT_BUDGET_BYTES} bytes)"
+            ),
+            "source_path": blueprint_owner.source_path,
+        }
     return {
         "success": True,
         "alias": item.get("alias"),
         "automation_id": automation_id_value,
         "is_blueprint": True,
         "blueprint_path": blueprint_path,
-        "user_inputs": user_inputs,
-        "resolved_yaml": resolved,
+        "user_inputs": inputs_public,
+        "inputs_source": inputs_source_public,
+        "resolution_status": resolution_status,
+        "unresolved_inputs": diagnostics_public.get("unresolved_inputs"),
+        "conflicting_input_names": diagnostics_public.get("conflicting_input_names"),
+        "declared_inputs_unused": diagnostics_public.get("declared_inputs_unused"),
+        "projection": "disk_derived",
+        "loaded_runtime": {"observed": False},
+        "identity_status": outcome.identity_status.value,
+        "source_type": blueprint_owner.source_type,
+        "source_path": blueprint_owner.source_path,
+        "package": blueprint_owner.package,
+        "registry_status": registry_status,
+        "coverage": _coverage_block(catalog),
+        **_typed_source_gaps(catalog),
+        "resolved_yaml": resolved_public,
     }
 
 
@@ -2643,11 +3676,7 @@ def register_automation_tools(mcp, config_path, ha_url=None, ha_token=None) -> N
                 include_entity_id=include_entity_id,
                 config_path=config_path,
             )
-            return (
-                _success_response(result)
-                if result.get("success")
-                else _error_response(result.get("error", "Unknown error"))
-            )
+            return _tool_result_response(result)
         except Exception as exc:
             _logger.exception("search_automations failed")
             return _error_response(str(exc))
@@ -2667,11 +3696,7 @@ def register_automation_tools(mcp, config_path, ha_url=None, ha_token=None) -> N
         """
         try:
             result = _do_list_automations(config_path, detail_level=detail_level)
-            return (
-                _success_response(result)
-                if result.get("success")
-                else _error_response(result.get("error", "Unknown error"))
-            )
+            return _tool_result_response(result)
         except Exception as exc:
             _logger.exception("list_automations failed")
             return _error_response(str(exc))
@@ -2688,11 +3713,7 @@ def register_automation_tools(mcp, config_path, ha_url=None, ha_token=None) -> N
         """
         try:
             result = _do_get_automation_code(automation_id, config_path)
-            return (
-                _success_response(result)
-                if result.get("success")
-                else _error_response(result.get("error", "Unknown error"))
-            )
+            return _tool_result_response(result)
         except Exception as exc:
             _logger.exception("get_automation_code failed")
             return _error_response(str(exc))
@@ -2709,11 +3730,7 @@ def register_automation_tools(mcp, config_path, ha_url=None, ha_token=None) -> N
         """
         try:
             result = _do_get_automation_dependencies(automation_id, config_path)
-            return (
-                _success_response(result)
-                if result.get("success")
-                else _error_response(result.get("error", "Unknown error"))
-            )
+            return _tool_result_response(result)
         except Exception as exc:
             _logger.exception("get_automation_dependencies failed")
             return _error_response(str(exc))
@@ -2731,11 +3748,7 @@ def register_automation_tools(mcp, config_path, ha_url=None, ha_token=None) -> N
         """
         try:
             result = _do_search_automations_by_entity(entity_id, config_path)
-            return (
-                _success_response(result)
-                if result.get("success")
-                else _error_response(result.get("error", "Unknown error"))
-            )
+            return _tool_result_response(result)
         except Exception as exc:
             _logger.exception("search_automations_by_entity failed")
             return _error_response(str(exc))
@@ -2754,11 +3767,7 @@ def register_automation_tools(mcp, config_path, ha_url=None, ha_token=None) -> N
         """
         try:
             result = _do_get_automation_conflicts(entity_id, config_path)
-            return (
-                _success_response(result)
-                if result.get("success")
-                else _error_response(result.get("error", "Unknown error"))
-            )
+            return _tool_result_response(result)
         except Exception as exc:
             _logger.exception("get_automation_conflicts failed")
             return _error_response(str(exc))
@@ -2793,11 +3802,7 @@ def register_automation_tools(mcp, config_path, ha_url=None, ha_token=None) -> N
                 ha_url=ha_url,
                 ha_token=ha_token,
             )
-            return (
-                _success_response(result)
-                if result.get("success")
-                else _error_response(result.get("error", "Unknown error"))
-            )
+            return _tool_result_response(result)
         except Exception as exc:
             _logger.exception("diagnose_automation failed")
             return _error_response(str(exc))
@@ -2830,11 +3835,7 @@ def register_automation_tools(mcp, config_path, ha_url=None, ha_token=None) -> N
                 ha_token=ha_token,
                 detail_level=detail_level,
             )
-            return (
-                _success_response(result)
-                if result.get("success")
-                else _error_response(result.get("error", "Unknown error"))
-            )
+            return _tool_result_response(result)
         except Exception as exc:
             _logger.exception("get_automation_usage_stats failed")
             return _error_response(str(exc))
@@ -2870,11 +3871,7 @@ def register_automation_tools(mcp, config_path, ha_url=None, ha_token=None) -> N
                 automation_alias=automation_alias,
                 config_path=config_path,
             )
-            return (
-                _success_response(result)
-                if result.get("success")
-                else _error_response(result.get("error", "Unknown error"))
-            )
+            return _tool_result_response(result)
         except Exception as exc:
             _logger.exception("automation_validate_triggers failed")
             return _error_response(str(exc))
@@ -2894,11 +3891,7 @@ def register_automation_tools(mcp, config_path, ha_url=None, ha_token=None) -> N
         """
         try:
             result = _do_get_automation_file_location(automation_id, config_path)
-            return (
-                _success_response(result)
-                if result.get("success")
-                else _error_response(result.get("error", "Unknown error"))
-            )
+            return _tool_result_response(result)
         except Exception as exc:
             _logger.exception("get_automation_file_location failed")
             return _error_response(str(exc))
@@ -2923,11 +3916,7 @@ def register_automation_tools(mcp, config_path, ha_url=None, ha_token=None) -> N
                 search_in=search_in,
                 config_path=config_path,
             )
-            return (
-                _success_response(result)
-                if result.get("success")
-                else _error_response(result.get("error", "Unknown error"))
-            )
+            return _tool_result_response(result)
         except Exception as exc:
             _logger.exception("search_inside_automations failed")
             return _error_response(str(exc))
@@ -2957,11 +3946,7 @@ def register_automation_tools(mcp, config_path, ha_url=None, ha_token=None) -> N
                 ha_url=ha_url,
                 ha_token=ha_token,
             )
-            return (
-                _success_response(result)
-                if result.get("success")
-                else _error_response(result.get("error", "Unknown error"))
-            )
+            return _tool_result_response(result)
         except Exception as exc:
             _logger.exception("diagnose_uncategorized_automations failed")
             return _error_response(str(exc))
@@ -3011,28 +3996,29 @@ def register_automation_tools(mcp, config_path, ha_url=None, ha_token=None) -> N
                 category_filter=category_filter,
                 config_path=config_path,
             )
-            return (
-                _success_response(result)
-                if result.get("success")
-                else _error_response(result.get("error", "Unknown error"))
-            )
+            return _tool_result_response(result)
         except Exception as exc:
             _logger.exception("validate_automation_names failed")
             return _error_response(str(exc))
 
     @mcp.tool()
     async def get_automation_entity_id(identifier: str) -> str:
-        """[READ] Resolve automation alias to entity_id. Searches HA entity registry for automation.* entities matching by friendly_name (alias).
+        """[READ] Resolves an automation identifier to its exact entity_id.
+
+        Accepts a full automation entity_id, a YAML id, a registry unique_id,
+        or an unambiguous alias (exact, case-insensitive). Substring and
+        first-match resolution are rejected with typed errors instead.
 
         Args:
-            identifier: Automation alias or partial name to search for (e.g., "Morning Routine").
+            identifier: Exact automation entity_id, YAML id, unique_id, or alias (e.g., "Morning Routine").
 
         Returns:
-            JSON with alias, entity_id, unique_id, and optionally matches_count for partial matches.
+            JSON with alias, entity_id, unique_id, and source provenance on match;
+            a typed identity-conflict or not-found error otherwise.
         """
         try:
             result = _do_get_automation_entity_id(identifier, config_path, ha_url, ha_token)
-            return _success_response(result) if result.get("entity_id") else json.dumps(result)
+            return _tool_result_response(result)
         except Exception as exc:
             _logger.exception("get_automation_entity_id failed")
             return _error_response(str(exc))
@@ -3058,11 +4044,7 @@ def register_automation_tools(mcp, config_path, ha_url=None, ha_token=None) -> N
         """
         try:
             result = _do_resolve_blueprint_automation(automation_id, config_path)
-            return (
-                _success_response(result)
-                if result.get("success")
-                else _error_response(result.get("error", "Unknown error"))
-            )
+            return _tool_result_response(result)
         except Exception as exc:
             _logger.exception("resolve_blueprint_automation failed")
             return _error_response(str(exc))
@@ -3082,11 +4064,7 @@ def register_automation_tools(mcp, config_path, ha_url=None, ha_token=None) -> N
             result = _do_diagnose_category_alias_mismatch(
                 config_path=config_path,
             )
-            return (
-                _success_response(result)
-                if result.get("success")
-                else _error_response(result.get("error", "Unknown error"))
-            )
+            return _tool_result_response(result)
         except Exception as exc:
             _logger.exception("diagnose_category_alias_mismatch failed")
             return _error_response(str(exc))
