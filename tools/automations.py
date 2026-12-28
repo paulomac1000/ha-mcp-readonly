@@ -43,7 +43,6 @@ from tools.utils import (
     make_ha_request,
     redact_public_tree,
     safe_yaml_dump,
-    sanitize_log_line,
     sanitize_response_data,
     validate_entity_id,
 )
@@ -3341,6 +3340,12 @@ def _do_resolve_blueprint_automation(
                     continue
                 _collect_input_declarations(decl["input"], public_name, acc, unsupported)
                 continue
+            if not decl_name:
+                # D2: an empty declaration key is typed — it can never name
+                # a substitution operand and would surface as an empty
+                # public key downstream.
+                unsupported.append(f"{flat_name or '<section>'} (empty input name)")
+                continue
             if not isinstance(decl, dict):
                 # G12-F04: malformed declarations still ENTER the grouping —
                 # a malformed declaration competing with a valid flat one of
@@ -3475,15 +3480,13 @@ def _do_resolve_blueprint_automation(
     # data — only the KEYS cross the sanitizer (tag placeholder + log
     # sanitizer + collision suffixes), values stay intact.
     inputs_source_public: dict[str, str] = {}
-    for raw_name in effective_inputs:
+    # D1: deterministic collision assignment — colliding raw names are
+    # sorted, so suffix assignment is a stable function of the input set,
+    # independent of dict iteration order.
+    effective_inputs_sorted = sorted(effective_inputs, key=lambda n: (str(n), n in user_inputs))
+    for raw_name in effective_inputs_sorted:
         label = "explicit_user" if raw_name in user_inputs else "blueprint_default"
-        tag = getattr(raw_name, "tag", None)
-        if tag is not None:
-            key_public = f"[!{str(tag).lstrip('!')} unresolved]"
-        elif isinstance(raw_name, str):
-            key_public = sanitize_log_line(raw_name) or raw_name
-        else:
-            key_public = str(raw_name)
+        key_public = _public_input_name(raw_name)
         base_name = key_public
         suffix = 2
         while key_public in inputs_source_public:
