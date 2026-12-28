@@ -1394,9 +1394,7 @@ def _walk_packages(
                     frozenset({winner_doc.real_path, *chain}),
                     {
                         "config_key": key_text,
-                        "package": os.path.splitext(
-                            os.path.basename(winner_doc.rel_path)
-                        )[0],
+                        "package": os.path.splitext(os.path.basename(winner_doc.rel_path))[0],
                         "source_type": "package",
                     },
                     1,
