@@ -39,10 +39,12 @@ from tools.utils import (
     _success_response,
     ha_logbook_url,
     ha_state_url,
+    is_sensitive_key,
     load_registry,
     make_ha_request,
     redact_public_tree,
     safe_yaml_dump,
+    sanitize_log_line,
     sanitize_response_data,
     validate_entity_id,
 )
@@ -3373,11 +3375,14 @@ def _do_resolve_blueprint_automation(
                 f"{name} (duplicate flattened input name declared in {sections_seen})"
             )
     defaults_applied: dict[str, Any] = {}
+    inputs_source: dict[str, str] = {}
     for decl_name, entries in entries_by_name.items():
         if decl_name in conflicting_input_names:
             continue  # §3: never silently select one competing declaration
         if decl_name in user_inputs:
+            inputs_source[decl_name] = "explicit_user"
             continue  # explicit override wins (documented precedence)
+        inputs_source[decl_name] = "blueprint_default"
         decl = entries[0][0]
         if isinstance(decl, dict) and "default" in decl:
             defaults_applied[decl_name] = decl["default"]
@@ -3391,9 +3396,39 @@ def _do_resolve_blueprint_automation(
     # G7-F04: inputs and resolved output charge ONE cumulative budget.
     shared_bytes: dict[str, int] = {"nodes": 0, "bytes": 0}
     try:
-        inputs_public = redact_public_tree(
-            dict(effective_inputs), max_bytes=_OUTPUT_BUDGET_BYTES, byte_state=shared_bytes
-        )
+        # §3A/§3C: ONE deterministic raw→public key mapping for ALL public
+        # projections; substitution consumes RAW admitted identity with
+        # SAFELY projected values (sensitive-key values masked BEFORE
+        # substitution — G5-F01), so raw sensitive keys stay internal.
+        inputs_source_public = {}
+        inputs_public = {}
+        substitution_inputs = {}
+        raw_to_public: dict[str, str] = {}
+        occupied: set[str] = set()
+        for raw_name in sorted(effective_inputs, key=lambda n: (str(n), n in user_inputs)):
+            # Provenance is defined for DECLARED inputs only — an instance
+            # key not declared in blueprint.input gets no provenance entry
+            # (its value still substitutes; HA itself ignores extras).
+            if raw_name not in inputs_source:
+                continue
+            base = sanitize_log_line(_public_input_name(raw_name)) or str(raw_name)
+            key_public = base
+            suffix = 2
+            while key_public in occupied:
+                key_public = f"{base}#{suffix}"
+                suffix += 1
+            occupied.add(key_public)
+            raw_to_public[raw_name] = key_public
+            value = effective_inputs[raw_name]
+            if is_sensitive_key(raw_name):
+                safe_value = "***REDACTED***"
+            else:
+                safe_value = redact_public_tree(
+                    value, max_bytes=_OUTPUT_BUDGET_BYTES, byte_state=shared_bytes
+                )
+            inputs_source_public[key_public] = inputs_source[raw_name]
+            inputs_public[key_public] = safe_value
+            substitution_inputs[raw_name] = safe_value
     except RedactionLimitError as exc:
         return {
             "success": False,
@@ -3409,7 +3444,9 @@ def _do_resolve_blueprint_automation(
 
     resolved: dict[str, Any] = {}
     for key in template_keys:
-        resolved[key] = _deep_substitute_inputs(blueprint_data[key], inputs_public)
+        # §3C: substitution binds by the ORIGINAL admitted substitution
+        # identity (raw keys); safely projected values only.
+        resolved[key] = _deep_substitute_inputs(blueprint_data[key], substitution_inputs)
 
     # §4: unresolved !input markers are DETECTED, never silent — typed
     # partial outcome lists them explicitly.
@@ -3479,20 +3516,6 @@ def _do_resolve_blueprint_automation(
     # G16-F04: inputs_source VALUES are fixed provenance labels, not input
     # data — only the KEYS cross the sanitizer (tag placeholder + log
     # sanitizer + collision suffixes), values stay intact.
-    inputs_source_public: dict[str, str] = {}
-    # D1: deterministic collision assignment — colliding raw names are
-    # sorted, so suffix assignment is a stable function of the input set,
-    # independent of dict iteration order.
-    effective_inputs_sorted = sorted(effective_inputs, key=lambda n: (str(n), n in user_inputs))
-    for raw_name in effective_inputs_sorted:
-        label = "explicit_user" if raw_name in user_inputs else "blueprint_default"
-        key_public = _public_input_name(raw_name)
-        base_name = key_public
-        suffix = 2
-        while key_public in inputs_source_public:
-            key_public = f"{base_name}#{suffix}"
-            suffix += 1
-        inputs_source_public[key_public] = label
     try:
         diagnostics_public = redact_public_tree(
             {
