@@ -789,10 +789,11 @@ def _do_search_automations(
                 res["code_truncated"] = True
 
         if include_entity_id and search_observations is not None:
-            # G12-F02: qualify with the record's OWN identity only — the
-            # display fallback "Unnamed" is never a selector, and a positive
-            # outcome attaches only when it binds back to THIS catalog
-            # record (same source path and record index).
+            # G12-F02/G14-F01: qualify with the record's OWN identity and
+            # attach the outcome only when it binds back to THIS row — the
+            # resolved record must match source path, yaml id AND alias. An
+            # alias that happens to look like an entity id (or any selector
+            # resolving a sibling row in the same file) stays unbound.
             real_alias = item.get("alias")
             selector_value = str(auto_id) if auto_id else (str(real_alias) if real_alias else "")
             if selector_value:
@@ -801,7 +802,8 @@ def _do_search_automations(
                 bound_to_row = (
                     out_record is not None
                     and out_record.source_path == entry.get("source_path")
-                    and out_record.yaml_id == (str(auto_id) if auto_id else out_record.yaml_id)
+                    and out_record.yaml_id == (str(auto_id) or None)
+                    and (real_alias is None or out_record.alias == str(real_alias))
                 )
                 res.update(_outcome_core_fields(item_outcome))
                 res["entity_id"] = item_outcome.entity_id if bound_to_row else None
@@ -3455,10 +3457,35 @@ def _do_resolve_blueprint_automation(
             "error": f"Resolved blueprint exceeds the public output budget: {exc}",
             "source_path": blueprint_owner.source_path,
         }
-    # G7-F04: exact aggregate backstop over the serialized pair (escaping
-    # and formatting included) before the response is assembled.
+    # G7-F04/G14-F02: exact aggregate backstop over the serialized public
+    # payload (inputs + resolved output + DIAGNOSTICS — all source-derived)
+    # before the response is assembled; diagnostics pass the same tag-aware
+    # bounded projection charged to the shared counter.
+    try:
+        diagnostics_public = redact_public_tree(
+            {
+                "unresolved_inputs": sorted(set(unresolved_inputs)),
+                "conflicting_input_names": sorted(set(conflicting_input_names)),
+                "declared_inputs_unused": sorted(declared_inputs_unused),
+                "inputs_source": inputs_source,
+            },
+            max_bytes=_OUTPUT_BUDGET_BYTES,
+            byte_state=shared_bytes,
+        )
+    except RedactionLimitError as exc:
+        return {
+            "success": False,
+            "error": f"Blueprint diagnostics exceed the public output budget: {exc}",
+            "source_path": blueprint_owner.source_path,
+        }
     aggregate = len(
-        json.dumps({"user_inputs": inputs_public, "resolved_yaml": resolved_public}).encode("utf-8")
+        json.dumps(
+            {
+                "user_inputs": inputs_public,
+                "resolved_yaml": resolved_public,
+                "diagnostics": diagnostics_public,
+            }
+        ).encode("utf-8")
     )
     if aggregate > _OUTPUT_BUDGET_BYTES:
         return {
@@ -3476,18 +3503,11 @@ def _do_resolve_blueprint_automation(
         "is_blueprint": True,
         "blueprint_path": blueprint_path,
         "user_inputs": inputs_public,
-        "inputs_source": inputs_source,
+        "inputs_source": diagnostics_public.get("inputs_source"),
         "resolution_status": resolution_status,
-        # G12-F05: diagnostic names are source-derived — they cross the
-        # public boundary sanitized (HA-tag placeholders + log sanitizer)
-        # and charged to the same cumulative byte budget.
-        "unresolved_inputs": sorted({sanitize_log_line(u) or u for u in unresolved_inputs}),
-        "conflicting_input_names": sorted(
-            {sanitize_log_line(c) or c for c in conflicting_input_names}
-        ),
-        "declared_inputs_unused": sorted(
-            {sanitize_log_line(d) or d for d in declared_inputs_unused}
-        ),
+        "unresolved_inputs": diagnostics_public.get("unresolved_inputs"),
+        "conflicting_input_names": diagnostics_public.get("conflicting_input_names"),
+        "declared_inputs_unused": diagnostics_public.get("declared_inputs_unused"),
         "projection": "disk_derived",
         "loaded_runtime": {"observed": False},
         "identity_status": outcome.identity_status.value,

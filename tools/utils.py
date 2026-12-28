@@ -1021,16 +1021,16 @@ def redact_public_tree(
                         public_key = sanitize_log_line(key) or key
                     else:
                         public_key = str(key)
-                    _charge_bytes(str(public_key))
                     base_name = str(public_key)
                     suffix = 2
-                    # G12-F01: test the EVOLVING candidate key, not the base
-                    # name — checking the base name never exits once
-                    # occupied, looping forever and bypassing the budget.
+                    # G14-F03: only the FINAL emitted key is charged —
+                    # discarded candidates (the occupied base and earlier
+                    # suffixes) are not billed. The loop still terminates:
+                    # each retry advances the suffix and `out` is bounded.
                     while str(public_key) in out:
                         public_key = f"{base_name}#{suffix}"
-                        _charge_bytes(str(public_key))
                         suffix += 1
+                    _charge_bytes(str(public_key))
                     if _is_sensitive_key(key):
                         out[public_key] = "***REDACTED***"
                         _charge_bytes("***REDACTED***")

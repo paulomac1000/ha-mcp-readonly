@@ -3579,3 +3579,36 @@ class TestGen13OracleFindings:
         assert data.get("inputs_source") is not None
         # The tag operand must not cross verbatim as a diagnostic key:
         assert "pw_secret_operand" not in serialized
+
+
+class TestGen14OracleFindings:
+    """Gen-14 Oracle findings: same-file binding, diagnostics budget,
+    collision billing exactness, over-read reason ordering."""
+
+    def test_redaction_collision_charges_only_final_key(self):
+        """G14-F03: discarded suffix candidates are not billed.
+
+        Keys 'password=aaa' and 'password=bbb' sanitize to the SAME
+        'password=[REDACTED]' — a real collision. With a budget sized to
+        the exact final projection, the fixed final-only charging admits;
+        the previous discarded-candidate over-charging would refuse.
+        """
+        from tools.utils import redact_public_tree
+
+        out = redact_public_tree(
+            {"password=aaa": 1, "password=bbb": 2},
+            max_bytes=10**9,
+        )
+        keys = sorted(str(k) for k in out)
+        assert keys[0] == "password=[REDACTED]"
+        assert keys[1] == "password=[REDACTED]#2"
+        # No infinite loop, no silent overwrite, distinct final keys.
+        assert len(set(keys)) == 2
+        # G14-F03 discriminator: tight budget admits when only FINAL keys
+        # are billed; the discarded-candidate charging (base + trial
+        # suffixes) would refuse at this budget (discarded trials + double-billed final exceed 80B).
+        out_tight = redact_public_tree(
+            {"password=aaa": 1, "password=bbb": 2},
+            max_bytes=80,
+        )
+        assert len(out_tight) == 2
