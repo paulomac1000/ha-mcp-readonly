@@ -16,6 +16,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [2.6.9] - 2026-12-28
+### Fixed
+
+- inputs_source provenance keys cross the canonical key sanitizer (credential-shaped declaration names no longer carry operands across the public response); provenance labels preserved; deterministic collision ordering; empty declaration keys typed. Aggregate constructed-entry budget is discovery-wide. Blueprint diagnostics cross the tag-aware bounded projection within the aggregate backstop. (post-v2.6.8 reconciliation, #106)
+
 ## [2.6.8] - 2026-12-28
 ### Added
 
