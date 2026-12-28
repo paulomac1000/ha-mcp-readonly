@@ -797,6 +797,37 @@ def build_meta(tool_name: str, start_time: float) -> dict[str, object]:
 
 
 _FIXED_PROVENANCE_LABELS = frozenset({"explicit_user", "blueprint_default"})
+_PROVENANCE_CONTAINER_KEY = "inputs_source"
+
+
+def _is_trusted_provenance_child(
+    container_key: str, value: object, depth: int, in_trusted: bool
+) -> bool:
+    """Schema-bound provenance exemption predicate (single coherent policy,
+    shared by the utils and redaction response sanitizers).
+
+    The automation tools emit exactly ONE trusted provenance container: the
+    top-level ``inputs_source`` mapping, whose values are members of the
+    closed ``_FIXED_PROVENANCE_LABELS`` enum produced by tool code, never by
+    backend data. The exemption requires ALL of: depth 0 (top-level response
+    field), the container key, a non-empty mapping whose every value is an
+    exact enum label. Fail-closed: one non-enum value disqualifies the whole
+    container; anything deeper than depth 0 never qualifies, so arbitrary
+    backend-provided mappings cannot acquire trusted status; no global
+    value-only exemption exists (a credential field whose value coincides
+    with a label stays masked).
+    """
+    return (
+        not in_trusted
+        and depth == 0
+        and container_key == _PROVENANCE_CONTAINER_KEY
+        and isinstance(value, dict)
+        and bool(value)
+        and all(
+            isinstance(entry, str) and entry in _FIXED_PROVENANCE_LABELS for entry in value.values()
+        )
+    )
+
 
 _SENSITIVE_RESPONSE_KEYS = frozenset(
     {
@@ -819,7 +850,7 @@ _SENSITIVE_RESPONSE_KEYS = frozenset(
 )
 
 
-def sanitize_response_data(data: object) -> object:
+def sanitize_response_data(data: object, _depth: int = 0, _in_trusted: bool = False) -> object:
     """Recursively sanitize response data before returning to the agent.
 
     Two trust boundaries are applied: sensitive KEYS (exact, case-insensitive
@@ -835,15 +866,14 @@ def sanitize_response_data(data: object) -> object:
         sanitized: dict[Any, Any] = {}
         for key, value in data.items():
             key_str = key if isinstance(key, str) else str(key)
-            if key_str.lower() in _SENSITIVE_RESPONSE_KEYS and not (
-                isinstance(value, str) and value in _FIXED_PROVENANCE_LABELS
-            ):
+            child_trusted = _is_trusted_provenance_child(key_str, value, _depth, _in_trusted)
+            if key_str.lower() in _SENSITIVE_RESPONSE_KEYS and not (child_trusted or _in_trusted):
                 sanitized[key] = "***REDACTED***"
             else:
-                sanitized[key] = sanitize_response_data(value)
+                sanitized[key] = sanitize_response_data(value, _depth + 1, child_trusted)
         return sanitized
     if isinstance(data, list):
-        return [sanitize_response_data(item) for item in data]
+        return [sanitize_response_data(item, _depth, _in_trusted) for item in data]
     return data
 
 
