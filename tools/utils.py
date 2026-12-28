@@ -947,6 +947,20 @@ _REDACT_SUBSTRINGS = (
 )
 
 
+def is_sensitive_key(key: object) -> bool:
+    """Whether a key name matches a credential-shaped marker (public API).
+
+    Module-level counterpart of the redactor's nested predicate — callers
+    that project key names outside ``redact_public_tree`` (e.g. provenance
+    maps) apply the SAME sensitivity classification so both projections of
+    one declaration stay consistent (post-release reconciliation #106).
+    """
+    if not isinstance(key, str):
+        return False
+    lowered = key.lower()
+    return any(marker in lowered for marker in _REDACT_SUBSTRINGS)
+
+
 class RedactionLimitError(RuntimeError):
     """Raised when redaction exceeds its structural work budget."""
 
