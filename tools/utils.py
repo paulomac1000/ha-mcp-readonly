@@ -696,6 +696,7 @@ def sanitize_for_json(obj: Any) -> Any:
 def _success_response(
     data: dict[str, Any] | None = None,
     _meta: dict[str, object] | None = None,
+    trusted_provenance: bool = False,
 ) -> str:
     """Format a successful tool response. All tools MUST use this.
 
@@ -706,7 +707,7 @@ def _success_response(
     response: dict[str, Any] = {"success": True}
 
     if data is not None:
-        sanitized = sanitize_response_data(data)
+        sanitized = sanitize_response_data(data, trusted_provenance=trusted_provenance)
         if isinstance(sanitized, dict):
             response.update(sanitized)
         else:
@@ -796,6 +797,68 @@ def build_meta(tool_name: str, start_time: float) -> dict[str, object]:
     }
 
 
+_FIXED_PROVENANCE_LABELS = frozenset({"explicit_user", "blueprint_default"})
+_PROVENANCE_CONTAINER_KEY = "inputs_source"
+# Application-owned declaration: the ONLY operations permitted to emit the
+# trusted provenance container. The dispatcher consults this set, so the
+# provenance policy is bound to producer + operation identity, never to
+# payload shape alone.
+_TRUSTED_PROVENANCE_OPERATIONS = frozenset({"resolve_blueprint_automation"})
+
+
+def is_trusted_provenance_operation(tool_name: object) -> bool:
+    """Whether the named operation may carry the trusted provenance container.
+
+    Args:
+        tool_name: Operation name as registered with the dispatcher
+            (e.g. ``resolve_blueprint_automation``).
+
+    Returns:
+        True when the operation is declared in
+        ``_TRUSTED_PROVENANCE_OPERATIONS`` and may receive the provenance
+        exemption at the final response boundary; False for every other
+        operation name.
+    """
+    return str(tool_name) in _TRUSTED_PROVENANCE_OPERATIONS
+
+
+def _is_trusted_provenance_child(
+    container_key: str,
+    value: object,
+    depth: int,
+    in_trusted: bool,
+    trusted_provenance: bool = False,
+) -> bool:
+    """Schema-bound provenance exemption predicate (single coherent policy,
+    shared by the utils and redaction response sanitizers).
+
+    The automation tools emit exactly ONE trusted provenance container: the
+    top-level ``inputs_source`` mapping, whose values are members of the
+    closed ``_FIXED_PROVENANCE_LABELS`` enum produced by tool code, never by
+    backend data. The exemption requires ALL of: depth 0 (top-level response
+    field), the container key, a non-empty mapping whose every value is an
+    exact enum label. Fail-closed: one non-enum value disqualifies the whole
+    container; anything deeper than depth 0 never qualifies, so arbitrary
+    backend-provided mappings cannot acquire trusted status; no global
+    value-only exemption exists (a credential field whose value coincides
+    with a label stays masked).
+    ``trusted_provenance`` is the explicit application producer/dispatcher
+    gate: generic sanitization calls never enable it, so the policy is
+    unavailable to arbitrary data paths.
+    """
+    return (
+        trusted_provenance
+        and not in_trusted
+        and depth == 0
+        and container_key == _PROVENANCE_CONTAINER_KEY
+        and isinstance(value, dict)
+        and bool(value)
+        and all(
+            isinstance(entry, str) and entry in _FIXED_PROVENANCE_LABELS for entry in value.values()
+        )
+    )
+
+
 _SENSITIVE_RESPONSE_KEYS = frozenset(
     {
         "password",
@@ -817,7 +880,12 @@ _SENSITIVE_RESPONSE_KEYS = frozenset(
 )
 
 
-def sanitize_response_data(data: object) -> object:
+def sanitize_response_data(
+    data: object,
+    _depth: int = 0,
+    _in_trusted: bool = False,
+    trusted_provenance: bool = False,
+) -> object:
     """Recursively sanitize response data before returning to the agent.
 
     Two trust boundaries are applied: sensitive KEYS (exact, case-insensitive
@@ -832,13 +900,22 @@ def sanitize_response_data(data: object) -> object:
     if isinstance(data, dict):
         sanitized: dict[Any, Any] = {}
         for key, value in data.items():
-            if isinstance(key, str) and key.lower() in _SENSITIVE_RESPONSE_KEYS:
+            key_str = key if isinstance(key, str) else str(key)
+            child_trusted = _is_trusted_provenance_child(
+                key_str, value, _depth, _in_trusted, trusted_provenance
+            )
+            if key_str.lower() in _SENSITIVE_RESPONSE_KEYS and not (child_trusted or _in_trusted):
                 sanitized[key] = "***REDACTED***"
             else:
-                sanitized[key] = sanitize_response_data(value)
+                sanitized[key] = sanitize_response_data(
+                    value, _depth + 1, child_trusted, trusted_provenance
+                )
         return sanitized
     if isinstance(data, list):
-        return [sanitize_response_data(item) for item in data]
+        return [
+            sanitize_response_data(item, _depth + 1, _in_trusted, trusted_provenance)
+            for item in data
+        ]
     return data
 
 
@@ -955,9 +1032,8 @@ def is_sensitive_key(key: object) -> bool:
     maps) apply the SAME sensitivity classification so both projections of
     one declaration stay consistent (post-release reconciliation #106).
     """
-    if not isinstance(key, str):
-        return False
-    lowered = key.lower()
+    key_str = key if isinstance(key, str) else str(key)
+    lowered = key_str.lower()
     return any(marker in lowered for marker in _REDACT_SUBSTRINGS)
 
 
@@ -996,9 +1072,8 @@ def redact_public_tree(
             raise RedactionLimitError("projected output exceeds the public byte budget")
 
     def _is_sensitive_key(key: object) -> bool:
-        if not isinstance(key, str):
-            return False
-        lowered = key.lower()
+        key_str = key if isinstance(key, str) else str(key)
+        lowered = key_str.lower()
         return any(marker in lowered for marker in _REDACT_SUBSTRINGS)
 
     def _ha_tag_placeholder(node: object) -> str | None:
@@ -1034,7 +1109,9 @@ def redact_public_tree(
                     elif isinstance(key, str):
                         public_key = sanitize_log_line(key) or key
                     else:
-                        public_key = str(key)
+                        # Parity: non-string keys cross the SAME credential
+                        # sanitizer as string keys before projection.
+                        public_key = sanitize_log_line(str(key)) or str(key)
                     base_name = str(public_key)
                     suffix = 2
                     # G14-F03: only the FINAL emitted key is charged —

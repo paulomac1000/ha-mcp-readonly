@@ -1334,3 +1334,72 @@ class TestPathTimestampGate:
         for bad in ("", "2026-12-27", "10:00:00", "?x=1", "2026-12-27#frag"):
             with pytest.raises(ValueError):
                 _validated_path_timestamp(bad)
+
+
+class TestFinalSanitizerProvenanceParity:
+    """Final-response boundary must preserve fixed provenance labels and
+    coerce non-string keys through the same credential classification
+    (final product reconciliation #106)."""
+
+    def test_fixed_provenance_labels_survive_sensitive_keys(self):
+        from tools.utils import sanitize_response_data
+
+        data = {
+            "inputs_source": {"password": "blueprint_default", "token": "explicit_user"},
+            "inputs": {"password": "hunter2", "token": "SYNTHMARK-TOKEN-VALUE"},
+        }
+        # Producer-gated call (explicit trusted_provenance opt-in): labels
+        # survive ONLY inside the depth-0 trusted container; credential
+        # values stay masked regardless.
+        out = sanitize_response_data(data, trusted_provenance=True)
+        src = out["inputs_source"]
+        assert src["password"] == "blueprint_default"
+        assert src["token"] == "explicit_user"
+        # Real credential values under sensitive keys stay masked.
+        assert out["inputs"]["password"] == "***REDACTED***"
+        assert out["inputs"]["token"] == "***REDACTED***"
+        # A credential-shaped value under a sensitive key is still masked.
+        leaked = sanitize_response_data({"password": "blueprint_default_extra"})
+        assert leaked["password"] == "***REDACTED***"
+        # Generic (non-producer) call: policy unavailable — the identical
+        # payload gets ordinary credential protection everywhere.
+        generic = sanitize_response_data(json.loads(json.dumps(data)))
+        assert generic["inputs_source"]["password"] == "***REDACTED***"
+        assert generic["inputs_source"]["token"] == "***REDACTED***"
+        assert generic["inputs"]["password"] == "***REDACTED***"
+
+    def test_nonstring_keys_cross_same_classification(self):
+        from tools.utils import is_sensitive_key, sanitize_response_data
+
+        # Parity: non-string keys are classified through str() coercion.
+        assert is_sensitive_key(12345) is False
+        assert is_sensitive_key("password") is True
+        data = {12345: "value", True: "flag", "password": "hunter2"}
+        out = sanitize_response_data(data)
+        assert out[12345] == "value"
+        assert out[True] == "flag"
+        assert out["password"] == "***REDACTED***"
+
+    def test_redaction_collision_charges_only_final_key(self):
+        """G14-F03: discarded suffix candidates are not billed.
+
+        Keys 'password=aaa' and 'password=bbb' sanitize to the SAME
+        'password=[REDACTED]' — a real collision. With a budget sized to
+        the exact final projection, the fixed final-only charging admits;
+        the previous discarded-candidate over-charging would refuse.
+        """
+        from tools.utils import redact_public_tree
+
+        out = redact_public_tree(
+            {"password=aaa": 1, "password=bbb": 2},
+            max_bytes=10**9,
+        )
+        keys = sorted(str(k) for k in out)
+        assert keys[0] == "password=[REDACTED]"
+        assert keys[1] == "password=[REDACTED]#2"
+        assert len(set(keys)) == 2
+        out_tight = redact_public_tree(
+            {"password=aaa": 1, "password=bbb": 2},
+            max_bytes=80,
+        )
+        assert len(out_tight) == 2

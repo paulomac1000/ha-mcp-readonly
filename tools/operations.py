@@ -14,7 +14,7 @@ from tools.invocation import KERNEL, InvocationError
 from tools.manifests import KNOWN_RISK_PREFIXES, get_manifest
 from tools.observability import increment_invocation, start_tool_context
 from tools.redaction import sanitize_response_data
-from tools.utils import build_meta
+from tools.utils import build_meta, is_trusted_provenance_operation
 
 _BLOCKING_COROUTINE_MODULES = frozenset(
     {"tools.history", "tools.storage", "tools.deployment_readiness"}
@@ -165,7 +165,13 @@ def _augment_result(result: Any, tool_name: str, start: float) -> str:
             parsed = json.loads(result)
         except (ValueError, TypeError):
             parsed = result
-    sanitized = sanitize_response_data(parsed)
+    # Producer/operation-bound trust decision: the provenance exemption is
+    # available ONLY to operations declared in
+    # tools.utils._TRUSTED_PROVENANCE_OPERATIONS; every other operation gets
+    # ordinary credential protection regardless of payload structure.
+    sanitized = sanitize_response_data(
+        parsed, trusted_provenance=is_trusted_provenance_operation(tool_name)
+    )
     if isinstance(sanitized, dict):
         payload = dict(sanitized)
         payload.setdefault("success", "error" not in payload)
