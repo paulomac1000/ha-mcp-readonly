@@ -1348,7 +1348,10 @@ class TestFinalSanitizerProvenanceParity:
             "inputs_source": {"password": "blueprint_default", "token": "explicit_user"},
             "inputs": {"password": "hunter2", "token": "SYNTHMARK-TOKEN-VALUE"},
         }
-        out = sanitize_response_data(data)
+        # Producer-gated call (explicit trusted_provenance opt-in): labels
+        # survive ONLY inside the depth-0 trusted container; credential
+        # values stay masked regardless.
+        out = sanitize_response_data(data, trusted_provenance=True)
         src = out["inputs_source"]
         assert src["password"] == "blueprint_default"
         assert src["token"] == "explicit_user"
@@ -1358,6 +1361,12 @@ class TestFinalSanitizerProvenanceParity:
         # A credential-shaped value under a sensitive key is still masked.
         leaked = sanitize_response_data({"password": "blueprint_default_extra"})
         assert leaked["password"] == "***REDACTED***"
+        # Generic (non-producer) call: policy unavailable — the identical
+        # payload gets ordinary credential protection everywhere.
+        generic = sanitize_response_data(json.loads(json.dumps(data)))
+        assert generic["inputs_source"]["password"] == "***REDACTED***"
+        assert generic["inputs_source"]["token"] == "***REDACTED***"
+        assert generic["inputs"]["password"] == "***REDACTED***"
 
     def test_nonstring_keys_cross_same_classification(self):
         from tools.utils import is_sensitive_key, sanitize_response_data

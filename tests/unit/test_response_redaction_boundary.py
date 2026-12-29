@@ -218,11 +218,19 @@ class TestTrustedProvenanceAtOperationBoundary:
         }
         expected_masked = {redaction_sanitize: REDACTED, utils_sanitize: "***REDACTED***"}
         for fn, masked in expected_masked.items():
-            out = fn(json.loads(json.dumps(payload)))
+            data = json.loads(json.dumps(payload))
+            # Producer-gated call: credential fields stay masked even though
+            # their values coincide with enum labels; the trusted container
+            # keeps its label.
+            out = fn(data, trusted_provenance=True)
             assert out["api_key"] == masked
             assert out["password"] == masked
-            # trusted container keeps the label
             assert out["inputs_source"]["password"] == "blueprint_default"
+            # Generic call WITHOUT the producer gate: policy unavailable,
+            # the very same payload gets ordinary credential protection.
+            out_generic = fn(json.loads(json.dumps(payload)))
+            assert out_generic["api_key"] == masked
+            assert out_generic["inputs_source"]["password"] == masked
 
     def test_non_homogeneous_inputs_source_container_is_fail_closed(self):
         """Invariant 3b: one non-enum value disqualifies the whole
@@ -234,8 +242,10 @@ class TestTrustedProvenanceAtOperationBoundary:
         payload = {"inputs_source": {"password": "blueprint_default", "pin": "1234"}}
         expected_masked = {redaction_sanitize: REDACTED, utils_sanitize: "***REDACTED***"}
         for fn, masked in expected_masked.items():
-            out = fn(json.loads(json.dumps(payload)))
+            out = fn(json.loads(json.dumps(payload)), trusted_provenance=True)
             assert out["inputs_source"]["password"] == masked
+            # and without the gate, a fortiori masked
+            assert fn(json.loads(json.dumps(payload)))["inputs_source"]["password"] == masked
 
     def test_depth_guard_covers_list_nesting_and_nested_containers(self):
         """Invariant 3c: list nesting COUNTS toward depth (a container named
@@ -250,10 +260,59 @@ class TestTrustedProvenanceAtOperationBoundary:
         nested_all_enum = {"outer": {"inputs_source": {"password": "blueprint_default"}}}
         expected = {redaction_sanitize: REDACTED, utils_sanitize: "***REDACTED***"}
         for fn, masked in expected.items():
-            out = fn(json.loads(json.dumps(in_list)))
+            out = fn(json.loads(json.dumps(in_list)), trusted_provenance=True)
             assert out[0]["inputs_source"]["password"] == masked
-            out = fn(json.loads(json.dumps(nested_all_enum)))
+            out = fn(json.loads(json.dumps(nested_all_enum)), trusted_provenance=True)
             assert out["outer"]["inputs_source"]["password"] == masked
+
+    def test_generic_calls_cannot_acquire_provenance_policy(self):
+        """Invariant: the provenance policy is UNAVAILABLE to ordinary generic
+        sanitization calls — a top-level inputs_source container with all-enum
+        values is still fully masked without the explicit producer gate."""
+        from tools.redaction import REDACTED
+        from tools.redaction import sanitize_response_data as redaction_sanitize
+        from tools.utils import sanitize_response_data as utils_sanitize
+
+        payload = {"inputs_source": {"password": "blueprint_default", "token": "explicit_user"}}
+        expected = {redaction_sanitize: REDACTED, utils_sanitize: "***REDACTED***"}
+        for fn, masked in expected.items():
+            out = fn(json.loads(json.dumps(payload)))
+            assert out["inputs_source"]["password"] == masked
+            assert out["inputs_source"]["token"] == masked
+
+    def test_trust_decision_is_bound_to_operation_identity(self):
+        """The dispatcher-level decision comes from the OPERATION identity
+        (tools.utils._TRUSTED_PROVENANCE_OPERATIONS), not payload shape."""
+        from tools.utils import is_trusted_provenance_operation
+
+        assert is_trusted_provenance_operation("resolve_blueprint_automation") is True
+        assert is_trusted_provenance_operation("get_automation_code") is False
+        assert is_trusted_provenance_operation("anything_else") is False
+
+    def test_non_string_keys_cross_sensitivity_classification(self):
+        """Strengthened non-string-key regression: a non-string key whose
+        str() form is credential-shaped is now CLASSIFIED (masked), which the
+        pre-fix predicates refused outright; benign non-string keys keep
+        passing through unchanged."""
+        from tools.redaction import REDACTED
+        from tools.redaction import sanitize_response_data as redaction_sanitize
+        from tools.utils import sanitize_response_data as utils_sanitize
+
+        class WeirdKey:
+            def __str__(self):
+                return "refresh_token"
+
+        class PasswordKey:
+            def __str__(self):
+                return "password"
+
+        expected = {redaction_sanitize: REDACTED, utils_sanitize: "***REDACTED***"}
+        for fn, masked in expected.items():
+            out = fn({WeirdKey(): "SYNTHMARK-SECRET", PasswordKey(): "SYNTHMARK-PW"})
+            assert list(out.values()) == [masked, masked]
+
+        benign = fn({12345: "SYNTHMARK-SAFE", True: "SYNTHMARK-FLAG"})
+        assert list(benign.values()) == ["SYNTHMARK-SAFE", "SYNTHMARK-FLAG"]
 
     def test_ordinary_substitution_and_disk_derived_runtime(self, boundary_response):
         """Invariants 8+9: substitution correct; disk-derived config never

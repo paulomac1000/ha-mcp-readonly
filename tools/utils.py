@@ -696,6 +696,7 @@ def sanitize_for_json(obj: Any) -> Any:
 def _success_response(
     data: dict[str, Any] | None = None,
     _meta: dict[str, object] | None = None,
+    trusted_provenance: bool = False,
 ) -> str:
     """Format a successful tool response. All tools MUST use this.
 
@@ -706,7 +707,7 @@ def _success_response(
     response: dict[str, Any] = {"success": True}
 
     if data is not None:
-        sanitized = sanitize_response_data(data)
+        sanitized = sanitize_response_data(data, trusted_provenance=trusted_provenance)
         if isinstance(sanitized, dict):
             response.update(sanitized)
         else:
@@ -798,10 +799,24 @@ def build_meta(tool_name: str, start_time: float) -> dict[str, object]:
 
 _FIXED_PROVENANCE_LABELS = frozenset({"explicit_user", "blueprint_default"})
 _PROVENANCE_CONTAINER_KEY = "inputs_source"
+# Application-owned declaration: the ONLY operations permitted to emit the
+# trusted provenance container. The dispatcher consults this set, so the
+# provenance policy is bound to producer + operation identity, never to
+# payload shape alone.
+_TRUSTED_PROVENANCE_OPERATIONS = frozenset({"resolve_blueprint_automation"})
+
+
+def is_trusted_provenance_operation(tool_name: object) -> bool:
+    """Whether the named operation may carry the trusted provenance container."""
+    return str(tool_name) in _TRUSTED_PROVENANCE_OPERATIONS
 
 
 def _is_trusted_provenance_child(
-    container_key: str, value: object, depth: int, in_trusted: bool
+    container_key: str,
+    value: object,
+    depth: int,
+    in_trusted: bool,
+    trusted_provenance: bool = False,
 ) -> bool:
     """Schema-bound provenance exemption predicate (single coherent policy,
     shared by the utils and redaction response sanitizers).
@@ -816,9 +831,13 @@ def _is_trusted_provenance_child(
     backend-provided mappings cannot acquire trusted status; no global
     value-only exemption exists (a credential field whose value coincides
     with a label stays masked).
+    ``trusted_provenance`` is the explicit application producer/dispatcher
+    gate: generic sanitization calls never enable it, so the policy is
+    unavailable to arbitrary data paths.
     """
     return (
-        not in_trusted
+        trusted_provenance
+        and not in_trusted
         and depth == 0
         and container_key == _PROVENANCE_CONTAINER_KEY
         and isinstance(value, dict)
@@ -850,7 +869,12 @@ _SENSITIVE_RESPONSE_KEYS = frozenset(
 )
 
 
-def sanitize_response_data(data: object, _depth: int = 0, _in_trusted: bool = False) -> object:
+def sanitize_response_data(
+    data: object,
+    _depth: int = 0,
+    _in_trusted: bool = False,
+    trusted_provenance: bool = False,
+) -> object:
     """Recursively sanitize response data before returning to the agent.
 
     Two trust boundaries are applied: sensitive KEYS (exact, case-insensitive
@@ -866,14 +890,21 @@ def sanitize_response_data(data: object, _depth: int = 0, _in_trusted: bool = Fa
         sanitized: dict[Any, Any] = {}
         for key, value in data.items():
             key_str = key if isinstance(key, str) else str(key)
-            child_trusted = _is_trusted_provenance_child(key_str, value, _depth, _in_trusted)
+            child_trusted = _is_trusted_provenance_child(
+                key_str, value, _depth, _in_trusted, trusted_provenance
+            )
             if key_str.lower() in _SENSITIVE_RESPONSE_KEYS and not (child_trusted or _in_trusted):
                 sanitized[key] = "***REDACTED***"
             else:
-                sanitized[key] = sanitize_response_data(value, _depth + 1, child_trusted)
+                sanitized[key] = sanitize_response_data(
+                    value, _depth + 1, child_trusted, trusted_provenance
+                )
         return sanitized
     if isinstance(data, list):
-        return [sanitize_response_data(item, _depth + 1, _in_trusted) for item in data]
+        return [
+            sanitize_response_data(item, _depth + 1, _in_trusted, trusted_provenance)
+            for item in data
+        ]
     return data
 
 

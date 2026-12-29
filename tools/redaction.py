@@ -59,7 +59,12 @@ def _is_sensitive_key(value: object) -> bool:
     return key in _SENSITIVE_KEYS or any(key.endswith(suffix) for suffix in _SENSITIVE_SUFFIXES)
 
 
-def sanitize_response_data(value: Any, _depth: int = 0, _in_trusted: bool = False) -> Any:
+def sanitize_response_data(
+    value: Any,
+    _depth: int = 0,
+    _in_trusted: bool = False,
+    trusted_provenance: bool = False,
+) -> Any:
     """Recursively remove credential-bearing fields and sanitize free-form strings.
 
     Key-aware redaction runs before string-pattern sanitization. This prevents a
@@ -70,7 +75,9 @@ def sanitize_response_data(value: Any, _depth: int = 0, _in_trusted: bool = Fals
     utils sanitizer (see tools.utils._is_trusted_provenance_child): only the
     top-level ``inputs_source`` container of the automation tools, with every
     value in the closed label enum, keeps its labels; everything else stays
-    fully protected.
+    fully protected. ``trusted_provenance`` is the explicit application
+    producer/dispatcher gate (see tools.utils.is_trusted_provenance_operation);
+    generic calls never enable it.
     """
     if isinstance(value, str):
         return sanitize_log_line(value)
@@ -78,14 +85,24 @@ def sanitize_response_data(value: Any, _depth: int = 0, _in_trusted: bool = Fals
         out: dict[Any, Any] = {}
         for key, item in value.items():
             key_str = key if isinstance(key, str) else str(key)
-            child_trusted = _is_trusted_provenance_child(key_str, item, _depth, _in_trusted)
+            child_trusted = _is_trusted_provenance_child(
+                key_str, item, _depth, _in_trusted, trusted_provenance
+            )
             if _is_sensitive_key(key) and not (child_trusted or _in_trusted):
                 out[key] = REDACTED
             else:
-                out[key] = sanitize_response_data(item, _depth + 1, child_trusted)
+                out[key] = sanitize_response_data(
+                    item, _depth + 1, child_trusted, trusted_provenance
+                )
         return out
     if isinstance(value, list):
-        return [sanitize_response_data(item, _depth + 1, _in_trusted) for item in value]
+        return [
+            sanitize_response_data(item, _depth + 1, _in_trusted, trusted_provenance)
+            for item in value
+        ]
     if isinstance(value, tuple):
-        return tuple(sanitize_response_data(item, _depth + 1, _in_trusted) for item in value)
+        return tuple(
+            sanitize_response_data(item, _depth + 1, _in_trusted, trusted_provenance)
+            for item in value
+        )
     return value

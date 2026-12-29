@@ -473,7 +473,7 @@ _TYPED_ERROR_FIELDS = (
 )
 
 
-def _tool_result_response(result: dict[str, Any]) -> str:
+def _tool_result_response(result: dict[str, Any], trusted_provenance: bool = False) -> str:
     """Serialize a ``_do_*`` result, preserving typed fields on failure.
 
     The ``error`` field stays a plain string (backward-compatible) while
@@ -481,7 +481,7 @@ def _tool_result_response(result: dict[str, Any]) -> str:
     the top level instead of being discarded by the wrapper.
     """
     if result.get("success"):
-        return _success_response(result)
+        return _success_response(result, trusted_provenance=trusted_provenance)
     payload: dict[str, Any] = {
         "success": False,
         "error": result.get("error", "Unknown error"),
@@ -4067,7 +4067,9 @@ def register_automation_tools(mcp, config_path, ha_url=None, ha_token=None) -> N
         """
         try:
             result = _do_resolve_blueprint_automation(automation_id, config_path)
-            return _tool_result_response(result)
+            # This operation is the sole trusted provenance producer
+            # (tools.utils._TRUSTED_PROVENANCE_OPERATIONS): conscious opt-in.
+            return _tool_result_response(result, trusted_provenance=True)
         except Exception as exc:
             _logger.exception("resolve_blueprint_automation failed")
             return _error_response(str(exc))
