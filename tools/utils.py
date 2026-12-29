@@ -807,7 +807,18 @@ _TRUSTED_PROVENANCE_OPERATIONS = frozenset({"resolve_blueprint_automation"})
 
 
 def is_trusted_provenance_operation(tool_name: object) -> bool:
-    """Whether the named operation may carry the trusted provenance container."""
+    """Whether the named operation may carry the trusted provenance container.
+
+    Args:
+        tool_name: Operation name as registered with the dispatcher
+            (e.g. ``resolve_blueprint_automation``).
+
+    Returns:
+        True when the operation is declared in
+        ``_TRUSTED_PROVENANCE_OPERATIONS`` and may receive the provenance
+        exemption at the final response boundary; False for every other
+        operation name.
+    """
     return str(tool_name) in _TRUSTED_PROVENANCE_OPERATIONS
 
 
