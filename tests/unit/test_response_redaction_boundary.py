@@ -289,6 +289,47 @@ class TestTrustedProvenanceAtOperationBoundary:
         assert is_trusted_provenance_operation("get_automation_code") is False
         assert is_trusted_provenance_operation("anything_else") is False
 
+    def test_dispatcher_distinguishes_trusted_and_unrelated_operations(self):
+        """Actual-dispatcher negative control: the IDENTICAL serialized
+        producer payload through OperationRegistry -> _augment_result keeps
+        provenance labels only for the declared trusted operation; an
+        unrelated operation receives ordinary credential protection."""
+        from tools.operations import OperationRegistry
+
+        payload = {
+            "success": True,
+            "inputs_source": {"password": "blueprint_default", "token": "explicit_user"},
+            "user_inputs": {"password": "hunter2", "token": "SYNTHMARK-TOKEN-VALUE"},
+        }
+
+        def raw_fn():
+            return json.dumps(payload)
+
+        trusted_name = "resolve_blueprint_automation"
+        unrelated_name = "unrelated_producer_probe"
+        _register(trusted_name)
+        _register(unrelated_name)
+        registry = OperationRegistry()
+
+        trusted = json.loads(registry.register(trusted_name, raw_fn).fn())
+        unrelated = json.loads(registry.register(unrelated_name, raw_fn).fn())
+
+        # Trusted producer operation: labels survive; credentials masked.
+        assert trusted["inputs_source"]["password"] == "blueprint_default"
+        assert trusted["inputs_source"]["token"] == "explicit_user"
+        assert trusted["user_inputs"]["password"] == REDACTED
+        assert trusted["user_inputs"]["token"] == REDACTED
+        assert "hunter2" not in json.dumps(trusted)
+        assert "SYNTHMARK-TOKEN-VALUE" not in json.dumps(trusted)
+
+        # Unrelated operation with the SAME payload: ordinary protection.
+        assert unrelated["inputs_source"]["password"] == REDACTED
+        assert unrelated["inputs_source"]["token"] == REDACTED
+        assert unrelated["user_inputs"]["password"] == REDACTED
+        assert unrelated["user_inputs"]["token"] == REDACTED
+        assert "hunter2" not in json.dumps(unrelated)
+        assert "SYNTHMARK-TOKEN-VALUE" not in json.dumps(unrelated)
+
     def test_non_string_keys_cross_sensitivity_classification(self):
         """Strengthened non-string-key regression: a non-string key whose
         str() form is credential-shaped is now CLASSIFIED (masked), which the
