@@ -16,6 +16,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [2.6.10] - 2026-12-29
+### Fixed
+
+- Trusted producer binding for the provenance-label exemption (#106): resolve_blueprint_automation opts in explicitly and the dispatcher consults the declared operation set before the final redaction pass; generic sanitization calls and unrelated operations receive ordinary credential protection regardless of payload structure. List/tuple nesting counts toward provenance depth; non-string keys cross the same sensitivity classification; G14-F03 collision-budget regression retained.
+
 ## [2.6.9] - 2026-12-28
 ### Fixed
 
